@@ -298,7 +298,9 @@ def cmd_port(args):
         if args.verbose:
             for pl in c.places:
                 where = '' if pl.old is None else f' 0x{pl.old:X}' + ('' if pl.new is None else f' -> 0x{pl.new:X}')
-                print(f'      {pl.op}: {pl.outcome}{where}')
+                notes = (['as far into its object as before'] if pl.inside else []) + \
+                    (['its pointer path kept as it was'] if pl.path else [])
+                print(f'      {pl.op}: {pl.outcome}{where}' + ''.join(', ' + n for n in notes))
         if c.raw and c.outcome != 'raw':
             print(f'  {c.id}: its raw code is for build {p.old_key} only (raw code is not ported yet)')
     return 0

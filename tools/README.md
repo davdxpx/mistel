@@ -95,7 +95,10 @@ mistel port cheats.mncf --old <dump>/<title ID>-work/1.0.2/main --new <dump>/<ti
 - A call whose target moved to the other side of it changed its top byte too; that byte is left open where the place is searched by the code around it.
 - Where the code around the place is found but the instruction itself changed, the cheat is not given the place: the report says that the code there is not what it expects.
 - A place found by a pattern needs nothing; the tool checks that the pattern still finds one place.
-- Not ported yet, and named in the report: places in data (a pointer base, a value in main's data), places in regions with an offset for each build, fixed addresses, places in other modules, and raw code that is only for the old build.
+- A place in main's data, such as the pointer a cheat's pointer path starts at, has no code of its own. It is found by the code that uses it: an ADRP and the ADD, load or store after it that give its address in the old main, or the start of an object and the field at the place. That code is searched in the new main like a place in code, and the address the same code gives there is the place in the new build. Up to 12 such pieces of code are tried; where they give more than one place, the cheat is not given one.
+- Where no code uses the place itself, it is found by the start of the object it lies in, less than 4 KB before it, and is as far into the object as before; `-v` says so for each such place. A place in a large area that code uses only by its start, such as a memory pool, is not ported: where the game keeps things in it depends on what the game did before, not on its code.
+- A pointer path after a place is kept as it was. The tool cannot check it, and an update may have changed the objects it goes through: try a cheat with a pointer path in the game before you share the ported file.
+- Not ported yet, and named in the report: places in regions with an offset for each build, fixed addresses, places in other modules, and raw code that is only for the old build.
 - The new build is added to `builds` with its build ID and `--version`. The file is written beside the old one as `<file>.ported.mncf`, so that you can compare it; `-v` lists every place. Nothing of the game is read but the two main modules, and no keys.
 
 ## New versions
