@@ -4,8 +4,14 @@ Step one, the places in the main module's code and read-only data. For each such
 for the old build, the original bytes around it in the old build's main, with the bytes that move between builds left
 open (branch and page offsets), are searched in the new build's main. Where they are found exactly once, that is the
 place in the new build, and the cheat gets its offset there, checked against `expect`. A place found by a pattern needs
-nothing; the tool checks that the pattern still finds one place. Places in data, in regions or at addresses, places in
-other modules, and raw code stay as they are and are named in the report.
+nothing; the tool checks that the pattern still finds one place.
+
+Step two, the places in main's data, such as the pointer a pointer path starts at. Such a place has no code of its own:
+it is found by the code that uses it, an ADRP and the ADD, load or store that give its address, or the start of the
+object it lies in and the field there. That code is searched like a place in code, and the address the same code gives
+in the new build is the place there. A pointer path after the place is kept as it was.
+
+Places in regions or at addresses, places in other modules, and raw code stay as they are and are named in the report.
 
 Only the code modules of the player's own dump are read: the old and the new build's main, as NSO files or plain
 images. Nothing else of the game, and no keys.
@@ -33,10 +39,13 @@ class PortError(ValueError):
 class Place:
     """What became of one place of a cheat."""
     op: str                 # patch, write, override, read, when
-    outcome: str            # pattern, same, moved, has, not-found, ambiguous, changed, no-pattern, data, region,
-                            # address, module, no-offset, pattern-not-found, pattern-ambiguous
+    outcome: str            # pattern, same, moved, has, not-found, ambiguous, changed, no-pattern, data-unused,
+                            # data-not-found, data-ambiguous, outside, region, address, module, no-offset,
+                            # pattern-not-found, pattern-ambiguous
     old: int = None
     new: int = None
+    path: bool = False      # a pointer path follows the place: kept as it was, the tool does not check it
+    inside: bool = False    # a place in data found by the start of its object: as far into it as before
 
 
 @dataclass
@@ -153,7 +162,7 @@ def _branch_signs(image, lo, hi):
 def _search(old, new, offset, length):
     """The offset in the new main of the place at `offset` in the old one: (outcome, new offset)."""
     if not _in_code(old, offset):
-        return 'data', None
+        return _in_data(old, new, offset, length) if old.section_of(offset) == 'data' else ('outside', None)
     p = make_pattern(old, offset, cover=min(length, 4))
     if p is None:
         n = _by_neighbour(old, new, offset, length)
@@ -290,6 +299,199 @@ def _around(old, new, offset, length):
     return 'not-found', None
 
 
+REACH = 16          # instructions after an ADRP in which the code adds the low bits of the address to its page
+FIELDS = 16         # instructions after that in which it uses the fields of an object there
+FIELD = 0x8000      # how far a field may lie after the start of its object, in bytes (an LDR of 8 bytes reaches 32 KB)
+OBJECT = 0x1000     # how far a place in data may lie after the start of the object it is found by, in bytes
+REFERENCES = 12     # code that uses a place in data, at most, looked for in the new main
+AGREE = 3           # places of that code in the new main that give the same new place, for the search to end early
+_ADRP = re.compile(rb'[\x90\xb0\xd0\xf0]')      # the top byte of an ADRP
+
+
+def _adrps(module):
+    """Every ADRP in the module's code, by the page it gives: {page: [(offset, register)]}. Made once per module."""
+    pages = module.__dict__.get('_adrps')
+    if pages is not None:
+        return pages
+    pages = {}
+    image = module.image
+    start, end = module.sections.get('code', (0, len(image)))
+    if module.text_size is not None:
+        end = min(end, module.text_size)
+    for m in _ADRP.finditer(image, start + 3, min(end, len(image))):
+        off = m.start() - 3
+        if off % 4:
+            continue
+        w = arm64.word(image, off)
+        pages.setdefault(arm64.pc_relative_target(w, off), []).append((off, w & 31))
+    module.__dict__['_adrps'] = pages
+    return pages
+
+
+def _signed(value, bits):
+    return value - (1 << bits) if value & (1 << (bits - 1)) else value
+
+
+def _is_add(w):
+    return (w & 0x7F800000) == 0x11000000 and not w & (1 << 22)       # ADD (immediate), not shifted
+
+
+def _offset(w):
+    """(base register, offset, the bits of the word that hold the offset) of an instruction that adds an offset to a
+    base register: ADD (immediate, not shifted), and loads and stores with an unsigned, an unscaled or a pair offset.
+    None for any other instruction."""
+    if _is_add(w):
+        return (w >> 5) & 31, (w >> 10) & 0xFFF, 0xFFF << 10
+    if (w & 0x3B000000) == 0x39000000:                      # LDR, STR and their kinds, unsigned offset
+        scale = 4 if w & (1 << 26) and w & (1 << 23) else w >> 30
+        return (w >> 5) & 31, ((w >> 10) & 0xFFF) << scale, 0xFFF << 10
+    if (w & 0x3B200C00) == 0x38000000:                      # LDUR, STUR and their kinds
+        return (w >> 5) & 31, _signed((w >> 12) & 0x1FF, 9), 0x1FF << 12
+    if (w & 0x3B800000) == 0x29000000:                      # LDP, STP, signed offset
+        scale = 2 + (w >> 30) if w & (1 << 26) else 2 + (w >> 31)
+        return (w >> 5) & 31, _signed((w >> 15) & 0x7F, 7) << scale, 0x7F << 15
+    return None
+
+
+def _is_branch(w):
+    return (w & 0x7C000000) == 0x14000000 or (w & 0xFE000000) == 0x54000000 or \
+        (w & 0x7E000000) in (0x34000000, 0x36000000) or (w & 0xFE000000) == 0xD6000000
+
+
+def _sets(w, reg):
+    """Whether the instruction sets reg, as far as these tools need it: its low five bits name reg, and it is not a
+    store (loads and stores have bit 27 set and bit 25 clear, and a store has bit 22 clear)."""
+    return (w & 31) == reg and not ((w & 0x0A000000) == 0x08000000 and not w & (1 << 22))
+
+
+def _use(image, adrp, reg):
+    """(offset, low bits) of the instruction after the ADRP at adrp that adds the low bits of an address to its page in
+    reg: an ADD, or a load or store with an unsigned offset. None where reg is set anew or a branch comes first."""
+    for off in range(adrp + 4, min(adrp + 4 * (REACH + 1), len(image) - 3), 4):
+        w = arm64.word(image, off)
+        o = _offset(w)
+        if o is not None and o[0] == reg and (_is_add(w) or (w & 0x3B000000) == 0x39000000):
+            return off, o[1]
+        if _is_branch(w) or _sets(w, reg):
+            return None
+    return None
+
+
+def _fields(image, add):
+    """(offset, field offset) of each load or store after the ADD at add that takes its result as the base, until that
+    register is set anew or a branch comes."""
+    reg = arm64.word(image, add) & 31
+    out = []
+    for off in range(add + 4, min(add + 4 * (FIELDS + 1), len(image) - 3), 4):
+        w = arm64.word(image, off)
+        o = _offset(w)
+        if o is not None and o[0] == reg and not _is_add(w):
+            out.append((off, o[1]))
+        if _is_branch(w) or _sets(w, reg):
+            break
+    return out
+
+
+def _references(module, target):
+    """The code in the module that gives the address target: (offset of the ADRP, offset of the instruction that adds
+    the low bits, offset of the load or store that adds the offset of a field, or None), for every ADRP to its page
+    that is used for it, and every ADRP and ADD that give the start of an object whose field at target is used."""
+    out = []
+    image = module.image
+    for page in range(max(0, target - FIELD) & ~0xFFF, (target & ~0xFFF) + 0x1000, 0x1000):
+        for adrp, reg in _adrps(module).get(page, ()):
+            use = _use(image, adrp, reg)
+            if use is None:
+                continue
+            at = page + use[1]
+            if at == target:
+                out.append((adrp, use[0], None))
+            elif at < target and _is_add(arm64.word(image, use[0])):
+                for field, k in _fields(image, use[0]):
+                    if at + k == target:
+                        out.append((adrp, use[0], field))
+                        break
+    out.sort(key=lambda ref: ref[2] is not None)          # the code that gives the address itself first
+    return out
+
+
+def _object_of(module, target):
+    """The start of the object a place in data lies in, as far as the code shows it: the last address before it, less
+    than OBJECT bytes before it, that an ADRP and an ADD give. None where there is none."""
+    best = None
+    for page in range(max(0, target - OBJECT) & ~0xFFF, (target & ~0xFFF) + 0x1000, 0x1000):
+        for adrp, reg in _adrps(module).get(page, ()):
+            use = _use(module.image, adrp, reg)
+            if use is not None and _is_add(arm64.word(module.image, use[0])) and \
+                    target - OBJECT < page + use[1] < target and (best is None or page + use[1] > best):
+                best = page + use[1]
+    return best
+
+
+def _reference_in(old, new, adrp, use, field):
+    """The address that the code at adrp..use (..field) of the old main gives in the new one, where that code is found
+    there and is the same ADRP and the same kinds of instructions, with the same registers; or None."""
+    end = (use if field is None else field) + 4
+    outcome, n = _search(old, new, adrp, end - adrp)
+    if n is None or n + end - adrp > len(new.image):
+        return None
+    a0, a1 = arm64.word(old.image, adrp), arm64.word(new.image, n)
+    if not arm64.is_adrp(a1) or (a0 & 31) != (a1 & 31):
+        return None
+    address = arm64.pc_relative_target(a1, n)
+    for at in (use, field):
+        if at is None:
+            continue
+        w0, w1 = arm64.word(old.image, at), arm64.word(new.image, n + at - adrp)
+        o0, o1 = _offset(w0), _offset(w1)
+        if o1 is None or (w0 & ~o0[2]) != (w1 & ~o1[2]):
+            return None
+        address += o1[1]
+    return address
+
+
+def _in_data(old, new, offset, length):
+    """A place in main's data found by the code that uses it: each ADRP and ADD or load or store that gives its address
+    in the old main, or the start of an object and the field at the place, is searched in the new one like a place in
+    code, and the address the same code gives there is the place in the new build, where every such code that is found
+    gives the same. Where no code uses the place, the start of the object it lies in is found the same way, and the
+    place is as far into it as before (outcome object). Many cheats start at the same place (a pointer to the game's
+    state), so each place is searched once per pair of mains."""
+    memo = new.__dict__.setdefault('_in_data', {})
+    if offset not in memo or memo[offset][0] is not old:
+        memo[offset] = old, _data_search(old, new, offset)
+    outcome, n = memo[offset][1]
+    if n is not None and (new.section_of(n) != 'data' or new.section_of(n + length - 1) != 'data'):
+        return 'data-not-found', None
+    return outcome, n
+
+
+def _agree(old, new, refs):
+    found = {}
+    for ref in refs[:REFERENCES]:
+        n = _reference_in(old, new, *ref)
+        if n is not None:
+            found[n] = found.get(n, 0) + 1
+            if len(found) > 1:
+                return 'data-ambiguous', None
+            if found[n] >= AGREE:
+                break
+    if not found:
+        return 'data-not-found', None
+    return 'found', next(iter(found))
+
+
+def _data_search(old, new, offset):
+    refs = _references(old, offset)
+    if refs:
+        return _agree(old, new, refs)
+    start = _object_of(old, offset)
+    if start is None:
+        return 'data-unused', None
+    outcome, n = _agree(old, new, _references(old, start))
+    return ('object', n + offset - start) if n is not None else (outcome, None)
+
+
 def _expect_at(new, offset, op):
     """Whether the new main holds a patch's or an override's `expect` at offset (writes and reads have none to check)."""
     want = parse_bytes(op.get('expect')) if isinstance(op.get('expect'), str) else None
@@ -315,7 +517,8 @@ def _place(kind, op, key, old, new, old_key, new_key, keys):
         items = parse_pattern(loc['find'])
         hits = _find(new, items, loc.get('section')) if items else []
         return Place(kind, 'pattern' if len(hits) == 1 else 'pattern-not-found' if not hits else 'pattern-ambiguous')
-    length = _length(kind, op)
+    length = 8 if 'path' in loc else _length(kind, op)     # a pointer path starts with a pointer
+    path = 'path' in loc
     if 'offsets' in loc:
         offsets = loc['offsets']
         if new_key in offsets:
@@ -329,7 +532,7 @@ def _place(kind, op, key, old, new, old_key, new_key, keys):
         if kind in ('patch', 'override') and not _expect_at(new, n, op):
             return Place(kind, 'changed', o, n)
         offsets[new_key] = n
-        return Place(kind, 'moved' if n != o else 'same', o, n)
+        return Place(kind, 'moved' if n != o else 'same', o, n, path, outcome == 'object')
     o = integer(loc.get('offset', 0))
     if kind in ('patch', 'override') and _in_code(new, o) and _expect_at(new, o, op) and \
             old.image[o:o + length] == new.image[o:o + length]:
@@ -340,7 +543,7 @@ def _place(kind, op, key, old, new, old_key, new_key, keys):
     if kind in ('patch', 'override') and not _expect_at(new, n, op):
         return Place(kind, 'changed', o, n)
     if n == o:
-        return Place(kind, 'same', o, n)
+        return Place(kind, 'same', o, n, path, outcome == 'object')
     # a fixed offset that moved: per build from now on, the same for every build the file had
     loc.pop('offset', None)
     rest = {k: v for k, v in loc.items() if k != 'module'}
@@ -348,7 +551,7 @@ def _place(kind, op, key, old, new, old_key, new_key, keys):
     loc['module'] = 'main'
     loc['offsets'] = {**{k: o for k in keys}, new_key: n}
     loc.update(rest)
-    return Place(kind, 'moved', o, n)
+    return Place(kind, 'moved', o, n, path, outcome == 'object')
 
 
 def port(data, old, new, old_key=None, new_key=None, version=None):
@@ -409,7 +612,11 @@ WORDS = {
     'ambiguous': 'the code around its place is in the new build more than once',
     'changed': 'its place is found, but the code there is not what it expects',
     'no-pattern': 'the code around its place is not unique even in the old build',
-    'data': 'a place in data: not ported yet (step 2)',
+    'data-unused': 'no code in the old build uses its place in data, or the start of an object it lies in (a place in a '
+                   'memory pool, for example)',
+    'data-not-found': 'the code that uses its place in data is not in the new build',
+    'data-ambiguous': 'the code that uses its place in data gives other places in the new build',
+    'outside': 'its place is outside the old main',
     'region': 'a place in a region with an offset for each build: not ported',
     'address': 'a fixed address: not ported',
     'module': 'a place in a module other than main: not ported',

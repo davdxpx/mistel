@@ -115,6 +115,67 @@ def copied(change=None):
             parse_nso(syn.make_nso(bytes(later), ro, data, bss=0x400, build_id=NEW_ID)))
 
 
+GLOBAL = syn.DATA + 0x10           # a place in the old build's data: a pointer to the game's state
+NEW_DATA = 0x4000                   # where data starts in the new build, whose read-only data is a page longer
+NEW_GLOBAL = NEW_DATA + 0x18        # the same place there, after a value the new build added before it
+USERS = (0x1100, 0x1180)            # functions that use it: one loads the pointer, one takes its address
+
+
+def adrp(reg, pc, target):
+    imm = ((target & ~0xFFF) - (pc & ~0xFFF)) >> 12
+    return 0x90000000 | (imm & 3) << 29 | (imm >> 2 & 0x7FFFF) << 5 | reg
+
+
+def user(text, at, target, add=False, field=0x24):
+    """A function at `at` that loads the pointer at target and reads a field of what it points to, or with add takes
+    the address of the object at target and reads its field: adrp x8; ldr x8, [x8, #lo] or add x8, x8, #lo;
+    ldr w0, [x8, #field]; ret."""
+    lo = target & 0xFFF
+    use = 0x91000108 | lo << 10 if add else 0xF9400108 | (lo // 8) << 10
+    text[at:at + 28] = syn.words(0xA9BF7BFD, 0x910003FD, adrp(8, at + 8, target), use, 0xB9400100 | field // 4 << 10,
+                                 0xA8C17BFD, 0xD65F03C0)
+
+
+def with_data(targets=(NEW_GLOBAL, NEW_GLOBAL), gone=False, field=0x24):
+    """The old module with USERS of GLOBAL, and a new one whose code moved by SHIFT and whose data moved to NEW_DATA,
+    with USERS of targets there (or none, with gone), the second one reading the object's field at field."""
+    text, ro, data = syn.sample_code()
+    text = bytearray(text)
+    for at, add in zip(USERS, (False, True)):
+        user(text, at, GLOBAL, add)
+    later = bytearray(syn.words(*(syn.FILLER * 2)[:syn.SHIFT // 4]) + bytes(text[:syn.TEXT_SIZE - syn.SHIFT]))
+    for at, add, target in zip(USERS, (False, True), targets):
+        if gone:
+            later[at + syn.SHIFT:at + syn.SHIFT + 28] = syn.words(*([0xD503201F] * 7))
+        else:
+            user(later, at + syn.SHIFT, target, add, field if add else 0x24)
+    return (parse_nso(syn.make_nso(bytes(text), ro, data, bss=0x400)),
+            parse_nso(syn.make_nso(bytes(later), ro + bytes(0x1000), data, bss=0x400, build_id=NEW_ID)))
+
+
+DATA_FILE = FILE.replace('''[[cheat]]
+id = "heap"''', f'''[[cheat]]
+id = "state"
+name = "Through a pointer"
+
+  [[cheat.write]]
+  at = {{ module = "main", offset = 0x{GLOBAL:X}, path = [0x24] }}
+  type = "u32"
+  value = 9
+
+[[cheat]]
+id = "unused"
+name = "A place no code uses"
+
+  [[cheat.write]]
+  at = {{ module = "main", offsets = {{ "1.0.0" = 0x{syn.DATA + 8:X} }} }}
+  type = "u32"
+  value = 1
+
+[[cheat]]
+id = "heap"''')
+
+
 class PortTest(unittest.TestCase):
     def test_places_move_with_the_code(self):
         p = port.port(FILE.encode(), old_module(), new_module(), version='1.0.1')
@@ -124,7 +185,7 @@ class PortTest(unittest.TestCase):
         self.assertEqual((by['money'].places[0].old, by['money'].places[0].new), (OLD, NEW))
         self.assertEqual(by['branch'].outcome, 'ported')
         self.assertEqual(by['by-pattern'].outcome, 'fits')
-        self.assertEqual(by['data-flag'].outcome, 'data')
+        self.assertEqual(by['data-flag'].outcome, 'data-unused')
         self.assertEqual(by['heap'].outcome, 'fits')
         self.assertTrue(by['raw-only'].raw)
         f = mncf.load(p.text.encode())
@@ -178,6 +239,48 @@ class PortTest(unittest.TestCase):
         old, new = copied([(NEW - 0x30, 0xD503201F), (NEW + 0x50, 0xD503201F)])
         p = port.port(FILE.encode(), old, new, version='1.0.1')
         self.assertEqual({c.id: c.outcome for c in p.cheats}['money'], 'no-pattern')
+
+    def test_a_place_in_data_found_by_the_code_that_uses_it(self):
+        old, new = with_data()
+        self.assertEqual(port._references(old, GLOBAL), [(USERS[0] + 8, USERS[0] + 12, None),
+                                                         (USERS[1] + 8, USERS[1] + 12, None)])
+        p = port.port(DATA_FILE.encode(), old, new, version='1.0.1')
+        by = {c.id: c for c in p.cheats}
+        self.assertEqual(by['data-flag'].outcome, 'ported')
+        self.assertEqual((by['data-flag'].places[0].old, by['data-flag'].places[0].new), (GLOBAL, NEW_GLOBAL))
+        self.assertEqual(by['state'].outcome, 'ported')
+        self.assertTrue(by['state'].places[0].path)
+        self.assertEqual(by['unused'].outcome, 'data-unused')
+        f = mncf.load(p.text.encode())
+        self.assertEqual(f.cheat('data-flag').ops[0].at.offsets, {'1.0.0': GLOBAL, '1.0.1': NEW_GLOBAL})
+        state = f.cheat('state').ops[0].at
+        self.assertEqual((state.offsets, state.path), ({'1.0.0': GLOBAL, '1.0.1': NEW_GLOBAL}, [0x24]))
+
+    def test_a_field_of_an_object_in_data(self):
+        # the second function takes the address of the object at GLOBAL and reads its field at 0x24; in the new build
+        # that field is at 0x28. A place no code uses is found by the start of its object, as far into it as before.
+        old, new = with_data(field=0x28)
+        self.assertEqual(port._references(old, GLOBAL + 0x24), [(USERS[1] + 8, USERS[1] + 12, USERS[1] + 16)])
+        self.assertEqual(port._data_search(old, new, GLOBAL + 0x24), ('found', NEW_GLOBAL + 0x28))
+        self.assertEqual(port._references(old, GLOBAL + 0x30), [])
+        self.assertEqual(port._data_search(old, new, GLOBAL + 0x30), ('object', NEW_GLOBAL + 0x30))
+        self.assertEqual(port._data_search(old, new, syn.DATA + 8), ('data-unused', None))     # before the object
+        field = DATA_FILE.replace(f'0x{syn.DATA + 8:X}', f'0x{GLOBAL + 0x30:X}')
+        p = port.port(field.encode(), old, new, version='1.0.1')
+        unused = {c.id: c for c in p.cheats}['unused']
+        self.assertEqual((unused.outcome, unused.places[0].new, unused.places[0].inside), ('ported', NEW_GLOBAL + 0x30,
+                                                                                          True))
+
+    def test_code_that_uses_a_place_in_data_gives_two_places(self):
+        # one of the functions uses another place in the new build: which one is the cheat's is not known
+        old, new = with_data((NEW_GLOBAL, NEW_GLOBAL + 8))
+        p = port.port(DATA_FILE.encode(), old, new, version='1.0.1')
+        self.assertEqual({c.id: c.outcome for c in p.cheats}['data-flag'], 'data-ambiguous')
+
+    def test_code_that_uses_a_place_in_data_is_gone(self):
+        old, new = with_data(gone=True)
+        p = port.port(DATA_FILE.encode(), old, new, version='1.0.1')
+        self.assertEqual({c.id: c.outcome for c in p.cheats}['data-flag'], 'data-not-found')
 
     def test_the_search_finds_what_find_all_finds(self):
         m = old_module()
@@ -241,7 +344,7 @@ class PortTest(unittest.TestCase):
                                  '--version', '1.0.1', '-v'])
             self.assertEqual(code, 0, out.getvalue())
             self.assertIn('2 ported, 2 fit as they are, 2 not', out.getvalue())
-            self.assertIn('data-flag: a place in data: not ported yet (step 2)', out.getvalue())
+            self.assertIn('data-flag: no code in the old build uses its place in data, or the start', out.getvalue())
             self.assertIn('raw-only: only raw code, for the old build: not ported yet (step 3)', out.getvalue())
             self.assertTrue((d / 'cheats.ported.mncf').is_file())
 
