@@ -6,14 +6,16 @@ A mistletoe grows into a host tree and lives from it. Mistel grows into a game's
 
 ## Parts
 
+The work goes into the cheat format and its tools first. Muninn, the adapters, the SDK and the lab come after them.
+
 | Part | Folder | What it does | Status | License |
 |---|---|---|---|---|
-| Mistel Native Cheat Format (`.mncf`) | [`format/`](format/) | One cheat file per game for all its versions and every way it runs, made for native recompilations and native runtimes on any platform: guest memory and native code as separate address spaces, byte patterns instead of fixed addresses, a check of the original bytes before every write, typed values, groups, presets, extensions and signatures | [Spec draft](format/spec/mncf-1.md), libraries in Python and Java to read, write and convert, a C library to read, conformance suite | MIT |
-| Tools | [`tools/`](tools/) | The `mistel` command for authors: check a file, convert cheats from other formats, make patterns, port cheats to a new version, sign and pack | Planned | GPL-3.0 |
-| Muninn | [`muninn/`](muninn/) | Analysis: memory scans, pointer paths, call traces and watchpoints, the ground work for cheats, signatures and adapters | Planned | GPL-3.0 |
-| Adapters | [`adapters/`](adapters/) | What Mistel knows about a game engine, so that one finding holds for every game on it. Unreal Engine 4.23 and later first | Planned | GPL-3.0 |
-| SDK | [`sdk/`](sdk/) | Helper code in C for companions and code mods: hooks, a mailbox to the launcher, and guards (pointer and vtable checks, state gates, build gates, crash-loop quarantine) | Planned | GPL-3.0 |
-| Lab | [`lab/`](lab/) | The test loop on a real Android handheld: start a test build, run a scenario, collect the log | Planned | GPL-3.0 |
+| Mistel Native Cheat Format (`.mncf`) | [`format/`](format/) | One cheat file per game for all its versions and every way it runs, made for native recompilations and native runtimes on any platform: guest memory and native code as separate address spaces, byte patterns instead of fixed addresses, a check of the original bytes before every write, typed values, groups, presets, extensions and signatures | [Spec `mncf/1`](format/spec/mncf-1.md) (draft) with packs, signatures and new versions of a file; libraries in Python and Java to read, write and convert (Atmosphère cheats and IPS, IPS32 and IPSwitch patch files); a C library to read, evaluate and run; conformance suite | MIT |
+| Tools | [`tools/`](tools/) | The `mistel` command for authors: check a file, convert cheats from other formats, make patterns, port cheats to a new version, sign and pack, release new versions of a file | [Version 1](tools/README.md); porting covers places in code so far | GPL-3.0 |
+| Muninn | [`muninn/`](muninn/) | Analysis: memory scans, pointer paths, call traces and watchpoints, the ground work for cheats, signatures and adapters | Later | GPL-3.0 |
+| Adapters | [`adapters/`](adapters/) | What Mistel knows about a game engine, so that one finding holds for every game on it. Unreal Engine 4.23 and later first | Later | GPL-3.0 |
+| SDK | [`sdk/`](sdk/) | Helper code in C for companions and code mods: hooks, a mailbox to the launcher, and guards (pointer and vtable checks, state gates, build gates, crash-loop quarantine) | Later | GPL-3.0 |
+| Lab | [`lab/`](lab/) | The test loop on a real Android handheld: start a test build, run a scenario, collect the log | Later | GPL-3.0 |
 
 How the parts fit together: [docs/architecture.md](docs/architecture.md).
 
@@ -25,7 +27,7 @@ How the parts fit together: [docs/architecture.md](docs/architecture.md).
 
 ## Used by
 
-- **Peanuts Native** (planned): reads `.mncf` files, checks their signatures against Mistel's public key and shows the result.
+- **[Peanuts Native](https://github.com/igawa6/peanuts-native)**, since version 0.1.10, with the Java library from [`format/lib/java/`](format/lib/java/). For each cheat file a player adds, it keeps check data: the file as Mistel's converter writes it with the game's own main module. After a game update it finds each cheat's place again and checks the code there before the cheat writes. The player's own files stay as they are.
 
 Other projects are welcome to read `.mncf` too. That is why the format and its libraries are MIT.
 
