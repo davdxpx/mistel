@@ -206,10 +206,10 @@ jobs:
         include:
           - name: Linux
             os: ubuntu-latest
-            runner: target/debug/examples/mistel
+            runner: ../target/debug/examples/mistel
           - name: Windows
             os: windows-latest
-            runner: target/debug/examples/mistel.exe
+            runner: ../target/debug/examples/mistel.exe
     defaults:
       run:
         shell: bash

@@ -2,7 +2,7 @@
 resolver = "2"
 members = [
     "src-tauri",
-    # "core",  the mistel-core crate (port, release, keys, check, library index)
+    "core",
 ]
 
 [workspace.package]

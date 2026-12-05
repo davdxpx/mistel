@@ -14,12 +14,14 @@ The crate `mistel-core`: what the Mistel desktop app does without its window. Th
 
 ## Tests
 
+The crate is a member of the Cargo workspace in `app/`, so its build output lands in `app/target`.
+
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --example mistel
-python tests/parity.py target/debug/examples/mistel
+python tests/parity.py ../target/debug/examples/mistel
 ```
 
 - `cargo test` runs the unit tests, the library index on made-up files, packs and dumps, and property tests that feed broken bytes to everything that reads untrusted input: files, packs and dumps found by a scan, key backups, and the code modules a port reads.

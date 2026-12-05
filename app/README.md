@@ -22,7 +22,7 @@ Built with [Tauri 2](https://tauri.app): a Rust backend and the system's web vie
 | `ui/src/styles/` | The design tokens and the fonts |
 | `src-tauri/` | The Tauri shell in Rust: the window and the commands the interface calls |
 
-The work itself (port, release, keys, check, the library index) goes into the `mistel-core` crate in `core/`, beside `src-tauri/` in the same Cargo workspace.
+The work itself (port, release, keys, check, the library index) is the `mistel-core` crate in `core/`, beside `src-tauri/` in the same Cargo workspace ([core/README.md](core/README.md)).
 
 ## Build and run
 
