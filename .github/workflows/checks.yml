@@ -119,6 +119,84 @@ jobs:
           cmake --build build
           file build/libmncf.a build/mncf_conformance build/mncf_unit
 
+  rust-library:
+    name: Rust library, ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+            runner: target/debug/examples/conformance
+          - name: Windows
+            os: windows-latest
+            runner: target/debug/examples/conformance.exe
+    defaults:
+      run:
+        shell: bash
+        working-directory: format/lib/rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Rust stable with rustfmt and Clippy
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - name: Formatting and Clippy
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+      - name: Unit tests and broken inputs
+        run: cargo test --locked
+      - name: The dump, byte for byte as Python's, conversion cases included
+        run: |
+          cargo build --locked --example conformance
+          python tests/compare_dump.py "${{ matrix.runner }}"
+
+  rust-c-interface:
+    name: Rust library, C interface
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: format/lib/rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: cbindgen
+        run: cargo install cbindgen --locked --version 0.29.4
+      - name: The header is the one cbindgen makes
+        run: cbindgen --config cbindgen.toml --output include/mncf.h --verify
+      - name: A C host and a C++ host
+        run: |
+          cargo build --release --locked
+          gcc -std=c99 -Wall -Wextra -Werror -Iinclude tests/c_abi.c target/release/libmncf.a -lpthread -ldl -lm -o c_abi
+          ./c_abi
+          g++ -std=c++11 -Wall -Werror -Iinclude -x c++ -fsyntax-only include/mncf.h
+
+  rust-fuzz:
+    name: Rust library, fuzzing the readers
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: format/lib/rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust nightly and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install cargo-fuzz --locked
+      - name: Each target for two minutes
+        run: |
+          for target in toml zip nso load convert; do
+            cargo +nightly fuzz run "$target" -- -max_total_time=120 -rss_limit_mb=2048 -max_len=65536
+          done
+      - name: The inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: format/lib/rust/fuzz/artifacts
+
   tools:
     name: mistel tools
     runs-on: ubuntu-latest
