@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "src-tauri",
+    # "core",  the mistel-core crate (port, release, keys, check, library index)
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "GPL-3.0-only"
+repository = "https://github.com/davdxpx/mistel"
+publish = false
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true
