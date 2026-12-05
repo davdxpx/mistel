@@ -197,6 +197,41 @@ jobs:
           name: fuzz-artifacts
           path: format/lib/rust/fuzz/artifacts
 
+  app-core:
+    name: App core, ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+            runner: target/debug/examples/mistel
+          - name: Windows
+            os: windows-latest
+            runner: target/debug/examples/mistel.exe
+    defaults:
+      run:
+        shell: bash
+        working-directory: app/core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Rust stable with rustfmt and Clippy
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - name: Formatting and Clippy
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+      - name: Unit, library and property tests
+        run: cargo test --locked
+      - name: The same results as the Python tools
+        run: |
+          cargo build --locked --example mistel
+          python tests/parity.py "${{ matrix.runner }}"
+
   tools:
     name: mistel tools
     runs-on: ubuntu-latest
