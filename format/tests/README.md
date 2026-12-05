@@ -11,7 +11,7 @@ Made-up `.mncf` files and `.mncp` packs, each with the result every reader of `m
 | `updates/` | One update case per `.toml` file: a file or pack the runtime holds and a new one, whether the new one is taken as a new version, what the player sees, and what the player set, moved over ([spec, section 17](../spec/mncf-1.md#17-updates)); `updates/files/` holds the files |
 | `sign.py` | Writes the signed files from their unsigned sources |
 
-The libraries run the whole suite: `python format/lib/python/tests/conformance.py`, `sh format/lib/java/build.sh` and, for C, `mncf_conformance format/tests` (see [`lib/c/`](../lib/c/), which has no converter yet and leaves the conversion cases out). Their `--dump` output is the same, case for case; `format/lib/c/tests/compare_dump.py` compares the C runner's with Python's byte for byte.
+The libraries run the whole suite: `python format/lib/python/tests/conformance.py`, `sh format/lib/java/build.sh`, for C `mncf_conformance format/tests` (see [`lib/c/`](../lib/c/), which has no converter yet and leaves the conversion cases out), and for Rust `cargo run --example conformance -- format/tests --dump` in [`lib/rust/`](../lib/rust/). Their `--dump` output is the same, case for case; `format/lib/c/tests/compare_dump.py` and `format/lib/rust/tests/compare_dump.py` compare the C and Rust runners' with Python's byte for byte, the Rust one with the conversion cases.
 
 ## A file case
 

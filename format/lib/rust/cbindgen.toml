@@ -1,0 +1,27 @@
+# Generates include/mncf.h from src/ffi.rs: cbindgen --config cbindgen.toml --output include/mncf.h
+language = "C"
+include_guard = "MNCF_RUST_H"
+cpp_compat = true
+style = "both"
+documentation_style = "c"
+usize_is_size_t = true
+sys_includes = ["stddef.h", "stdint.h"]
+no_includes = true
+header = """/*
+ * mncf.h: the C interface of the Rust library for the Mistel Native Cheat Format, version 1 (mncf/1).
+ *
+ * Generated from src/ffi.rs by cbindgen; do not edit. The reading part has the names, structures and meaning of
+ * the C library's mncf.h (format/lib/c/include/mncf.h), so a host can link either library for loading, trust,
+ * evaluating and the pass engine. Writing, converting and the names of a file's cheats are only here.
+ * MIT License, as all of format/.
+ */"""
+
+[export]
+exclude = ["MAX_FILE", "PAGE", "MAX_IMAGE", "MAX_ENTRIES", "MAX_TOTAL", "MAX_NESTING", "MAX_ID", "MAX_URL", "MAX_REDIRECTS", "AtmosphereLimits", "NSO_HEADER", "ATMOSPHERE_LIMITS", "NO_LIMITS", "MAX_DEPTH"]
+include = ["mncf_status", "mncf_number_kind", "mncf_state", "mncf_type", "mncf_op_kind", "mncf_action", "mncf_compare", "mncf_when_value", "mncf_uses", "mncf_change_kind"]
+
+[parse]
+parse_deps = false
+
+[enum]
+prefix_with_name = false
