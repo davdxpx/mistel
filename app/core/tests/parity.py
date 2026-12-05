@@ -4,7 +4,7 @@
 the two use different deflate encoders.
 
     cargo build --example mistel
-    python tests/parity.py target/debug/examples/mistel
+    python tests/parity.py ../target/debug/examples/mistel
 
 Exits with 1 and names each difference where they differ.
 """

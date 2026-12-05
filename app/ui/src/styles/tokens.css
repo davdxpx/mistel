@@ -1,0 +1,95 @@
+/* Design tokens and base classes of the Mistel design system, as the approved canvas defines them
+   (design/mistel-app/gen.py, System board). Leaf is the place, ink is the action; ochre and vermilion
+   only ever mean a state. Rows, rules and 5px corners: no cards, shadows or gradients. */
+:root {
+  --paper: #ffffff;
+  --ink: #171a12;
+  --ink2: #4a5043;
+  --ink3: #687060;
+  --rule: #e4e6de;
+  --rule2: #cdd1c3;
+  --wash: #f5f6f0;
+  --sel: #eef2d6;
+  --leaf: #c2d046;
+  --leafdk: #afbe33;
+  --ok: #4f6a0e;
+  --okbg: #eef3d3;
+  --warn: #9a5b00;
+  --warnbg: #fbefd9;
+  --bad: #c2321a;
+  --badbg: #fbe4de;
+  --cell-ok: #8da623;
+  --cell-warn: #e0a43a;
+  --cell-bad: #d9573f;
+  --cell-off: #d8dbd0;
+  --ink-hover: #2c3123;
+  --bar-text: #dde3cf;
+  --bar-rule: #333829;
+  --sw-off: #b9beaf;
+  --radius: 5px;
+  --sans: 'Familjen Grotesk', system-ui, sans-serif;
+  --monof: 'IBM Plex Mono', ui-monospace, monospace;
+  /* Motion: short and calm. Durations drop to 0 when the system asks for reduced motion. */
+  --t-fast: 120ms;
+  --t-mid: 200ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  :root { --t-fast: 0ms; --t-mid: 0ms; }
+  *, *::before, *::after { animation-duration: 0ms !important; transition-duration: 0ms !important; }
+}
+* { box-sizing: border-box; min-width: 0; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--paper); }
+body { font: 14px/1.45 var(--sans); color: var(--ink); -webkit-font-smoothing: antialiased; user-select: none; cursor: default; }
+input, textarea, [contenteditable], .selectable { user-select: text; }
+.mono { font-family: var(--monof); }
+a { color: inherit; text-decoration: none; }
+button, input, select, textarea { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+
+.phead { display: flex; align-items: flex-end; gap: 16px; padding: 18px 24px 14px; border-bottom: 1px solid var(--rule); }
+.phead h1 { margin: 0; font-size: 28px; line-height: 1.05; letter-spacing: -0.02em; font-weight: 700; }
+.sub { color: var(--ink2); font-size: 14px; padding-bottom: 2px; }
+.push { margin-left: auto; }
+
+.btn { height: 32px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 0 12px; border: 1px solid var(--rule2); border-radius: var(--radius); background: var(--paper); font-weight: 500; font-size: 14px; cursor: pointer; white-space: nowrap; transition: background-color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease); }
+.btn:hover { background: var(--wash); }
+.btn:active { transform: scale(0.98); }
+.btn:disabled { opacity: 0.5; cursor: default; transform: none; }
+.btn.pri { background: var(--ink); border-color: var(--ink); color: #ffffff; }
+.btn.pri:hover { background: var(--ink-hover); }
+.btn.bad { color: var(--bad); border-color: #e9b5aa; }
+.btn.bad:hover { background: var(--badbg); }
+.kbd { font: 500 13px var(--monof); padding: 0 5px; border: 1px solid var(--rule2); border-bottom-width: 2px; border-radius: 4px; color: var(--ink2); background: var(--paper); line-height: 18px; white-space: nowrap; }
+.btn.pri .kbd { background: var(--ink-hover); border-color: var(--ink2); color: var(--bar-text); }
+
+.fld { height: 32px; border: 1px solid var(--rule2); border-radius: var(--radius); padding: 0 10px; background: var(--paper); font-size: 14px; width: 100%; transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease); }
+.fld:hover { border-color: var(--ink3); }
+.fld:focus { outline: 2px solid var(--ink); outline-offset: 1px; }
+.fld::placeholder { color: var(--ink3); }
+.fld:disabled { background: var(--wash); color: var(--ink3); border-color: var(--rule2); }
+label.f { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--ink2); font-weight: 500; }
+label.f .fld { color: var(--ink); font-weight: 400; }
+
+.h2 { font-size: 18px; font-weight: 700; letter-spacing: -0.01em; margin: 0; }
+.h3 { font-size: 14px; font-weight: 700; margin: 0; }
+.meta { font-size: 13px; color: var(--ink3); }
+.note { font-size: 13px; color: var(--ink2); line-height: 1.5; }
+
+.thead { display: grid; align-items: center; gap: 12px; height: 34px; padding: 0 24px; background: var(--wash); border-bottom: 1px solid var(--rule); font-size: 13px; color: var(--ink2); font-weight: 500; }
+.row { display: grid; align-items: center; gap: 12px; min-height: 44px; padding: 0 24px; border: 0; border-bottom: 1px solid var(--rule); background: none; text-align: left; width: 100%; cursor: pointer; font-size: 14px; transition: background-color var(--t-fast) var(--ease); }
+.row:hover { background: var(--wash); }
+.row.on { background: var(--sel); }
+
+.sq { width: 9px; height: 9px; flex-shrink: 0; display: inline-block; transition: background-color var(--t-mid) var(--ease); }
+.st { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 500; white-space: nowrap; }
+.ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); } .mute { color: var(--ink3); }
+.sq.ok { background: var(--cell-ok); } .sq.warn { background: var(--cell-warn); } .sq.bad { background: var(--cell-bad); } .sq.off { background: var(--cell-off); }
+
+.insp { border-left: 1px solid var(--rule); display: flex; flex-direction: column; min-height: 0; overflow: auto; }
+.sect { padding: 16px 20px; border-bottom: 1px solid var(--rule); display: flex; flex-direction: column; gap: 10px; }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; font-size: 14px; margin: 0; }
+.kv dt { color: var(--ink2); } .kv dd { margin: 0; text-align: right; }
+.code { font: 13px/1.75 var(--monof); background: var(--wash); border: 1px solid var(--rule); border-radius: var(--radius); padding: 10px 12px; white-space: pre; overflow: auto; margin: 0; color: var(--ink2); user-select: text; }
+.tag { font-size: 13px; padding: 1px 7px; border-radius: 4px; background: var(--wash); border: 1px solid var(--rule); white-space: nowrap; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--leaf); display: inline-block; flex-shrink: 0; }

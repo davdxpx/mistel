@@ -206,10 +206,10 @@ jobs:
         include:
           - name: Linux
             os: ubuntu-latest
-            runner: target/debug/examples/mistel
+            runner: ../target/debug/examples/mistel
           - name: Windows
             os: windows-latest
-            runner: target/debug/examples/mistel.exe
+            runner: ../target/debug/examples/mistel.exe
     defaults:
       run:
         shell: bash
@@ -260,3 +260,49 @@ jobs:
           python -m pip install capstone lz4
           python -m unittest discover -s tools/tests -v
           python -m unittest discover -s format/lib/python/tests -v
+
+  app:
+    name: Mistel app, ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-24.04
+          - name: Windows
+            os: windows-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: WebKitGTK and the other Linux libraries of Tauri
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Rust stable with rustfmt and Clippy
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - name: Interface packages and the app icons
+        run: |
+          npm ci
+          npm run icons
+      - name: Interface checks, tests and build
+        run: |
+          npm run check
+          npm test
+          npm run build
+      - name: Formatting, Clippy and tests
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+      - name: The app, built without bundling
+        run: npx tauri build --no-bundle

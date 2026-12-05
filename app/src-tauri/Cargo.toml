@@ -1,0 +1,24 @@
+[package]
+name = "mistel-app"
+description = "Mistel: manage, make and port .mncf cheats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "mistel_app"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "mistel"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
