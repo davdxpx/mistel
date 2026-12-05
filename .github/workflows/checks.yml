@@ -227,6 +227,15 @@ jobs:
           cargo clippy --all-targets --locked -- -D warnings
       - name: Unit, library and property tests
         run: cargo test --locked
+      - name: A key in the Secret Service
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y -qq gnome-keyring dbus-x11 > /dev/null
+          dbus-run-session -- sh -c 'echo test | gnome-keyring-daemon --unlock --components=secrets > /dev/null &&
+            cargo test --locked --lib -- --ignored keychain'
+      - name: A key in the Windows Credential Manager
+        if: runner.os == 'Windows'
+        run: cargo test --locked --lib -- --ignored keychain
       - name: The same results as the Python tools
         run: |
           cargo build --locked --example mistel
