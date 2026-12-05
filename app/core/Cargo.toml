@@ -1,0 +1,23 @@
+[package]
+name = "mistel-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+description = "What the Mistel app does without its window: port, release, keys, check and the library index"
+repository = "https://github.com/davdxpx/mistel"
+publish = false
+
+[dependencies]
+mncf = { path = "../../format/lib/rust" }
+serde = { version = "1", features = ["derive"] }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+getrandom = "0.3"
+zeroize = "1"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+serde_json = "1"
