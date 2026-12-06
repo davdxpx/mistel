@@ -45,7 +45,8 @@ To remove Mistel: Windows Settings, Apps, Mistel, Uninstall; `sudo apt remove mi
 | `ui/src/styles/` | The design tokens and the fonts |
 | `src-tauri/` | The Tauri shell in Rust: the window and the commands the interface calls; `editor.rs` reads, changes, checks and saves cheat files through the format library; `launch.rs` takes the files the system hands to Mistel; `update.rs` the in-app updates |
 | `src-tauri/linux/` | The file types for Linux desktops, installed with the `.deb` and `.rpm` packages |
-| `scripts/` | The app's version (`version.py`) and the update manifest of a release (`update_manifest.py`), with their tests |
+| `src-tauri/windows/` | Hooks of the Windows setup.exe: the uninstaller also removes the `.mncf` and `.mncp` keys |
+| `scripts/` | The app's version (`version.py`), the update manifest of a release (`update_manifest.py`), with their tests, and the install checks the release workflow runs on what it built (`install-check.ps1`, `install-check.sh`) |
 
 The work itself (port, release, keys, check, the library index) is the `mistel-core` crate in `core/`, beside `src-tauri/` in the same Cargo workspace ([core/README.md](core/README.md)).
 

@@ -4,7 +4,7 @@ How a release of the Mistel app is made, what it contains, and the two decisions
 
 ## What a release is
 
-A tag `app-v<version>` on `main` starts the [App release](../.github/workflows/app-release.yml) workflow. It builds on Windows and Linux, runs the app's checks (`npm run check`, `npm test`, `cargo fmt --check`, `cargo clippy`, `cargo test`, the version check) and makes a **draft** GitHub Release with:
+A tag `app-v<version>` on `main` starts the [App release](../.github/workflows/app-release.yml) workflow. It builds on Windows and Linux, runs the app's checks (`npm run check`, `npm test`, `cargo fmt --check`, `cargo clippy`, `cargo test`, the version check), installs what it built (`scripts/install-check.ps1` for the setup.exe and the MSI, `scripts/install-check.sh` for the .deb and the AppImage: install, open a made-up cheat file the way a double click does, uninstall, nothing left) and makes a **draft** GitHub Release with:
 
 | File | For |
 |---|---|
@@ -18,7 +18,7 @@ A tag `app-v<version>` on `main` starts the [App release](../.github/workflows/a
 
 The release notes are GitHub's list of the pull requests merged since the last `app-v` tag (all of them for the first release). The release stays a draft until it is published by hand.
 
-The same workflow runs as a dry run, with the same files kept as workflow artifacts and no release: by hand (Actions, App release, Run workflow, any branch), and on every pull request that changes the packaging (the workflow, `app/scripts/`, `tauri.conf.json`, `src-tauri/linux/`).
+The same workflow runs as a dry run, with the same files kept as workflow artifacts and no release: by hand (Actions, App release, Run workflow, any branch), and on every pull request that changes the packaging (the workflow, `app/scripts/`, `tauri.conf.json`, `src-tauri/linux/`, `src-tauri/windows/`).
 
 ## The version
 
@@ -36,7 +36,7 @@ CI runs the check on every pull request (job "Mistel app, one version everywhere
 ## Checklist
 
 1. Everything that should be in the release is merged on `main`, and the checks on `main` are green.
-2. **Dry run:** Actions, App release, Run workflow, on `main`. Download the artifact `release-files` and go through the install checks below on Windows and on Linux.
+2. **Dry run:** Actions, App release, Run workflow, on `main`. The workflow installs and uninstalls each installer itself; download the artifact `release-files` and go through the install checks below by hand once on Windows and once on Linux, with a real double click.
 3. **Version:** on a branch, `python app/scripts/version.py set <version>`, commit "Mistel app <version>", open a pull request, merge it.
 4. **Tag** the merged commit on `main` and push the tag:
    ```bash

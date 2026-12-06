@@ -15,6 +15,7 @@ on:
       - app/scripts/**
       - app/src-tauri/tauri.conf.json
       - app/src-tauri/linux/**
+      - app/src-tauri/windows/**
 
 permissions:
   contents: read
@@ -100,6 +101,13 @@ jobs:
             if [ -f "$f.sig" ]; then cp "$f.sig" ../dist/; fi
           done
           ls -l ../dist
+      - name: Install, open a cheat file, uninstall (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/install-check.ps1 ../dist
+      - name: Install, open a cheat file, uninstall (Linux)
+        if: runner.os == 'Linux'
+        run: sh scripts/install-check.sh ../dist
       - uses: actions/upload-artifact@v4
         with:
           name: installers-${{ matrix.name }}
