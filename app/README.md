@@ -13,7 +13,7 @@ Built with [Tauri 2](https://tauri.app): a Rust backend and the system's web vie
 | Library: the games in the folders you choose, the fit of each cheat per game version, where the cheats run; scan with progress, only changed files read again | Done |
 | Packs: what each pack holds and whether it checks out, copying its cheats to the places they run | Done |
 | Import and convert, Port, Release and sign, Test on a device, Muninn, Settings | Empty frames; each screen comes with its own area |
-| Installers for Windows and Linux; `.mncf` and `.mncp` files open in Mistel by double click, always in the one open window; a release workflow; in-app updates, off until an update key exists ([RELEASING.md](RELEASING.md)) | Done |
+| Installers for Windows and Linux; `.mncf` and `.mncp` files open in Mistel by double click, always in the one open window; a release workflow; in-app updates, signed offline by the maintainer ([RELEASING.md](RELEASING.md)) | Done |
 
 ## Install
 

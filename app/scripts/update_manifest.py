@@ -3,7 +3,7 @@
 Takes the installers in <folder> and their .sig files (made by the Tauri bundler, or offline with
 `tauri signer sign`) and writes <folder>/latest.json, with one entry per installer kind
 (windows-x86_64-nsis, linux-x86_64-deb, ...) and one per system for older clients. Writes nothing when no
-installer is signed (updates are off then), and refuses a release where only some are.
+installer is signed (the release is then signed offline, see RELEASING.md), and refuses a release where only some are.
 <repo> defaults to $GITHUB_REPOSITORY, else davdxpx/mistel.
 """
 import json
@@ -71,7 +71,7 @@ def main(args):
     now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     data = manifest(folder, tag, repo, now)
     if data is None:
-        print('update_manifest: no signed installer, no latest.json (updates are off)')
+        print('update_manifest: no signed installer, no latest.json (sign the release offline: app/RELEASING.md)')
         return 0
     (folder / 'latest.json').write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8', newline='\n')
     print(f'update_manifest: latest.json for {", ".join(sorted(data["platforms"]))}')
