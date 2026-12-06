@@ -1,6 +1,6 @@
 # Releasing the app
 
-How a release of the Mistel app is made, what it contains, and the two decisions that are still open: the update key and Windows code signing.
+How a release of the Mistel app is made, what it contains, how its updates are signed, and where Windows code signing stands.
 
 ## What a release is
 
@@ -62,22 +62,22 @@ CI runs the check on every pull request (job "Mistel app, one version everywhere
 
 ## Updates
 
-**Off today.** The app has the updater built in (`src-tauri/src/update.rs`), but `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` is empty, so it never looks for updates and makes no request; "Check for updates" in the command palette says "Updates are off in this build".
+**On.** The update key's public half is in `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`, so every build looks for updates once at every start (quietly: a note only when there is one) and from "Check for updates". Until the first release has a `latest.json`, the check finds nothing and says nothing.
 
 **How it works once on.** At start, and from "Check for updates" in the command palette (Ctrl K), the app reads `https://github.com/davdxpx/mistel/releases/latest/download/latest.json`. When that names a newer version, a note offers "Update". The app downloads the installer of the same kind it was installed from (setup.exe, MSI, AppImage, deb or rpm), checks its signature against the public key built into the app, and also that the signature was made for that version (`requireSignedVersion`, so an old release cannot be served as a new one). Then it installs it and starts again. On Windows the installer runs with a progress bar only; a deb or rpm asks for the administrator password (pkexec).
 
-### What is needed (David's decision)
+### The key and signing (decided by the maintainer, 2026-12-06)
 
-1. **One key pair**, made once with the Tauri CLI (a minisign key, protected by a password):
+1. **One key pair**, made once with the Tauri CLI (a minisign key, protected by a password). Done: the maintainer keeps the private key and its password offline.
    ```bash
    cd app
    npx tauri signer generate -w ~/.tauri/mistel-updater.key
    ```
    This writes the private key `~/.tauri/mistel-updater.key` and the public key `~/.tauri/mistel-updater.key.pub`. Keep the private key and its password backed up offline: an app installed with this public key only ever accepts updates signed with this private key. A lost key means every user has to install the next version by hand.
-2. **The public key in the app:** the one line in `mistel-updater.key.pub` goes into `plugins.updater.pubkey` in `app/src-tauri/tauri.conf.json`, in a pull request. Every build from then on looks for updates.
-3. **Signing each release**, one of:
+2. **The public key in the app:** the one line in `mistel-updater.key.pub` is in `plugins.updater.pubkey` in `app/src-tauri/tauri.conf.json`. Every build looks for updates.
+3. **Signing each release:** A is the way chosen; B stays written down only as the alternative that was not taken.
 
-   **A. Offline, by hand (recommended).** No secret on GitHub, in line with the rule in [AGENTS.md](../AGENTS.md) that Mistel's private signing keys never become a CI secret. The workflow builds unsigned installers and says so; after the draft is made:
+   **A. Offline, by hand (chosen).** No secret on GitHub, in line with the rule in [AGENTS.md](../AGENTS.md) that Mistel's private signing keys never become a CI secret. The workflow builds unsigned installers and says so; after the draft is made:
    ```bash
    cd app
    tag=app-v<version>
@@ -89,7 +89,7 @@ CI runs the check on every pull request (job "Mistel app, one version everywhere
    ```
    The signer asks for the key's password for each file. `update_manifest.py` refuses a release where only some installers are signed.
 
-   **B. In the workflow.** Two repository secrets, then the workflow signs every tag build and writes `latest.json` itself:
+   **B. In the workflow (not chosen).** Two repository secrets, then the workflow signs every tag build and writes `latest.json` itself:
    ```bash
    gh secret set TAURI_SIGNING_PRIVATE_KEY -R davdxpx/mistel < ~/.tauri/mistel-updater.key
    gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD -R davdxpx/mistel
@@ -100,7 +100,7 @@ CI runs the check on every pull request (job "Mistel app, one version everywhere
 
 **Unsigned today.** Windows SmartScreen shows "Windows protected your PC" for a downloaded installer without a known publisher; "More info", then "Run anyway" installs it. The warning goes away for a file once enough people have run it, and starts again with every new version. The Linux packages are not signed either, which is usual for packages from a GitHub release; `SHA256SUMS` is the check there.
 
-The options for an open source project, none set up:
+**Decided (2026-12-06): SignPath Foundation.** The application is the maintainer's step; until it is accepted and wired into the workflow, the installers stay unsigned. The options that were compared:
 
 | Option | Cost | What it needs | Shown as publisher |
 |---|---|---|---|
