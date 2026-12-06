@@ -13,7 +13,8 @@ Built with [Tauri 2](https://tauri.app): a Rust backend and the system's web vie
 | Test on a device: devices over adb (USB and network), the open file or a pack pushed to Peanuts Native, start and stop of the game, each cheat's state, the live log | Done |
 | Library: the games in the folders you choose, the fit of each cheat per game version, where the cheats run; scan with progress, only changed files read again | Done |
 | Packs: what each pack holds and whether it checks out, copying its cheats to the places they run | Done |
-| Import and convert, Port, Release and sign, Muninn, Settings | Empty frames; each screen comes with its own area |
+| Import and convert: drop or pick cheat files, folders, ZIPs and packs; a queue that converts one after another to `.mncf`, checked against the game's code from the dump folders, and shows for every cheat what it became and why; back to Atmosphère with the same code | Done |
+| Port, Release and sign, Muninn, Settings | Empty frames; each screen comes with its own area |
 | Installers for Windows and Linux; `.mncf` and `.mncp` files open in Mistel by double click, always in the one open window; a release workflow; in-app updates, signed offline by the maintainer ([RELEASING.md](RELEASING.md)) | Done |
 
 ## Install
@@ -45,9 +46,10 @@ To remove Mistel: Windows Settings, Apps, Mistel, Uninstall; `sudo apt remove mi
 | `ui/src/shell/` | The window around the screens: sidebar, title bar, tab strip, status bar |
 | `ui/src/lib/device/` | The Test screen's state: devices, the device's answers, the switches and the live log |
 | `ui/src/editor/` | The editor tab: the open file's state (`doc.svelte.ts`), the tree, form, source and check views |
+| `ui/src/convert/` | Import and convert: the queue (`queue.svelte.ts`), the rules that plan it (`plan.ts`: game code, what a row still needs, which sources make one file) and the result view |
 | `ui/src/screens/` | One view per screen; `Gallery.svelte` shows every component in all its states (development builds only) |
 | `ui/src/styles/` | The design tokens and the fonts |
-| `src-tauri/` | The Tauri shell in Rust: the window and the commands the interface calls; `editor.rs` reads, changes, checks and saves cheat files through the format library; `library.rs` lists folders, scans them, shows pack details and copies cheats; `launch.rs` takes the files the system hands to Mistel; `update.rs` the in-app updates; `device/` talks to devices over adb |
+| `src-tauri/` | The Tauri shell in Rust: the window and the commands the interface calls; `editor.rs` reads, changes, checks and saves cheat files through the format library; `library.rs` lists folders, scans them, shows pack details and copies cheats; `convert.rs` reads what is dropped, converts it, saves it and writes it back to Atmosphère; `launch.rs` takes the files the system hands to Mistel; `update.rs` the in-app updates; `device/` talks to devices over adb |
 | `src-tauri/linux/` | The file types for Linux desktops, installed with the `.deb` and `.rpm` packages |
 | `src-tauri/windows/` | Hooks of the Windows setup.exe: the uninstaller also removes the `.mncf` and `.mncp` keys |
 | `scripts/` | The app's version (`version.py`), the update manifest of a release (`update_manifest.py`), the tag a release's notes start from (`notes-start.sh`), with their tests, and the install checks the release workflow runs on what it built (`install-check.ps1`, `install-check.sh`, which read the open tabs with `in_local_storage.py`) |
@@ -95,7 +97,7 @@ Every change runs these, as the `app` job of the CI does on Windows and Linux:
 
 ```bash
 npm run check        # svelte-check, warnings count as errors
-npm test             # the workspace (tabs), the command keys, the fuzzy search, the editor's file state, opened files and the library's rows, tabs and filter
+npm test             # the workspace (tabs), the command keys, the fuzzy search, the editor's file state, opened files and the library's rows, tabs and filter, and the import queue
 npm run build
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
@@ -128,6 +130,24 @@ Opening the same kind and key again goes to the tab that is already open. A view
 | Ctrl Shift T | Bring back the tab closed last, where it was |
 | Ctrl Tab, Ctrl Shift Tab | The next or previous tab |
 | Drag a tab | Move it in the strip |
+
+## Import and convert
+
+The Import screen takes cheat files by drag and drop on the window, or from the Files and Folder pickers:
+
+| Source | What it becomes |
+|---|---|
+| Atmosphère `.txt`, alone, in folders (`atmosphere/contents/<title ID>/cheats/`) or in ZIPs, EdiZon sections included | One `.mncf` file per game; the versions of one game become one file with a build for each |
+| IPS and IPS32 (`exefs_patches/<set>/<build ID>.ips`), IPSwitch `.pchtxt` | One `.mncf` file per game, one cheat per patch; a patch needs the module it patches, from a dump |
+| `.mncf` files, and the files of `.mncp` packs whose hashes match | Read as they are, cheat by cheat |
+
+Each row converts in turn through the format library. With a dump of the build in one of the dump folders, patches get `expect` from the game's code and a pattern wherever one is found; without it, cheats keep their offsets or their Atmosphère code. The places an emulator rewrote (`main.changed.tsv` beside the module) can be left out. The result is saved next to its source, or in a folder you pick, under a name no other file has; a file is never replaced. Back to Atmosphère writes each build as `<build ID>.txt` with every cheat's own code and compares it with the source, and asks before it replaces a file of that name.
+
+| Keys | What they do |
+|---|---|
+| Ctrl Enter | Convert the waiting rows |
+| Esc | Stop after the file that converts |
+| Delete | Take the selected row out of the queue |
 
 ## Test on a device
 

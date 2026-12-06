@@ -24,6 +24,26 @@ public final class Patches {
     private static final Pattern HEX = Pattern.compile("[0-9A-Fa-f]+");
     private static final BigInteger HEADER = BigInteger.valueOf(NSO_HEADER);
 
+    /** The bytes all records of one patch file write together, a run counted at its length (spec, section 15). */
+    public static final int MAX_WRITTEN = 16 * 1024 * 1024;
+
+    /** The smallest and the largest offset a record may have, offset_shift added: a signed 64-bit number. */
+    public static final BigInteger MIN_OFFSET = BigInteger.ONE.shiftLeft(63).negate();
+    public static final BigInteger MAX_OFFSET = BigInteger.ONE.shiftLeft(63).subtract(BigInteger.ONE);
+
+    private static boolean inRange(BigInteger n) {
+        return n.compareTo(MIN_OFFSET) >= 0 && n.compareTo(MAX_OFFSET) <= 0;
+    }
+
+    /** The running total of the bytes the records write; past MAX_WRITTEN the file is not read. */
+    private static long countWritten(long total, long add) throws PatchFileException {
+        total += add;
+        if (total > MAX_WRITTEN) {
+            throw new PatchFileException("the records write more than " + MAX_WRITTEN + " bytes");
+        }
+        return total;
+    }
+
     private Patches() {
     }
 
@@ -82,6 +102,7 @@ public final class Patches {
         }
         List<Patch.Record> records = new ArrayList<>();
         int i = 5;
+        long written = 0;
         while (true) {
             if (startsAt(data, i, end)) {
                 return new PatchFile(format, Collections.singletonList(new Patch("", true, records)), null,
@@ -104,6 +125,7 @@ public final class Patches {
                 byte value = data[i + 2];
                 i += 3;
                 if (count > 0) {
+                    written = countWritten(written, count);     // before the run is made
                     byte[] run = new byte[count];
                     Arrays.fill(run, value);
                     records.add(new Patch.Record(BigInteger.valueOf(offset), run));
@@ -113,6 +135,7 @@ public final class Patches {
                     throw new PatchFileException(String.format("a record at 0x%X claims %d bytes past the end of the "
                             + "file", i, size));
                 }
+                written = countWritten(written, size);
                 records.add(new Patch.Record(BigInteger.valueOf(offset), Arrays.copyOfRange(data, i, i + size)));
                 i += size;
             }
@@ -259,6 +282,7 @@ public final class Patches {
         List<PatchFile.Line> comments = new ArrayList<>();
         String buildId = null;
         BigInteger shift = BigInteger.ZERO;
+        long written = 0;
         boolean little = false;
         String last = "";
         Draft current = null;
@@ -294,6 +318,9 @@ public final class Patches {
                     if (v == null) {
                         throw new PatchFileException("line " + n + ": offset_shift needs a number");
                     }
+                    if (!inRange(v)) {
+                        throw new PatchFileException("line " + n + ": offset_shift is out of range");
+                    }
                     shift = v;
                 }
             } else if (lower.startsWith("@little-endian")) {
@@ -312,7 +339,12 @@ public final class Patches {
                     notes.add(new PatchFile.Line(n, Py.strip(rawLine)));
                     continue;
                 }
-                current.records.add(new Patch.Record(new BigInteger(split[0], 16).add(shift), value));
+                BigInteger at = new BigInteger(split[0], 16).add(shift);
+                if (!inRange(at)) {
+                    throw new PatchFileException("line " + n + ": the offset is out of range");
+                }
+                written = countWritten(written, value.length);
+                current.records.add(new Patch.Record(at, value));
             }
         }
         List<Patch> out = new ArrayList<>();

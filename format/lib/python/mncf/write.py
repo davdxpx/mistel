@@ -56,7 +56,7 @@ def string(s):
 
 def multiline(s):
     body = s.replace('\\', '\\\\').replace('"""', '""\\"')
-    if any(ord(ch) < 0x20 and ch not in '\n\t' for ch in body):
+    if any((ord(ch) < 0x20 and ch not in '\n\t') or ord(ch) == 0x7F for ch in body):
         return string(s)
     return '"""\n' + body + '"""' if s.endswith('\n') else '"""\n' + body + '\\\n"""'
 

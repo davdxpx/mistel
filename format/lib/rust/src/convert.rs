@@ -7,8 +7,8 @@
 //! the code module, patches get `expect` from it and a pattern instead of a fixed offset wherever the bytes mean the
 //! same at another place. Several files for builds of the same game become one file with all their builds.
 //!
-//! The `asm` fields of the Python converter need a disassembler; this converter leaves them out, as the Python one
-//! does without Capstone.
+//! The `asm` fields of the Python converter need a disassembler; this converter fills them only where the caller gives
+//! one ([`Options::disasm`]), and leaves them out otherwise, as the Python one does without Capstone.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -133,6 +133,10 @@ pub struct Source {
     pub build_key: Option<String>,
 }
 
+/// ARM64 instructions as text for the bytes at an offset of the module, `None` where they are not whole instructions:
+/// the caller's disassembler, for the `asm` fields.
+pub type Disasm = fn(&[u8], u64) -> Option<String>;
+
 /// What a conversion gives the converted file.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -145,8 +149,10 @@ pub struct Options {
     pub origin: Option<String>,
     /// The authors to name where the files credit nobody.
     pub authors: Option<Vec<String>>,
-    /// Fill `asm` fields; this converter has no disassembler and leaves them out.
+    /// Fill `asm` fields, where `disasm` is given.
     pub asm: bool,
+    /// The disassembler for the `asm` fields; this library has none of its own.
+    pub disasm: Option<Disasm>,
     /// Turn movz and fmov patches into values the player sets.
     pub values: bool,
 }
@@ -161,6 +167,7 @@ impl Options {
             origin: None,
             authors: None,
             asm: true,
+            disasm: None,
             values: true,
         }
     }
@@ -609,7 +616,7 @@ fn depends(it: &Item, c: &CCheat, master: Option<&Item>, ranges: &Option<Vec<(u6
     false
 }
 
-fn convert_one(src: &Source, key: &str, report: &mut Report, values: bool) -> R<Vec<CCheat>> {
+fn convert_one(src: &Source, key: &str, report: &mut Report, values: bool, asm: Option<Disasm>) -> R<Vec<CCheat>> {
     let module = src.module.as_ref();
     let items = read_items(src, report, key)?;
     let (restore, originals) = restores(&items, module);
@@ -650,7 +657,7 @@ fn convert_one(src: &Source, key: &str, report: &mut Report, values: bool) -> R<
         };
         match &it.derived {
             Err(u) => report.cheats[rep_index].why = u.why.clone(),
-            Ok(d) => match core(&mut c, d, module, &originals, values, &mut report.cheats[rep_index]) {
+            Ok(d) => match core(&mut c, d, module, &originals, (values, asm), &mut report.cheats[rep_index]) {
                 Ok(()) => {
                     let rep = &mut report.cheats[rep_index];
                     rep.outcome = if rep.patterns > 0 && rep.fixed == 0 { "pattern" } else { "build" }.into();
@@ -691,7 +698,7 @@ fn core(
     d: &Derived,
     module: Option<&CodeModule>,
     originals: &Originals,
-    values: bool,
+    (values, asm): (bool, Option<Disasm>),
     rep: &mut CheatReport,
 ) -> Result<(), Unclear> {
     let key = c.key.clone();
@@ -748,7 +755,7 @@ fn core(
                 off
             ));
         }
-        patch_tables.push(patch_table(c, off as usize, &data, &expect, module, values, "main", rep));
+        patch_tables.push(patch_table(c, off as usize, &data, &expect, module, (values, asm), "main", rep));
     }
     if patch_tables.is_empty() && ops.is_empty() {
         return atm::unclear("it writes only what is already there");
@@ -786,7 +793,7 @@ fn patch_table(
     data: &[u8],
     expect: &[u8],
     module: Option<&CodeModule>,
-    values: bool,
+    (values, asm): (bool, Option<Disasm>),
     name: &str,
     rep: &mut CheatReport,
 ) -> Table {
@@ -851,6 +858,16 @@ fn patch_table(
             rep.values += 1;
         }
         None => table.insert("bytes", Value::Str(hex_bytes(data))),
+    }
+    if let (Some(dis), Some(m)) = (asm, module) {
+        if m.section_of(off) == Some("code") {
+            if let (Some(a), Some(b)) = (dis(expect, off as u64), dis(data, off as u64)) {
+                let mut t = Table::new();
+                t.insert("expect", Value::Str(a));
+                t.insert("bytes", Value::Str(b));
+                table.insert("asm", Value::Table(t));
+            }
+        }
     }
     table
 }
@@ -1013,7 +1030,7 @@ pub fn from_atmosphere(sources: &[Source], options: &Options) -> R<Conversion> {
         build.insert("modules", Value::Table(mods));
         builds.insert(key.clone(), Value::Table(build));
         let start = cheats.len();
-        cheats.extend(convert_one(src, &key, &mut report, options.values)?);
+        cheats.extend(convert_one(src, &key, &mut report, options.values, options.disasm.filter(|_| options.asm))?);
         per_source.push(start..cheats.len());
     }
 
@@ -1183,7 +1200,7 @@ fn patch_cheat(
     runs: &[(usize, Vec<u8>)],
     module: &CodeModule,
     mname: &str,
-    values: bool,
+    write: (bool, Option<Disasm>),
 ) -> Result<CCheat, Unclear> {
     let mut c = CCheat {
         name: name.to_string(),
@@ -1243,7 +1260,7 @@ fn patch_cheat(
                 c.ops.push(("write".into(), t));
                 rep.fixed += 1;
             } else {
-                let t = patch_table(&mut c, at, &piece, &expect, Some(module), values, mname, rep);
+                let t = patch_table(&mut c, at, &piece, &expect, Some(module), write, mname, rep);
                 c.ops.push(("patch".into(), t));
             }
         }
@@ -1382,7 +1399,7 @@ pub fn from_patches(sources: &[PatchSource], options: &Options) -> R<Conversion>
                     &runs,
                     module,
                     &src.module_name,
-                    options.values,
+                    (options.values, options.disasm.filter(|_| options.asm)),
                 )
             };
             match result {

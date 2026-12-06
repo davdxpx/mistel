@@ -101,6 +101,12 @@ impl Entry {
     pub fn readable(&self) -> bool {
         (self.method == 0 || self.method == 8) && self.flags & 1 == 0
     }
+
+    /// Where the entry's local header is. Two entries with the same one read the same data, which `read` allows
+    /// as Python's zipfile does; a caller with no use for that can refuse such archives.
+    pub fn header_offset(&self) -> u64 {
+        self.header_offset
+    }
 }
 
 pub struct Archive<'a> {
@@ -253,65 +259,71 @@ impl<'a> Archive<'a> {
     /// The bytes of an entry, at most `limit` of them. The CRC-32 is checked where the read reaches the end the
     /// directory claims.
     pub fn read(&self, e: &Entry, limit: usize) -> R<Vec<u8>> {
-        let data = self.data;
-        let size = data.len() as u64;
-        if !e.readable() {
-            return fail("an entry that is neither stored nor deflated, or is encrypted");
-        }
-        let h = e.header_offset;
-        if size < LOCAL_SIZE || h > size - LOCAL_SIZE {
-            return fail("a truncated file header");
-        }
-        let hu = h as usize;
-        if !sig(data, hu, 3, 4) {
-            return fail("a bad magic number for a file header");
-        }
-        let local_flags = u16_at(data, hu + 6);
-        let name_len = u16_at(data, hu + 26);
-        let extra_len = u16_at(data, hu + 28);
-        if e.flags & 0x20 != 0 {
-            return fail("compressed patched data (flag bit 5)");
-        }
-        if e.flags & 0x40 != 0 {
-            return fail("strong encryption (flag bit 6)");
-        }
-        let name_at = h + LOCAL_SIZE;
-        let take = if name_at >= size { 0 } else { (size - name_at).min(name_len) };
-        let local = &data[name_at.min(size) as usize..(name_at + take).min(size) as usize];
-        if entry_name(local, local_flags).as_deref() != Some(e.name.as_str()) {
-            return fail("the file names in the directory and the file header differ");
-        }
-        let start = name_at + take + extra_len;
-        // Sizes of 2^63 and more come only from a ZIP64 field; they are as good as endless.
-        let huge = e.compressed_size >> 63 != 0;
-        if (huge || start + e.compressed_size > e.end_offset) && e.end_offset != e.header_offset {
-            return fail("overlapped entries (possibly a ZIP bomb)");
-        }
-        if huge || start > size || e.compressed_size > size - start {
-            return fail("the entry's data is cut off");
-        }
-        let claimed = if e.size >> 63 != 0 { u64::MAX } else { e.size };
-        let cap = claimed.min(limit as u64);
-        let raw = &data[start as usize..(start + e.compressed_size) as usize];
-        let out = if e.method == 0 {
-            raw[..(e.compressed_size.min(cap)) as usize].to_vec()
-        } else {
-            use miniz_oxide::inflate::{decompress_to_vec_with_limit, TINFLStatus};
-            match decompress_to_vec_with_limit(raw, cap as usize) {
-                Ok(v) => v,
-                Err(err) => match err.status {
-                    TINFLStatus::HasMoreOutput
-                    | TINFLStatus::FailedCannotMakeProgress
-                    | TINFLStatus::NeedsMoreInput => err.output,
-                    _ => return fail("the entry's deflate data is broken"),
-                },
-            }
-        };
-        if cap == claimed && crc32(&out) as u64 != e.crc {
-            return fail("a bad CRC-32");
-        }
-        Ok(out)
+        read_entry(self.data, e, limit)
     }
+}
+
+/// The bytes of an entry of the archive in `data`, at most `limit` of them, as [`Archive::read`] gives them: for a
+/// caller that keeps the entries of an archive it opened once and reads them later without parsing its directory
+/// again.
+pub fn read_entry(data: &[u8], e: &Entry, limit: usize) -> R<Vec<u8>> {
+    let size = data.len() as u64;
+    if !e.readable() {
+        return fail("an entry that is neither stored nor deflated, or is encrypted");
+    }
+    let h = e.header_offset;
+    if size < LOCAL_SIZE || h > size - LOCAL_SIZE {
+        return fail("a truncated file header");
+    }
+    let hu = h as usize;
+    if !sig(data, hu, 3, 4) {
+        return fail("a bad magic number for a file header");
+    }
+    let local_flags = u16_at(data, hu + 6);
+    let name_len = u16_at(data, hu + 26);
+    let extra_len = u16_at(data, hu + 28);
+    if e.flags & 0x20 != 0 {
+        return fail("compressed patched data (flag bit 5)");
+    }
+    if e.flags & 0x40 != 0 {
+        return fail("strong encryption (flag bit 6)");
+    }
+    let name_at = h + LOCAL_SIZE;
+    let take = if name_at >= size { 0 } else { (size - name_at).min(name_len) };
+    let local = &data[name_at.min(size) as usize..(name_at + take).min(size) as usize];
+    if entry_name(local, local_flags).as_deref() != Some(e.name.as_str()) {
+        return fail("the file names in the directory and the file header differ");
+    }
+    let start = name_at + take + extra_len;
+    // Sizes of 2^63 and more come only from a ZIP64 field; they are as good as endless.
+    let huge = e.compressed_size >> 63 != 0;
+    if (huge || start + e.compressed_size > e.end_offset) && e.end_offset != e.header_offset {
+        return fail("overlapped entries (possibly a ZIP bomb)");
+    }
+    if huge || start > size || e.compressed_size > size - start {
+        return fail("the entry's data is cut off");
+    }
+    let claimed = if e.size >> 63 != 0 { u64::MAX } else { e.size };
+    let cap = claimed.min(limit as u64);
+    let raw = &data[start as usize..(start + e.compressed_size) as usize];
+    let out = if e.method == 0 {
+        raw[..(e.compressed_size.min(cap)) as usize].to_vec()
+    } else {
+        use miniz_oxide::inflate::{decompress_to_vec_with_limit, TINFLStatus};
+        match decompress_to_vec_with_limit(raw, cap as usize) {
+            Ok(v) => v,
+            Err(err) => match err.status {
+                TINFLStatus::HasMoreOutput | TINFLStatus::FailedCannotMakeProgress | TINFLStatus::NeedsMoreInput => {
+                    err.output
+                }
+                _ => return fail("the entry's deflate data is broken"),
+            },
+        }
+    };
+    if cap == claimed && crc32(&out) as u64 != e.crc {
+        return fail("a bad CRC-32");
+    }
+    Ok(out)
 }
 
 /// A ZIP file of stored entries, for tests and the conformance runner.

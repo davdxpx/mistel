@@ -1,6 +1,7 @@
 //! The Tauri shell of the Mistel app: the window and the commands the interface calls.
 //! The work itself (port, release, keys, check, library index) lives in the `mistel-core` crate.
 
+pub mod convert;
 pub mod device;
 pub mod editor;
 pub mod launch;
@@ -356,6 +357,7 @@ pub fn run() {
         .manage(device::log::Stream::default())
         .manage(device::Seen::default())
         .manage(launch::Opened::new(started_with))
+        .manage(Arc::new(convert::ConvertState::default()))
         .invoke_handler(tauri::generate_handler![
             app_info,
             mncf_read,
@@ -384,7 +386,13 @@ pub fn run() {
             cancel_run,
             opened_files,
             update_check,
-            update_install
+            update_install,
+            convert::convert_inspect,
+            convert::convert_dumps,
+            convert::convert_run,
+            convert::convert_stop,
+            convert::convert_save,
+            convert::convert_back
         ])
         .build(tauri::generate_context!())
         .expect("the Mistel window could not start")

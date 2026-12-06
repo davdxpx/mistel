@@ -86,7 +86,7 @@ pub fn string(s: &str) -> String {
 
 fn multiline(s: &str) -> String {
     let body = s.replace('\\', "\\\\").replace("\"\"\"", "\"\"\\\"");
-    if body.chars().any(|c| (c as u32) < 0x20 && c != '\n' && c != '\t') {
+    if body.chars().any(|c| ((c as u32) < 0x20 && c != '\n' && c != '\t') || c as u32 == 0x7F) {
         return string(s);
     }
     if s.ends_with('\n') {
