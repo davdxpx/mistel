@@ -1,6 +1,6 @@
 import { inTauri, status } from '../status.svelte';
 import { toasts } from '../toasts.svelte';
-import { rows } from './model';
+import { copiedWords, rows } from './model';
 import type { Config, Copied, CopyItem, CopyState, CoreError, Index, KeyInfo, PackDetails } from './types';
 
 /** The library both screens share: the folders, the last scan, the player's keys, and the runs going on. */
@@ -101,18 +101,17 @@ class LibraryStore {
     return items.length ? invoke<CopyState[]>('copy_states', { items }) : Promise.resolve([]);
   }
 
-  /** Copies with progress; returns false when it failed or was stopped. */
-  async copy(items: CopyItem[], done: string): Promise<boolean> {
-    if (this.progress.copy || !items.length) return false;
+  /** Copies with progress and says what it did; null when it could not run or failed. `done` words a finished copy. */
+  async copy(items: CopyItem[], done: string | ((r: Copied) => string)): Promise<Copied | null> {
+    if (this.progress.copy || !items.length) return null;
     this.progress.copy = { done: 0, total: items.length };
     try {
       const r = await invoke<Copied>('copy_files', { items });
-      const kept = r.kept.length ? `; ${r.kept.length} newer cop${r.kept.length === 1 ? 'y' : 'ies'} left as ${r.kept.length === 1 ? 'it was' : 'they were'}` : '';
-      toasts.show(done + kept, 'ok');
-      return true;
+      toasts.show(copiedWords(r, items.length, typeof done === 'string' ? done : done(r)), r.stopped ? 'info' : 'ok');
+      return r;
     } catch (e) {
-      toasts.show((e as CoreError)?.kind === 'cancelled' ? 'Copy stopped' : message(e), (e as CoreError)?.kind === 'cancelled' ? 'info' : 'bad');
-      return false;
+      toasts.show(message(e), 'bad');
+      return null;
     } finally {
       delete this.progress.copy;
     }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cmpVersion, filterRows, finding, grid, initials, keepSelection, packFiles, packRows, placeState, rows, staleInPack, tabCounts } from './model';
+import { cmpVersion, copiedWords, filterRows, finding, grid, initials, keepSelection, packFiles, packRows, placeState, rows, sameNames, staleInPack, tabCounts } from './model';
 import type { FileEntry, FitState, Index, KeyInfo, PackDetails } from './types';
 
 // Made-up games, builds and keys.
@@ -124,5 +124,21 @@ describe('small words', () => {
     expect(placeState(['differs', 'missing']).cls).toBe('warn');
     expect(placeState(['same', 'newer']).text).toBe('Newer copy there');
     expect(placeState([]).text).toBe('Not yet');
+  });
+});
+
+describe('adding and copying files', () => {
+  it('finds picked files that would land on one name', () => {
+    expect(sameNames(['a/lumen.mncf', 'b/harbor.mncf'])).toEqual([]);
+    expect(sameNames(['a/lumen.mncf', 'b\\Lumen.MNCF', 'c/harbor.mncf'])).toEqual(['lumen.mncf']);
+  });
+
+  it('says what a copy did, also when it stopped', () => {
+    const r = { written: 2, kept: [], others: [], stopped: false };
+    expect(copiedWords(r, 2, 'Added 2 files')).toBe('Added 2 files');
+    expect(copiedWords({ ...r, written: 1, kept: ['x'], others: ['y', 'z'] }, 4, 'Added 1 file')).toBe(
+      'Added 1 file; 1 newer copy left as it was; 2 files of the same name left as they were',
+    );
+    expect(copiedWords({ ...r, written: 1, stopped: true }, 3, 'Added 1 file')).toBe('Copy stopped after 1 of 3 files');
   });
 });

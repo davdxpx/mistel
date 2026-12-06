@@ -18,8 +18,9 @@
   import Folders from './library/Folders.svelte';
   import { commands } from '$lib/commands.svelte';
   import { handoff } from '$lib/handoff.svelte';
-  import { filterRows, finding, fileName, grid, keepSelection, placeState, rows, tabCounts, type RowState } from '$lib/library/model';
+  import { baseName, filterRows, finding, fileName, grid, keepSelection, placeState, rows, sameNames, tabCounts, type RowState } from '$lib/library/model';
   import { library } from '$lib/library/store.svelte';
+  import type { Copied } from '$lib/library/types';
   import type { Fit } from '../components/FitCell.svelte';
   import { toasts } from '$lib/toasts.svelte';
   import { workspace } from '$lib/workspace.svelte';
@@ -73,11 +74,31 @@
       toasts.show('Add a folder for your cheat files first', 'info');
       return;
     }
-    const { open } = await import('@tauri-apps/plugin-dialog');
+    const { open, message } = await import('@tauri-apps/plugin-dialog');
     const picked = await open({ multiple: true, title: 'Add cheat files', filters: [{ name: 'Cheat files and packs', extensions: ['mncf', 'mncp'] }] });
     if (!picked?.length) return;
-    const ok = await library.copy(picked.map((from) => ({ from, to: into })), `Added ${picked.length} file${picked.length === 1 ? '' : 's'}`);
-    if (ok) await library.scan();
+    const twice = sameNames(picked);
+    if (twice.length) {
+      toasts.show(`More than one picked file is named ${twice.join(', ')}; add them one at a time`, 'warn');
+      return;
+    }
+    // a file of the same name in the folder is the player's: it stays unless they say to replace it
+    const items = picked.map((from) => ({ from, to: into, keepOther: true }));
+    const added = (r: Copied) => `Added ${r.written} file${r.written === 1 ? '' : 's'}`;
+    const r = await library.copy(items, added);
+    if (r?.others.length) {
+      const names = r.others.map(baseName);
+      const one = names.length === 1;
+      const answer = await message(
+        `${into} has ${one ? 'another file' : 'other files'} named ${names.join(', ')}. Replace ${one ? 'it' : 'them'} with the ${one ? 'file' : 'files'} you picked?`,
+        { title: 'Add cheat files', kind: 'warning', buttons: { ok: 'Replace', cancel: 'Keep yours' } },
+      );
+      if (answer === 'Replace' || answer === 'Ok') {
+        const again = items.filter((it) => names.includes(baseName(it.from))).map((it) => ({ ...it, keepOther: false }));
+        await library.copy(again, (x) => `Replaced ${x.written} file${x.written === 1 ? '' : 's'}`);
+      }
+    }
+    if (r) await library.scan();
   }
 
   function port() {

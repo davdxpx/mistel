@@ -4,7 +4,9 @@
 //! `cancel_run` names them.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mistel_core::error::{io_error, read};
@@ -39,13 +41,15 @@ pub struct Runs {
 }
 
 impl Runs {
-    fn start(&self, run: &str) -> Arc<Cancel> {
+    /// The cancel flag of a new run; refused while a run of that name goes on, so that its flag stays its own.
+    fn start(&self, run: &str) -> Result<Arc<Cancel>> {
+        let mut cancels = self.cancels.lock().expect("cancel map");
+        if cancels.contains_key(run) {
+            return Err(Error::Value(format!("a {run} is running already")));
+        }
         let c = Arc::new(Cancel::new());
-        self.cancels
-            .lock()
-            .expect("cancel map")
-            .insert(run.to_string(), c.clone());
-        c
+        cancels.insert(run.to_string(), c.clone());
+        Ok(c)
     }
     fn end(&self, run: &str) {
         self.cancels.lock().expect("cancel map").remove(run);
@@ -99,7 +103,7 @@ pub fn scan(
     config: &Config,
     progress: &(dyn Fn(usize, usize) + Send + Sync),
 ) -> Result<Index> {
-    let cancel = runs.start("scan");
+    let cancel = runs.start("scan")?;
     let out = runs.library.lock().expect("library").scan(
         &config.folders,
         &config.dump_folders,
@@ -239,9 +243,38 @@ pub struct CopyItem {
     pub to: PathBuf,
     #[serde(default)]
     pub as_file: bool,
+    /// Leave another file of the same name where it lands as it is (the player decides about it).
+    #[serde(default)]
+    pub keep_other: bool,
 }
 
-/// Where an item lands: the file name is the last part of its own name, never a path out of the folder.
+/// Windows device names: with any extension, such a name is the device, not a file.
+const DEVICES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+
+/// Whether `name` is one plain file name on every system the app writes to: one part, no `:` (a drive or an NTFS
+/// stream on Windows), no control character, no device name, no trailing dot or space (Windows drops those).
+fn plain_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    let one = matches!((parts.next(), parts.next()), (Some(Component::Normal(n)), None) if n == name);
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_uppercase();
+    let numbered = ["COM", "LPT"].iter().any(|p| {
+        stem.strip_prefix(p)
+            .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{b9}" | "\u{b2}" | "\u{b3}"))
+    });
+    one && !name.contains(':')
+        && !name.chars().any(char::is_control)
+        && !name.ends_with(['.', ' '])
+        && !DEVICES.contains(&stem.as_str())
+        && !numbered
+}
+
+/// Where an item lands: the file name is the last part of its own name, never a path out of the folder, and a file
+/// out of a pack is a cheat file (`.mncf`), as packs hold nothing else.
 fn destination(item: &CopyItem) -> Result<PathBuf> {
     if item.as_file {
         return Ok(item.to.clone());
@@ -254,10 +287,12 @@ fn destination(item: &CopyItem) -> Result<PathBuf> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
     };
-    if name.is_empty() || name == "." || name == ".." {
+    let cheat = item.in_pack.is_none() || name.to_ascii_lowercase().ends_with(".mncf");
+    if !plain_name(&name) || !cheat {
         return Err(Error::Value(format!(
-            "{}: no file name to copy to",
-            item.from.display()
+            "{}: {:?} is not a file name Mistel writes",
+            item.from.display(),
+            name
         )));
     }
     Ok(item.to.join(name))
@@ -341,10 +376,38 @@ pub struct Copied {
     pub written: usize,
     /// Places that hold a newer version of the same file, left as they were.
     pub kept: Vec<PathBuf>,
+    /// Places with another file of the same name, left as they were because the item asked to keep it.
+    pub others: Vec<PathBuf>,
+    /// Stopped before the last item; what is above was done.
+    pub stopped: bool,
 }
 
-/// Copies every item, creating folders as needed, but never over a newer version of the same file. Stops between
-/// files when cancelled.
+/// Writes `data` to `dest` through a file beside it, so that a stopped copy never leaves half a file under the
+/// real name. The staged file has a name of its own, never replaces another file, and is gone when the write or the
+/// rename fails.
+fn write_staged(dest: &Path, data: &[u8]) -> Result<()> {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let part = dest.with_file_name(format!(
+        "{name}.{}-{}.part",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let staged = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)
+        .and_then(|mut f| f.write_all(data))
+        .map_err(|e| io_error(&part, &e))
+        .and_then(|()| std::fs::rename(&part, dest).map_err(|e| io_error(dest, &e)));
+    if staged.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    staged
+}
+
+/// Copies every item, creating folders as needed, but never over a newer version of the same file, nor over another
+/// file where the item says to keep it. Stops between files when cancelled and says so with what it did.
 pub fn copy(
     items: &[CopyItem],
     progress: &(dyn Fn(usize, usize) + Send + Sync),
@@ -354,23 +417,22 @@ pub fn copy(
     let mut out = Copied::default();
     for (i, it) in items.iter().enumerate() {
         if cancel.is_cancelled() {
-            return Err(Error::Cancelled);
+            out.stopped = true;
+            return Ok(out);
         }
         let data = source(it, &mut packs)?;
         let dest = destination(it)?;
-        if std::fs::read(&dest).is_ok_and(|there| newer_there(&there, &data)) {
-            out.kept.push(dest);
-            progress(i + 1, items.len());
-            continue;
+        match std::fs::read(&dest) {
+            Ok(there) if newer_there(&there, &data) => out.kept.push(dest),
+            Ok(there) if it.keep_other && there != data => out.others.push(dest),
+            _ => {
+                if let Some(dir) = dest.parent() {
+                    std::fs::create_dir_all(dir).map_err(|e| io_error(dir, &e))?;
+                }
+                write_staged(&dest, &data)?;
+                out.written += 1;
+            }
         }
-        if let Some(dir) = dest.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| io_error(dir, &e))?;
-        }
-        // write beside it first, so a stopped copy never leaves half a file under the real name
-        let part = dest.with_extension("part");
-        mistel_core::error::write(&part, &data)?;
-        std::fs::rename(&part, &dest).map_err(|e| io_error(&dest, &e))?;
-        out.written += 1;
         progress(i + 1, items.len());
     }
     Ok(out)
@@ -381,7 +443,7 @@ pub fn copy_run(
     items: &[CopyItem],
     progress: &(dyn Fn(usize, usize) + Send + Sync),
 ) -> Result<Copied> {
-    let cancel = runs.start("copy");
+    let cancel = runs.start("copy")?;
     let out = copy(items, progress, &cancel);
     runs.end("copy");
     out
@@ -508,18 +570,21 @@ mod tests {
                 in_pack: Some("games/one.mncf".into()),
                 to: out.clone(),
                 as_file: false,
+                keep_other: false,
             },
             CopyItem {
                 from: d.join("solo.mncf"),
                 in_pack: None,
                 to: out.clone(),
                 as_file: false,
+                keep_other: false,
             },
             CopyItem {
                 from: p.clone(),
                 in_pack: None,
                 to: d.join("saved/copy.mncp"),
                 as_file: true,
+                keep_other: false,
             },
         ];
         assert_eq!(copy_states(&items), ["missing", "missing", "missing"]);
@@ -568,14 +633,15 @@ file_version = \"{v}\""
             in_pack: None,
             to: out.clone(),
             as_file: false,
+            keep_other: false,
         };
         assert_eq!(copy_states(std::slice::from_ref(&item)), ["newer"]);
         let done = copy(std::slice::from_ref(&item), &|_, _| {}, &Cancel::new()).unwrap();
         assert_eq!(
             done,
             Copied {
-                written: 0,
-                kept: vec![out.join("solo.mncf")]
+                kept: vec![out.join("solo.mncf")],
+                ..Default::default()
             }
         );
         assert_eq!(
@@ -602,10 +668,12 @@ file_version = \"{v}\""
             in_pack: None,
             to: d.join("out"),
             as_file: false,
+            keep_other: false,
         };
         let c = Cancel::new();
         c.cancel();
-        assert_eq!(copy(&[item], &|_, _| {}, &c).unwrap_err(), Error::Cancelled);
+        let done = copy(&[item], &|_, _| {}, &c).unwrap();
+        assert!(done.stopped && done.written == 0);
         assert!(!d.join("out").exists());
         let p = d.join("set.mncp");
         std::fs::write(&p, pack(&[("one.mncf", file("One"))])).unwrap();
@@ -614,11 +682,153 @@ file_version = \"{v}\""
             in_pack: Some("../evil.mncf".into()),
             to: d.join("out"),
             as_file: false,
+            keep_other: false,
         };
         assert_eq!(
             copy(&[bad], &|_, _| {}, &Cancel::new()).unwrap_err().kind(),
             "value"
         );
+    }
+
+    #[test]
+    fn a_stopped_copy_says_what_it_wrote() {
+        let d = tmp("stopped");
+        let items: Vec<_> = ["one", "two", "three"]
+            .iter()
+            .map(|n| {
+                std::fs::write(d.join(format!("{n}.mncf")), file(n)).unwrap();
+                CopyItem {
+                    from: d.join(format!("{n}.mncf")),
+                    in_pack: None,
+                    to: d.join("out"),
+                    as_file: false,
+                    keep_other: false,
+                }
+            })
+            .collect();
+        let c = Cancel::new();
+        let done = copy(&items, &|n, _| if n == 2 { c.cancel() }, &c).unwrap();
+        assert_eq!((done.written, done.stopped), (2, true));
+        assert!(!d.join("out").join("three.mncf").exists());
+    }
+
+    #[test]
+    fn another_file_of_the_same_name_stays_where_the_item_says_so() {
+        let d = tmp("others");
+        std::fs::write(d.join("solo.mncf"), file("Solo")).unwrap();
+        let out = d.join("library");
+        std::fs::create_dir_all(&out).unwrap();
+        // the player's own file: no id or version, so nothing tells which is newer
+        std::fs::write(out.join("solo.mncf"), file("Mine")).unwrap();
+        let mut item = CopyItem {
+            from: d.join("solo.mncf"),
+            in_pack: None,
+            to: out.clone(),
+            as_file: false,
+            keep_other: true,
+        };
+        let done = copy(std::slice::from_ref(&item), &|_, _| {}, &Cancel::new()).unwrap();
+        assert_eq!((done.written, done.others.clone()), (0, vec![out.join("solo.mncf")]));
+        assert_eq!(std::fs::read_to_string(out.join("solo.mncf")).unwrap(), file("Mine"));
+        // the same bytes are no other file
+        std::fs::write(out.join("solo.mncf"), file("Solo")).unwrap();
+        assert!(copy(std::slice::from_ref(&item), &|_, _| {}, &Cancel::new()).unwrap().others.is_empty());
+        // and once the player says to replace it, the copy does
+        std::fs::write(out.join("solo.mncf"), file("Mine")).unwrap();
+        item.keep_other = false;
+        assert_eq!(copy(&[item], &|_, _| {}, &Cancel::new()).unwrap().written, 1);
+        assert_eq!(std::fs::read_to_string(out.join("solo.mncf")).unwrap(), file("Solo"));
+    }
+
+    #[test]
+    fn one_run_of_a_kind_at_a_time_keeps_its_own_stop() {
+        let runs = Runs::default();
+        let first = runs.start("scan").unwrap();
+        assert_eq!(runs.start("scan").unwrap_err().kind(), "value");
+        assert!(runs.cancel("scan"));
+        assert!(first.is_cancelled(), "the stop reaches the run going on");
+        runs.end("scan");
+        assert!(!runs.cancel("scan"));
+        assert!(!runs.start("scan").unwrap().is_cancelled());
+        assert!(runs.start("copy").is_ok(), "a copy runs beside a scan");
+    }
+
+    #[test]
+    fn a_pack_file_name_never_leaves_the_folder_or_names_a_device() {
+        let item = |name: &str| CopyItem {
+            from: "x.mncp".into(),
+            in_pack: Some(name.into()),
+            to: "out".into(),
+            as_file: false,
+            keep_other: false,
+        };
+        for bad in [
+            "C:evil.dll",
+            "x/C:evil.mncf",
+            "one.mncf:stream",
+            "CON",
+            "con.mncf",
+            "Nul.txt.mncf",
+            "COM1.mncf",
+            "lpt9.mncf",
+            "COM\u{b9}.mncf",
+            "one.mncf.",
+            "one.mncf ",
+            "evil.dll",
+            "tab\there.mncf",
+        ] {
+            assert!(destination(&item(bad)).is_err(), "{bad:?} was let through");
+        }
+        for good in [
+            "games/one.mncf",
+            "CONSOLE.mncf",
+            "com10.mncf",
+            "Lumen Drift.mncf",
+        ] {
+            let name = good.rsplit('/').next().unwrap();
+            assert_eq!(destination(&item(good)).unwrap(), Path::new("out").join(name));
+        }
+    }
+
+    #[test]
+    fn a_copy_stages_under_a_name_of_its_own_and_leaves_none_behind() {
+        let d = tmp("part");
+        std::fs::write(d.join("solo.mncf"), file("Solo")).unwrap();
+        let out = d.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        // the player's own files, which a staged copy must not touch
+        std::fs::write(out.join("solo.part"), "mine").unwrap();
+        std::fs::write(out.join("solo.mncf.part"), "mine too").unwrap();
+        let item = CopyItem {
+            from: d.join("solo.mncf"),
+            in_pack: None,
+            to: out.clone(),
+            as_file: false,
+            keep_other: false,
+        };
+        copy(std::slice::from_ref(&item), &|_, _| {}, &Cancel::new()).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("solo.part")).unwrap(), "mine");
+        assert_eq!(
+            std::fs::read_to_string(out.join("solo.mncf.part")).unwrap(),
+            "mine too"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("solo.mncf")).unwrap(),
+            file("Solo")
+        );
+        // a rename that fails (a folder has the name) leaves no staged file behind
+        let blocked = d.join("blocked");
+        std::fs::create_dir_all(blocked.join("solo.mncf").join("inside")).unwrap();
+        let item = CopyItem {
+            to: blocked.clone(),
+            ..item
+        };
+        assert!(copy(&[item], &|_, _| {}, &Cancel::new()).is_err());
+        let left: Vec<_> = std::fs::read_dir(&blocked)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["solo.mncf"]);
     }
 
     #[test]
@@ -628,6 +838,7 @@ file_version = \"{v}\""
             in_pack: Some("a/../../b.mncf".into()),
             to: "out".into(),
             as_file: false,
+            keep_other: false,
         };
         assert_eq!(destination(&it).unwrap(), Path::new("out").join("b.mncf"));
         let it = CopyItem {
@@ -635,6 +846,7 @@ file_version = \"{v}\""
             in_pack: Some("a/..".into()),
             to: "out".into(),
             as_file: false,
+            keep_other: false,
         };
         assert!(destination(&it).is_err());
     }

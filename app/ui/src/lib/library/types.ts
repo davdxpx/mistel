@@ -148,6 +148,8 @@ export interface CopyItem {
   inPack?: string | null;
   to: string;
   asFile?: boolean;
+  /** Leave another file of the same name where it lands as it is. */
+  keepOther?: boolean;
 }
 
 /** What a copy finds where it would land. */
@@ -157,4 +159,8 @@ export interface Copied {
   written: number;
   /** Places that hold a newer version of the same file, left as they were. */
   kept: string[];
+  /** Places with another file of the same name, left as they were because the item asked to keep it. */
+  others: string[];
+  /** Stopped before the last item; what is above was done. */
+  stopped: boolean;
 }

@@ -1,5 +1,5 @@
 import type { Fit as Cell } from '../../components/FitCell.svelte';
-import type { CopyState, FileEntry, FitState, Game, Index, KeyInfo, PackDetails, PackEntry } from './types';
+import type { Copied, CopyState, FileEntry, FitState, Game, Index, KeyInfo, PackDetails, PackEntry } from './types';
 
 /** What the Library and Packs screens show, worked out from a scan. Plain functions, so the tests need no window. */
 
@@ -58,6 +58,32 @@ export function cmpVersion(a: string, b: string): number {
 export const vWord = (v: string): string => (/^v/i.test(v) ? v : `v${v}`);
 export const baseName = (p: string): string => p.split(/[\\/]/).pop() ?? p;
 export const fileName = (f: FileEntry): string => baseName(f.in_pack ?? f.path);
+
+/** Names more than one of the paths ends in, compared as Windows does (any case): copied into one folder they would
+ * land on one file. */
+export function sameNames(paths: string[]): string[] {
+  const first = new Map<string, string>();
+  const twice = new Set<string>();
+  for (const p of paths) {
+    const n = baseName(p);
+    const k = n.toLowerCase();
+    if (first.has(k)) twice.add(first.get(k)!);
+    else first.set(k, n);
+  }
+  return [...twice];
+}
+
+const files = (n: number) => `${n} file${n === 1 ? '' : 's'}`;
+
+/** What a copy of `total` items did, in words; `done` says what a finished copy did. */
+export function copiedWords(r: Copied, total: number, done: string): string {
+  if (r.stopped) return `Copy stopped after ${r.written} of ${files(total)}`;
+  const was = (n: number) => (n === 1 ? 'it was' : 'they were');
+  const parts = [done];
+  if (r.kept.length) parts.push(`${r.kept.length} newer cop${r.kept.length === 1 ? 'y' : 'ies'} left as ${was(r.kept.length)}`);
+  if (r.others.length) parts.push(`${files(r.others.length)} of the same name left as ${was(r.others.length)}`);
+  return parts.join('; ');
+}
 
 export function isMine(keyIds: string[], own: KeyInfo[]): boolean {
   return keyIds.some((k) => own.some((o) => o.key_id === k));
