@@ -34,10 +34,11 @@ function New-Cheat($name) {
   $f
 }
 
-# Mistel keeps its open tabs in the webview's local storage, here however it was installed.
+# Mistel keeps its open tabs in the webview's local storage, here however it was installed. WebView2 writes it to
+# disk at most about once a minute, so a second tab can take a minute to show up there.
 $profileDir = Join-Path $env:LOCALAPPDATA 'io.github.davdxpx.mistel'
 function Wait-Tab($file) {
-  foreach ($i in 1..45) {
+  foreach ($i in 1..120) {
     python "$PSScriptRoot\in_local_storage.py" $profileDir (Split-Path -Leaf $file)
     if ($LASTEXITCODE -eq 0) { return $true }
     Start-Sleep 1
@@ -59,15 +60,9 @@ function Check-Opens($exe) {
   }
   Check ($proc -and $proc.ExecutablePath -eq $exe) "opening a .mncf starts $exe with the file"
   Check (Wait-Tab $first) 'the file is open in a tab'
-  Start-Process $second
-  Check (Wait-Tab $second) 'a second .mncf opened while Mistel runs is in a tab too'
-  $others = $null
-  foreach ($i in 1..15) {
-    $others = Get-Process mistel -ErrorAction SilentlyContinue | Where-Object Id -ne $proc.ProcessId
-    if (-not $others) { break }
-    Start-Sleep 1
-  }
-  Check (-not $others) 'the second start handed its file to the open window and ended'
+  $p = Start-Process $second -PassThru
+  Check ($p -and $p.WaitForExit(30000)) 'a second .mncf opened while Mistel runs: its start handed it over and ended'
+  Check (Wait-Tab $second) 'the handed file is open in a tab too'
   Check (Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue) 'Mistel is still running'
   Stop-Process -Id $proc.ProcessId -Force
   Start-Sleep 2
