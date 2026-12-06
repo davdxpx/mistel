@@ -59,10 +59,12 @@ fn files(dir: &Path, ext: &str) -> Vec<Vec<u8>> {
     for e in std::fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
         if p.extension().is_some_and(|x| x == ext) {
-            out.push(std::fs::read(&p).unwrap());
+            out.push((p.clone(), std::fs::read(&p).unwrap()));
         }
     }
-    out
+    // the same order on every system, so the same broken inputs everywhere
+    out.sort();
+    out.into_iter().map(|(_, d)| d).collect()
 }
 
 fn suite() -> std::path::PathBuf {
