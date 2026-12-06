@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Mistel",
-  "version": "0.1.0",
   "identifier": "io.github.davdxpx.mistel",
   "build": {
     "frontendDist": "../ui/dist",
@@ -29,13 +28,77 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
     "icon": [
       "icons/generated/32x32.png",
       "icons/generated/128x128.png",
       "icons/generated/128x128@2x.png",
       "icons/generated/icon.ico",
       "icons/generated/icon.png"
-    ]
+    ],
+    "targets": [
+      "nsis",
+      "msi",
+      "appimage",
+      "deb",
+      "rpm"
+    ],
+    "publisher": "The Mistel contributors",
+    "copyright": "Copyright (C) 2026 The Mistel contributors",
+    "license": "GPL-3.0-only",
+    "homepage": "https://github.com/davdxpx/mistel",
+    "category": "Utility",
+    "shortDescription": "Make, check, port and sign .mncf cheats",
+    "longDescription": "Mistel is the desktop app for .mncf cheat files and .mncp packs: a library of what fits each game version, an editor checked live against the game's code, import from other cheat formats, porting to new game versions, signing and releasing packs, and tests on a device.",
+    "fileAssociations": [
+      {
+        "ext": [
+          "mncf"
+        ],
+        "name": "Mistel cheat file",
+        "description": "Mistel cheat file",
+        "mimeType": "application/x-mncf",
+        "role": "Editor"
+      },
+      {
+        "ext": [
+          "mncp"
+        ],
+        "name": "Mistel pack",
+        "description": "Mistel pack of cheat files",
+        "mimeType": "application/x-mncp",
+        "role": "Editor"
+      }
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "windows/hooks.nsh"
+      }
+    },
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/share/mime/packages/mistel.xml": "linux/mistel.xml"
+        }
+      },
+      "rpm": {
+        "files": {
+          "/usr/share/mime/packages/mistel.xml": "linux/mistel.xml"
+        }
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "",
+      "endpoints": [
+        "https://github.com/davdxpx/mistel/releases/latest/download/latest.json"
+      ],
+      "requireSignedVersion": true
+    }
   }
 }

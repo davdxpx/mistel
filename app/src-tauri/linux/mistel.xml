@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The file types of Mistel for Linux desktops (shared-mime-info), installed by the .deb and .rpm packages. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-mncf">
+    <comment>Mistel cheat file</comment>
+    <sub-class-of type="text/plain"/>
+    <icon name="mistel"/>
+    <glob pattern="*.mncf"/>
+  </mime-type>
+  <mime-type type="application/x-mncp">
+    <comment>Mistel pack</comment>
+    <sub-class-of type="application/zip"/>
+    <icon name="mistel"/>
+    <glob pattern="*.mncp"/>
+  </mime-type>
+</mime-info>

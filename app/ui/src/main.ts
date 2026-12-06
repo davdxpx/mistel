@@ -4,9 +4,11 @@ import './styles/tokens.css';
 import App from './App.svelte';
 import { registerEditorCommands } from './editor/tab';
 import { registerConvertCommands } from './convert/commands.svelte';
+import { openHandedFiles } from '$lib/opened';
 import { registerShellCommands } from '$lib/shellCommands';
 import { inTauri, status } from '$lib/status.svelte';
 import { registerBuiltinTabTypes } from '$lib/tabs/builtin';
+import { registerUpdates } from '$lib/updates';
 import { workspace } from '$lib/workspace.svelte';
 
 registerBuiltinTabTypes();
@@ -23,6 +25,8 @@ if (inTauri) {
       status.format = info.format;
     })
     .catch((e) => console.error('app_info failed', e));
+  openHandedFiles().catch((e) => console.error('opened_files failed', e));
 }
+registerUpdates();
 
 export default mount(App, { target: document.getElementById('app')! });

@@ -8,6 +8,8 @@ use serde::Serialize;
 use tauri::State;
 
 pub mod editor;
+pub mod launch;
+pub mod update;
 
 pub mod convert;
 
@@ -78,11 +80,35 @@ async fn mncf_save(path: PathBuf, text: String) -> Result<(), String> {
     blocking(move || editor::save(&path, &text)).await
 }
 
+/// The cheat files and packs the system handed to Mistel since the interface last asked.
+#[tauri::command]
+fn opened_files(opened: State<'_, launch::Opened>) -> Vec<PathBuf> {
+    opened.take()
+}
+
+/// Looks for a newer release of the app.
+#[tauri::command]
+async fn update_check(app: tauri::AppHandle) -> Result<update::UpdateState, String> {
+    update::check(&app).await
+}
+
+/// Installs the newer release and starts it.
+#[tauri::command]
+async fn update_install(app: tauri::AppHandle) -> Result<(), String> {
+    update::install(app).await
+}
+
 /// Starts the app.
 pub fn run() {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let started_with = launch::files_in(std::env::args_os().skip(1), &cwd);
     tauri::Builder::default()
+        // First, so that a second start hands over its files before anything else runs.
+        .plugin(tauri_plugin_single_instance::init(launch::second_start))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Arc::new(editor::EditorState::default()))
+        .manage(launch::Opened::new(started_with))
         .manage(Arc::new(convert::ConvertState::default()))
         .invoke_handler(tauri::generate_handler![
             app_info,
@@ -91,6 +117,9 @@ pub fn run() {
             mncf_edit,
             mncf_check,
             mncf_save,
+            opened_files,
+            update_check,
+            update_install,
             convert::convert_inspect,
             convert::convert_dumps,
             convert::convert_run,
