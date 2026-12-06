@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyLog, deviceLine, gameHead, gate, isLoadLine, keep, pushLine, rowView, saveNote, startBlock, type Live, type RowContext } from './model';
+import { aboutCheat, applyLog, deviceLine, gameHead, gate, isLoadLine, keep, pushLine, rowView, saveNote, startBlock, type Live, type RowContext } from './model';
 import type { CheatRow, Device, Discovery, LogLine, TestState } from './types';
 
 // Made up: serials, models, versions, games, cheats.
@@ -188,5 +188,26 @@ describe('start', () => {
     // running here, or nothing known yet: the button stays
     expect(startBlock(state())).toBeNull();
     expect(startBlock(state({ statusKnown: false, game: stopped, library: null }))).toBeNull();
+  });
+});
+
+describe('row words', () => {
+  it('leaves out the cheat name the row shows already', () => {
+    expect(aboutCheat('cheat "Coins never run out": write 4 bytes of 0x270f at guest address 0x80001a2b30 (main+0x1A2B30)')).toBe(
+      'write 4 bytes of 0x270f at guest address 0x80001a2b30 (main+0x1A2B30)',
+    );
+    expect(aboutCheat('[RED] cheat "Moon jump on L": code at main+0x9C3A0 is not what it was made for, turning it off')).toBe(
+      'code at main+0x9C3A0 is not what it was made for, turning it off',
+    );
+    expect(aboutCheat('cheats: "Run speed" stopped running: 1 code word goes back to the game\'s own')).toBe(
+      "stopped running: 1 code word goes back to the game's own",
+    );
+    expect(aboutCheat('cheats: main\'s code is written with the game\'s threads stopped')).toBe("cheats: main's code is written with the game's threads stopped");
+  });
+
+  it('names what Peanuts\' file cannot hold, and when the game turned a cheat off', () => {
+    expect(rowView(row({ leftOut: 'atmosphere:run', run: 'once' }), ctx()).line).toBe("Stays off: Peanuts' file has no cheats that run once or for a time");
+    const live = new Map<string, Live>([['Coins never run out', { text: 'turning it off', off: true }]]);
+    expect(rowView(row(), ctx({ live, running: false })).line).toBe('Turned off by the game in the last run: turning it off');
   });
 });

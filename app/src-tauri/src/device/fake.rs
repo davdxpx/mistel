@@ -31,6 +31,33 @@ impl Fake {
         }
     }
 
+    /// A device that takes every file Mistel sends: `exec-in` into the temporary folder, its SHA-256 there, the copy
+    /// into place (`@@written`, `&& mv`) and the removals; `rules` answer the rest.
+    pub fn device(rules: Vec<(Vec<&str>, &str)>) -> Fake {
+        let mut all = vec![
+            (vec!["exec-in"], ""),
+            (vec!["sha256sum"], "{sha256}  /data/local/tmp/file\n"),
+            (vec!["@@written"], "@@written\n"),
+            (vec!["&& mv "], ""),
+            (vec!["rm -f "], ""),
+        ];
+        all.extend(rules);
+        Fake::new(all)
+    }
+
+    /// What each call that had input was given, in order.
+    pub fn inputs(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| {
+                c.1.as_ref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+            })
+            .collect()
+    }
+
     /// A rule whose call fails, with adb's words on standard error.
     pub fn failing(mut self, words: Vec<&str>, stderr: &str) -> Fake {
         let o = Out {
@@ -51,10 +78,6 @@ impl Fake {
             .map(|c| c.0.clone())
             .collect()
     }
-
-    pub fn input(&self, i: usize) -> String {
-        String::from_utf8(self.calls.lock().unwrap()[i].1.clone().unwrap_or_default()).unwrap()
-    }
 }
 
 impl Adb for Fake {
@@ -73,6 +96,15 @@ impl Adb for Fake {
                     .map(|(id, _)| id.to_string())
             })
             .unwrap_or_default();
+        // ... and the SHA-256 of the last input sent ({sha256}), as `sha256sum` on the device does
+        let sha = self
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|(_, i)| i.as_ref().map(|b| mncf::signature::sha256_hex(b)))
+            .unwrap_or_default();
         self.calls
             .lock()
             .unwrap()
@@ -83,6 +115,7 @@ impl Adb for Fake {
             .map(|(_, o)| Out {
                 stdout: String::from_utf8_lossy(&o.stdout)
                     .replace("{id}", &id)
+                    .replace("{sha256}", &sha)
                     .into_bytes(),
                 ..o.clone()
             })

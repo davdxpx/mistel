@@ -202,8 +202,9 @@
     <div class="sect">
       <span class="h3">Monitors</span>
       {#if test && test.monitors.length}
-        <div class="mons">
-          {#each test.monitors.flatMap((m) => m.labels.map((l) => ({ m, l }))) as { m, l }, i (m.id + i)}
+        {@const cells = test.monitors.flatMap((m) => m.labels.map((l) => ({ m, l })))}
+        <div class="mons" style="grid-template-columns:repeat({Math.min(cells.length, 3)}, minmax(0, 1fr))">
+          {#each cells as { m, l }, i (m.id + i)}
             <div class="mon"><div class="mono big" aria-label="No value">–</div><div class="meta">{l}</div></div>
           {/each}
         </div>
@@ -233,10 +234,11 @@
   .body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 480px; }
   .list { overflow: auto; }
   .ghead { display: flex; align-items: baseline; gap: 10px; padding: 14px 24px; border-bottom: 1px solid var(--rule); }
-  .bar { display: flex; align-items: center; gap: 10px; padding: 10px 24px; border-bottom: 1px solid var(--rule); flex-wrap: wrap; }
+  .bar { display: flex; align-items: center; gap: 10px; padding: 10px 24px; border-bottom: 1px solid var(--rule); }
   .bar :global(.sel) { width: auto; max-width: 260px; }
   .bar :global(.push) { margin-left: auto; }
-  .bar .st { white-space: normal; }
+  .bar .st { white-space: normal; flex: 1 1 auto; min-width: 0; }
+  .bar :global(.btn), .bar :global(.sel) { flex-shrink: 0; }
   .note { margin: 0; padding: 10px 24px; border-bottom: 1px solid var(--rule); }
   .note.warn { color: var(--warn); background: var(--warnbg); }
   .crow { grid-template-columns: 36px minmax(0, 1fr) auto; cursor: default; min-height: 54px; }
@@ -245,9 +247,10 @@
   .name { font-weight: 500; }
   .line { font-size: 13px; white-space: normal; }
   .val { font-size: 13px; color: var(--ink2); }
-  .mons { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border: 1px solid var(--rule); border-radius: 5px; }
+  .mons { display: grid; border: 1px solid var(--rule); border-radius: 5px; }
   .mon { padding: 10px 12px; border-right: 1px solid var(--rule); }
-  .mon:nth-child(3n) { border-right: 0; }
+  .mon:nth-child(3n), .mon:last-child { border-right: 0; }
+  .mon:nth-child(n + 4) { border-top: 1px solid var(--rule); }
   .big { font-size: 22px; font-weight: 500; color: var(--ink3); }
   .insp .note { padding: 0; border: 0; }
   .logs { flex: 1; min-height: 0; }

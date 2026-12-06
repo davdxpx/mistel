@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
+use mncf::signature::sha256_hex;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -501,7 +502,42 @@ pub fn same_text(a: &str, b: &str) -> bool {
 
 // ---- writing ----
 
-/// Writes one file into the app's storage, as the app (`run-as`), through a temporary file renamed over it.
+/// Puts bytes into a new file in the shell's own temporary folder and checks them there by SHA-256; returns its path.
+///
+/// `adb exec-in` with one plain command, because `adb shell` loses the last bytes of its input on Windows (seen with an
+/// AYN Thor: 54,256 of 54,272 bytes arrived), and a longer command after `exec-in` may be cut off when adb closes.
+pub fn send(adb: &dyn Adb, serial: &str, data: &[u8]) -> Result<String, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = format!("/data/local/tmp/mistel-{}-{n}", std::process::id());
+    adb.run(
+        &["-s", serial, "exec-in", &format!("cat > {tmp}")],
+        Some(data),
+        LONG,
+    )?;
+    let o = adb.run(
+        &["-s", serial, "exec-out", &format!("sha256sum {tmp}")],
+        None,
+        SHORT,
+    )?;
+    if o.text().split_whitespace().next() == Some(sha256_hex(data).as_str()) {
+        Ok(tmp)
+    } else {
+        drop_tmp(adb, serial, &tmp);
+        Err("the file did not arrive whole on the device".into())
+    }
+}
+
+pub fn drop_tmp(adb: &dyn Adb, serial: &str, tmp: &str) {
+    let _ = adb.run(
+        &["-s", serial, "exec-out", &format!("rm -f {tmp}")],
+        None,
+        SHORT,
+    );
+}
+
+/// Writes one file into the app's storage: sent and checked ([`send`]), then copied in as the app (`run-as`) and
+/// renamed over the old one, so a reader never sees half a file.
 pub fn write_file(
     adb: &dyn Adb,
     serial: &str,
@@ -518,9 +554,12 @@ pub fn write_file(
     {
         return Err(format!("{dir}/{name} is no path Mistel writes"));
     }
-    let script = format!("mkdir -p {dir} && cat > {dir}/{name}.mistel && mv {dir}/{name}.mistel {dir}/{name} && echo @@written");
+    let tmp = send(adb, serial, data).map_err(|e| format!("{name} was not written: {e}"))?;
+    let script = format!("mkdir -p {dir} && cp {tmp} {dir}/{name}.mistel && mv {dir}/{name}.mistel {dir}/{name} && echo @@written");
     let line = format!("run-as {package} sh -c {}", quote(&script));
-    let o: Out = adb.run(&["-s", serial, "shell", "-T", &line], Some(data), LONG)?;
+    let o = adb.run(&["-s", serial, "exec-out", &line], None, LONG);
+    drop_tmp(adb, serial, &tmp);
+    let o: Out = o?;
     if o.ok && o.text().contains("@@written") {
         Ok(())
     } else {
@@ -821,37 +860,40 @@ mod tests {
 
     #[test]
     fn push_writes_each_build_then_the_source() {
-        let fake = Fake::new(vec![(vec!["shell -T"], "@@written\n")]);
+        let fake = Fake::device(vec![]);
         let files = vec![PushFile {
             build: "1122334455667788".into(),
             text: "[A]\r\n04000000 0 1\r\n".into(),
         }];
         let before = "name\told name\nfrom\tfile\nadded\t1764000000000\nenabled\t0\n";
-        push(
-            &fake,
-            &to(
-                "dev.nxnative.android.test.peanuts",
-                "0100000000abc000",
-                "mistel-lumen-drift",
-                "lumen-drift.mncf",
-            ),
-            &files,
-            Some(before),
-            1765000000000,
-        )
-        .unwrap();
-        let calls = fake.calls.lock().unwrap();
-        assert_eq!(calls.len(), 2);
+        let at = to(
+            "dev.nxnative.android.test.peanuts",
+            "0100000000abc000",
+            "mistel-lumen-drift",
+            "lumen-drift.mncf",
+        );
+        push(&fake, &at, &files, Some(before), 1765000000000).unwrap();
+        // each file: sent into the temporary folder, checked there, copied in as the app, the temporary file removed
+        let lines = fake.lines();
+        assert_eq!(lines.len(), 8);
+        assert!(lines[0].starts_with("-s T1 exec-in cat > /data/local/tmp/mistel-"));
+        assert!(lines[1].starts_with("-s T1 exec-out sha256sum /data/local/tmp/mistel-"));
         let dir = "files/cheats/0100000000ABC000/sources/mistel-lumen-drift";
-        assert_eq!(calls[0].0, format!("-s T1 shell -T run-as dev.nxnative.android.test.peanuts sh -c 'mkdir -p {dir} && cat > {dir}/1122334455667788.txt.mistel && mv {dir}/1122334455667788.txt.mistel {dir}/1122334455667788.txt && echo @@written'"));
-        assert_eq!(calls[0].1.as_deref(), Some(&b"[A]\n04000000 0 1\n"[..]));
+        assert!(lines[2].starts_with(
+            "-s T1 exec-out run-as dev.nxnative.android.test.peanuts sh -c 'mkdir -p"
+        ));
+        assert!(lines[2].contains(&format!(
+            "{dir}/1122334455667788.txt.mistel && mv {dir}/1122334455667788.txt.mistel {dir}/1122334455667788.txt && echo @@written"
+        )));
+        assert!(lines[3].contains("rm -f /data/local/tmp/mistel-"));
+        let inputs = fake.inputs();
+        assert_eq!(inputs[0], "[A]\n04000000 0 1\n");
         // kept: when it was added and the player's off; new: the name
         assert_eq!(
-            String::from_utf8(calls[1].1.clone().unwrap()).unwrap(),
+            inputs[1],
             "name\tlumen-drift.mncf\nfrom\tfile\nadded\t1764000000000\nenabled\t0\n"
         );
-        drop(calls);
-        let fresh = Fake::new(vec![(vec!["shell -T"], "@@written\n")]);
+        let fresh = Fake::device(vec![]);
         push(
             &fresh,
             &to(
@@ -865,13 +907,15 @@ mod tests {
             42,
         )
         .unwrap();
-        let st = String::from_utf8(fresh.calls.lock().unwrap()[1].1.clone().unwrap()).unwrap();
-        assert_eq!(st, "name\tx.mncf\nfrom\tfile\nadded\t42\nenabled\t1\n");
+        assert_eq!(
+            fresh.inputs()[1],
+            "name\tx.mncf\nfrom\tfile\nadded\t42\nenabled\t1\n"
+        );
     }
 
     #[test]
     fn push_refuses_what_it_should_not_write() {
-        let fake = Fake::new(vec![(vec!["shell -T"], "")]);
+        let fake = Fake::device(vec![]);
         let f = vec![PushFile {
             build: "1122334455667788".into(),
             text: "x".into(),
@@ -904,17 +948,43 @@ mod tests {
             0
         )
         .is_err());
-        assert!(fake.calls.lock().unwrap().is_empty());
+        assert!(fake.lines().is_empty());
         // a write the device refused is an error, not a silent success
-        let refused = Fake::new(vec![(vec!["shell -T"], "run-as: package not debuggable\n")]);
-        assert!(push(
+        let refused = Fake::new(vec![
+            (vec!["exec-in"], ""),
+            (vec!["sha256sum"], "{sha256}  x\n"),
+            (vec!["rm -f "], ""),
+            (vec!["run-as"], "run-as: package not debuggable\n"),
+        ]);
+        let e = push(
             &refused,
             &to("p.q", "0100000000ABC000", "mistel-x", "n"),
             &f,
             None,
-            0
+            0,
         )
-        .unwrap_err()
-        .contains("not written"));
+        .unwrap_err();
+        assert!(e.contains("not written"), "{e}");
+        // a file cut short on its way is caught before it is copied in, and its temporary file goes
+        let cut = Fake::new(vec![
+            (vec!["exec-in"], ""),
+            (vec!["sha256sum"], "0000  x\n"),
+            (vec!["rm -f "], ""),
+        ]);
+        let e = push(
+            &cut,
+            &to("p.q", "0100000000ABC000", "mistel-x", "n"),
+            &f,
+            None,
+            0,
+        )
+        .unwrap_err();
+        assert!(e.contains("did not arrive whole"), "{e}");
+        assert!(!cut.lines().iter().any(|l| l.contains("run-as")));
+        assert!(cut
+            .lines()
+            .last()
+            .unwrap()
+            .contains("rm -f /data/local/tmp/mistel-"));
     }
 }

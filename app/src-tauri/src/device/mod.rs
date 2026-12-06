@@ -1036,8 +1036,12 @@ pub mod save {
         text: Option<&str>,
         check: &str,
     ) -> Result<(), String> {
-        let write = match text {
-            Some(_) => format!("cat > {path}.mistel && mv {path}.mistel {path}"),
+        let tmp = match text {
+            Some(body) => Some(peanuts::send(adb, &t.serial, body.as_bytes())?),
+            None => None,
+        };
+        let write = match &tmp {
+            Some(tmp) => format!("cp {tmp} {path}.mistel && mv {path}.mistel {path}"),
             None => format!("rm -f {path}"),
         };
         for as_app in [false, true] {
@@ -1048,15 +1052,17 @@ pub mod save {
                     format!("sh -c {}", quote(s))
                 }
             };
-            let _ = adb.run(
-                &["-s", &t.serial, "shell", "-T", &wrap(&write)],
-                Some(text.unwrap_or("").as_bytes()),
-                LONG,
-            )?;
+            let _ = adb.run(&["-s", &t.serial, "exec-out", &wrap(&write)], None, LONG)?;
             let o = adb.run(&["-s", &t.serial, "exec-out", &wrap(check)], None, SHORT)?;
             if o.text().contains("@@ok") {
+                if let Some(tmp) = &tmp {
+                    peanuts::drop_tmp(adb, &t.serial, tmp);
+                }
                 return Ok(());
             }
+        }
+        if let Some(tmp) = &tmp {
+            peanuts::drop_tmp(adb, &t.serial, tmp);
         }
         Err(format!(
             "{path} could not be written: the game would play on the player's own save"

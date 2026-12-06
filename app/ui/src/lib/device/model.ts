@@ -102,7 +102,13 @@ export function applyLog(live: Map<string, Live>, l: LogLine): void {
   const was = live.get(l.cheat);
   // a turn-off stays until the file is loaded again; plain notes replace each other
   if (was?.off && !l.off) return;
-  live.set(l.cheat, { text: l.text, off: l.off });
+  live.set(l.cheat, { text: aboutCheat(l.text), off: l.off });
+}
+
+/** What a log line says of its cheat, without the cheat's name the row shows already: `cheat "Name": write …` → `write …`. */
+export function aboutCheat(text: string): string {
+  const m = /^(?:\[RED\] )?cheats?:? "[^"]*":? (.*)$/.exec(text);
+  return m ? m[1] : text;
 }
 
 /** The file was loaded again (a start, a reload): what the log said of single cheats is old. */
@@ -115,6 +121,8 @@ const ATMOSPHERE: Record<string, string> = {
   'atmosphere:too-long': 'too much code for one cheat in Peanuts\' file',
   'atmosphere:too-big': "Peanuts' file would be larger than 64 KB",
   'atmosphere:module': 'the version names no main module',
+  'atmosphere:run': "Peanuts' file has no cheats that run once or for a time",
+  'atmosphere:monitor': "Peanuts' file has no monitors",
 };
 
 export function whyWords(reason: string): string {
@@ -167,7 +175,7 @@ export function rowView(r: CheatRow, c: RowContext): RowView {
     line = `Stays off: ${whyWords(r.leftOut)}`;
     tone = 'bad';
   } else if (live?.off) {
-    line = `Turned off by the game: ${live.text}`;
+    line = `${c.running ? 'Turned off by the game' : 'Turned off by the game in the last run'}: ${live.text}`;
     tone = 'bad';
   } else if (r.master) {
     line = 'Master code: always on';

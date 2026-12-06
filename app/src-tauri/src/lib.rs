@@ -230,8 +230,14 @@ pub fn run() {
             device_log_start,
             device_log_stop
         ])
-        .run(tauri::generate_context!())
-        .expect("the Mistel window could not start");
+        .build(tauri::generate_context!())
+        .expect("the Mistel window could not start")
+        .run(|app, event| {
+            // a child outlives its parent on Windows: the device's log stops with the app
+            if let tauri::RunEvent::Exit = event {
+                app.state::<device::log::Stream>().stop();
+            }
+        });
 }
 
 #[cfg(test)]

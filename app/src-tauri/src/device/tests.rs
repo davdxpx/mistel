@@ -331,16 +331,17 @@ fn push_writes_and_reads_back() {
             m.build, m.text
         ));
     }
-    let fake = Fake::new(vec![
-        (vec!["shell -T"], "@@written\n"),
+    let fake = Fake::device(vec![
         (vec!["run-as", "mistel-lumen-drift/"], &back),
         (vec!["run-as"], "@@now 1\n"),
     ]);
     assert_eq!(push(&fake, &request(), &l).unwrap(), 2);
     let lines = fake.lines();
-    assert_eq!(lines.iter().filter(|x| x.contains("shell -T")).count(), 3);
-    assert!(lines[1].contains("sources/mistel-lumen-drift/A1B2C3D4E5F60718.txt.mistel"));
-    let st = fake.input(3);
+    assert_eq!(lines.iter().filter(|x| x.contains("exec-in")).count(), 3);
+    assert!(lines
+        .iter()
+        .any(|x| x.contains("sources/mistel-lumen-drift/A1B2C3D4E5F60718.txt.mistel")));
+    let st = fake.inputs()[2].clone();
     assert!(
         st.starts_with("name\tlumen-drift.mncf\nfrom\tfile\nadded\t")
             && st.ends_with("enabled\t1\n"),
@@ -348,10 +349,7 @@ fn push_writes_and_reads_back() {
     );
 
     // a file that did not arrive whole is an error
-    let short = Fake::new(vec![
-        (vec!["shell -T"], "@@written\n"),
-        (vec!["run-as"], "@@now 1\n"),
-    ]);
+    let short = Fake::device(vec![(vec!["run-as"], "@@now 1\n")]);
     assert!(push(&short, &request(), &l)
         .unwrap_err()
         .contains("did not arrive whole"));
@@ -523,10 +521,9 @@ fn the_pack_names_the_build() {
 const EXT: &str = "/sdcard/Android/data/dev.nxnative.android.test.peanuts/files";
 
 fn save_device(env: &str) -> Fake {
-    Fake::new(vec![
+    Fake::device(vec![
         (vec!["cp -r"], "@@copied\n"),
         (vec!["@@there"], env),
-        (vec!["shell -T"], ""),
         (vec!["echo @@ok"], "@@ok\n"),
         (vec!["am start"], "Starting: Intent { cmp=x }\n"),
         (
@@ -551,12 +548,11 @@ fn a_start_from_mistel_plays_on_a_copy_of_the_save() {
             .unwrap_or_else(|| panic!("no call with {w}"))
     };
     // copy, env file, then the start; the env file goes again once the game runs
-    assert!(at("cp -r") < at("shell -T") && at("shell -T") < at("am start"));
+    assert!(at("cp -r") < at("exec-in") && at("exec-in") < at("am start"));
     assert!(lines[at("cp -r")].contains(&format!("cp -r {EXT}/saves/{TITLE}/. {copy}/")));
-    let env = lines.iter().position(|l| l.contains("shell -T")).unwrap();
-    assert_eq!(fake.input(env), format!("DM_SAVE={copy}\n"));
-    let last = lines.iter().rposition(|l| l.contains("shell -T")).unwrap();
-    assert!(last > at("am start") && lines[last].contains(&format!("rm -f {EXT}/env-{TITLE}.txt")));
+    assert_eq!(fake.inputs()[0], format!("DM_SAVE={copy}\n"));
+    let gone = format!("rm -f {EXT}/env-{TITLE}.txt");
+    assert!(lines.iter().rposition(|l| l.contains(&gone)).unwrap() > at("am start"));
 }
 
 #[test]
@@ -567,23 +563,13 @@ fn an_env_file_keeps_its_other_lines_and_comes_back() {
         p.env_before.as_deref(),
         Some("DM_VK_PACE_LOG=2000\nDM_SAVE=/elsewhere\n")
     );
-    let env = fake
-        .lines()
-        .iter()
-        .position(|l| l.contains("shell -T"))
-        .unwrap();
     assert_eq!(
-        fake.input(env),
+        fake.inputs()[0],
         format!("DM_VK_PACE_LOG=2000\nDM_SAVE={EXT}/saves-mistel/{TITLE}\n")
     );
     save::put_back(&fake, &target(), TITLE, p.env_before.as_deref()).unwrap();
-    let last = fake
-        .lines()
-        .iter()
-        .rposition(|l| l.contains("shell -T"))
-        .unwrap();
     assert_eq!(
-        fake.input(last),
+        fake.inputs().last().unwrap(),
         "DM_VK_PACE_LOG=2000\nDM_SAVE=/elsewhere\n"
     );
 }
@@ -598,12 +584,15 @@ fn no_start_without_the_copy() {
     assert!(!fake
         .lines()
         .iter()
-        .any(|l| l.contains("am start") || l.contains("shell -T")));
+        .any(|l| l.contains("am start") || l.contains("exec-in")));
     // the env file does not take: nothing starts either
     let fake = Fake::new(vec![
         (vec!["cp -r"], "@@copied\n"),
         (vec!["@@there"], ""),
-        (vec!["shell -T"], ""),
+        (vec!["exec-in"], ""),
+        (vec!["sha256sum"], "{sha256}  x\n"),
+        (vec!["&& mv "], ""),
+        (vec!["rm -f "], ""),
         (vec!["echo @@ok"], ""),
     ]);
     assert!(run_game(&fake, &target(), TITLE, true)
@@ -616,7 +605,7 @@ fn no_start_without_the_copy() {
         (vec!["@@there"], "@@there\n@@unreadable\n"),
     ]);
     assert!(save::prepare(&fake, &target(), TITLE).is_err());
-    assert!(!fake.lines().iter().any(|l| l.contains("shell -T")));
+    assert!(!fake.lines().iter().any(|l| l.contains("exec-in")));
     // another build than the test build starts on its own save, as Peanuts does
     let mut dev = target();
     dev.package = "dev.nxnative.android.peanutsdev".into();
