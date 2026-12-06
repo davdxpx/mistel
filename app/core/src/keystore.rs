@@ -440,7 +440,8 @@ mod tests {
         let d = std::env::temp_dir().join(format!(
             "mistel-core-store-{}-{}",
             std::process::id(),
-            random::<4>().unwrap()[0]
+            // all four bytes: with one, tests running side by side shared a folder now and then
+            u32::from_le_bytes(random::<4>().unwrap())
         ));
         (Keys::new(&d, Box::new(MemoryStore::default())), d)
     }
