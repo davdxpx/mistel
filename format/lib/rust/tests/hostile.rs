@@ -1,9 +1,7 @@
-//! Inputs made to cost memory or time: each is refused, or read in time that grows with its size.
+//! Inputs made to cost memory: each is refused before it costs it. How the work grows is in tests/linear.rs.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
 
-use mncf::atmosphere;
 use mncf::patches::{self, Patch, MAX_WRITTEN};
 
 /// An IPS file of `records` runs of `count` bytes each.
@@ -64,16 +62,6 @@ fn a_sign_after_the_base_is_no_number() {
     assert!(patches::read_pchtxt("@flag offset_shift 0x-5\n").is_err());
 }
 
-#[test]
-fn a_line_of_many_names_parses_in_linear_time() {
-    // each name used to copy the rest of the line: 300,000 names, about 9e10 bytes copied
-    let line = "[]".repeat(300_000) + "\n";
-    let t = Instant::now();
-    let entries = atmosphere::parse(&line, Some(&mut Vec::new())).unwrap();
-    assert_eq!(entries.len(), 300_000);
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
-}
-
 /// What image_runs gave before: one map entry per byte, a later record winning.
 fn reference(patch: &Patch, size: usize) -> Vec<(usize, Vec<u8>)> {
     let mut written = BTreeMap::new();
@@ -116,15 +104,4 @@ fn image_runs_give_what_the_byte_map_gave() {
         let size = next(0x100) as usize;
         assert_eq!(patches::image_runs(&patch, size).0, reference(&patch, size));
     }
-}
-
-#[test]
-fn image_runs_of_many_overlapping_runs_stay_small() {
-    let file = patches::read(&ips_runs(256, 0xFFFF)).unwrap();
-    let t = Instant::now();
-    let (runs, _) = patches::image_runs(&file.patches[0], 1 << 20);
-    // one span from 0 to 255 + 65535, not a map of 16 million entries
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].1.len(), 255 + 0xFFFF);
-    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
 }

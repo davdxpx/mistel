@@ -387,21 +387,27 @@ fn classify(name: &str, data: &[u8]) -> Result<Option<Classified>, String> {
 
 const CANDIDATES: [&str; 7] = ["txt", "ips", "ips32", "pchtxt", "mncf", "zip", "mncp"];
 
-/// Every file under a folder, sorted, not following links, at most MAX_DEPTH deep, `max_dirs` folders and MAX_FILES
-/// files many.
-fn walk(root: &Path, max_dirs: usize, problems: &mut Vec<Skipped>) -> Vec<PathBuf> {
+/// Limits of one look into a dropped folder.
+#[derive(Clone, Copy)]
+struct Limits {
+    dirs: usize,
+    files: usize,
+}
+
+const LIMITS: Limits = Limits {
+    dirs: MAX_DIRS,
+    files: MAX_FILES,
+};
+
+/// Every file under a folder, sorted, not following links, at most MAX_DEPTH deep, `limits.dirs` folders and
+/// `limits.files` files many. The limits are checked before a folder is queued or a file taken, a folder is read
+/// only as far as they still allow, and what they left out is named in `problems`.
+fn walk(root: &Path, limits: Limits, problems: &mut Vec<Skipped>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut todo = vec![(root.to_path_buf(), 0usize)];
-    let mut dirs_seen = 0usize;
+    let mut queued = 1usize;
+    let (mut too_deep, mut dirs_out, mut files_out) = (false, false, false);
     while let Some((dir, depth)) = todo.pop() {
-        dirs_seen += 1;
-        if dirs_seen > max_dirs {
-            problems.push(Skipped {
-                name: root.display().to_string(),
-                why: format!("more than {} folders: the rest was not looked at", max_dirs),
-            });
-            break;
-        }
         let rd = match std::fs::read_dir(&dir) {
             Ok(r) => r,
             Err(e) => {
@@ -412,21 +418,71 @@ fn walk(root: &Path, max_dirs: usize, problems: &mut Vec<Skipped>) -> Vec<PathBu
                 continue;
             }
         };
-        let mut items: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+        // no more of a folder than the limits still allow, and one more to know there was more
+        let room = limits.files.saturating_sub(out.len()) + limits.dirs.saturating_sub(queued) + 1;
+        let mut items: Vec<_> = rd.filter_map(|e| e.ok()).take(room).collect();
+        if items.len() == room {
+            problems.push(Skipped {
+                name: dir.display().to_string(),
+                why: "holds more than Mistel looks at: part of it was not looked at".into(),
+            });
+        }
         items.sort_by_key(|e| e.file_name());
         let mut dirs = Vec::new();
         for e in items {
             let Ok(meta) = std::fs::symlink_metadata(e.path()) else {
                 continue;
             };
-            if meta.is_dir() && depth + 1 < MAX_DEPTH {
-                dirs.push((e.path(), depth + 1));
-            } else if meta.is_file() && out.len() < MAX_FILES {
-                out.push(e.path());
+            if meta.is_dir() {
+                if depth + 1 >= MAX_DEPTH {
+                    too_deep = true;
+                } else if queued >= limits.dirs {
+                    dirs_out = true;
+                } else {
+                    queued += 1;
+                    dirs.push((e.path(), depth + 1));
+                }
+            } else if meta.is_file() {
+                if out.len() >= limits.files {
+                    files_out = true;
+                } else {
+                    out.push(e.path());
+                }
             }
         }
         // depth first, in name order
         todo.extend(dirs.into_iter().rev());
+    }
+    let name = root.display().to_string();
+    for (left_out, why) in [
+        (
+            too_deep,
+            format!(
+                "folders more than {} levels deep were not looked at",
+                MAX_DEPTH
+            ),
+        ),
+        (
+            dirs_out,
+            format!(
+                "more than {} folders: the rest was not looked at",
+                limits.dirs
+            ),
+        ),
+        (
+            files_out,
+            format!(
+                "more than {} files: the rest was not looked at",
+                limits.files
+            ),
+        ),
+    ] {
+        if left_out {
+            problems.push(Skipped {
+                name: name.clone(),
+                why,
+            });
+        }
     }
     out
 }
@@ -613,10 +669,10 @@ impl Found {
 
 /// What a dropped file, folder, ZIP or pack holds, reading at most READ_BUDGET bytes of it.
 pub fn inspect_one(path: &Path) -> Found {
-    inspect_bounded(path, READ_BUDGET, MAX_DIRS)
+    inspect_bounded(path, READ_BUDGET, LIMITS)
 }
 
-fn inspect_bounded(path: &Path, budget: u64, max_dirs: usize) -> Found {
+fn inspect_bounded(path: &Path, budget: u64, limits: Limits) -> Found {
     let name = file_name(path);
     let mut found = Found {
         path: path.to_path_buf(),
@@ -639,7 +695,7 @@ fn inspect_bounded(path: &Path, budget: u64, max_dirs: usize) -> Found {
     if meta.is_dir() {
         found.container = "folder";
         let mut problems = Vec::new();
-        for f in walk(path, max_dirs, &mut problems) {
+        for f in walk(path, limits, &mut problems) {
             if found.over {
                 break;
             }
@@ -663,8 +719,8 @@ fn inspect_bounded(path: &Path, budget: u64, max_dirs: usize) -> Found {
         found.skipped.push(Skipped {
             name: name.clone(),
             why: format!(
-                "Mistel reads at most {} MiB from one dropped thing: the rest was not looked at",
-                budget >> 20
+                "Mistel reads at most {} MiB of what is dropped at once: the rest was not looked at",
+                READ_BUDGET >> 20
             ),
         });
     }
@@ -698,8 +754,22 @@ fn inspect_bounded(path: &Path, budget: u64, max_dirs: usize) -> Found {
     found
 }
 
+/// What the dropped or picked paths hold, all of them together reading at most READ_BUDGET bytes.
 pub fn inspect(paths: &[PathBuf]) -> Vec<Found> {
-    paths.iter().map(|p| inspect_one(p)).collect()
+    inspect_all(paths, READ_BUDGET, LIMITS)
+}
+
+/// The paths in turn, each going on with what the ones before it left of `budget`.
+fn inspect_all(paths: &[PathBuf], budget: u64, limits: Limits) -> Vec<Found> {
+    let mut left = budget;
+    paths
+        .iter()
+        .map(|p| {
+            let found = inspect_bounded(p, left, limits);
+            left = found.left;
+            found
+        })
+        .collect()
 }
 
 // ---- dumps
@@ -789,19 +859,25 @@ fn load_module(dump: &Path, name: &str, exclude: bool) -> Done<CodeModule> {
 /// and the job reads at most READ_BUDGET bytes in all.
 struct Reader {
     archives: HashMap<PathBuf, Arc<Vec<u8>>>,
+    /// The entries of each ZIP, its central directory parsed once.
+    zips: HashMap<PathBuf, Arc<Vec<mncf::zip::Entry>>>,
     packs: HashMap<PathBuf, Arc<HashMap<String, Vec<u8>>>>,
     left: u64,
     /// Archives read from disk.
     opened: usize,
+    /// Central directories parsed.
+    parsed: usize,
 }
 
 impl Reader {
     fn new() -> Reader {
         Reader {
             archives: HashMap::new(),
+            zips: HashMap::new(),
             packs: HashMap::new(),
             left: READ_BUDGET,
             opened: 0,
+            parsed: 0,
         }
     }
 
@@ -876,10 +952,14 @@ impl Reader {
             return Ok(d);
         }
         let data = self.archive(f)?;
-        let zip = mncf::zip::Archive::open(&data)
-            .map_err(|e| fail("source", format!("{}: {}", f.name, e.0)))?;
-        let e = zip
-            .entries
+        if !self.zips.contains_key(&f.path) {
+            let zip = mncf::zip::Archive::open(&data)
+                .map_err(|e| fail("source", format!("{}: {}", f.name, e.0)))?;
+            self.parsed += 1;
+            self.zips.insert(f.path.clone(), Arc::new(zip.entries));
+        }
+        let entries = self.zips[&f.path].clone();
+        let e = entries
             .iter()
             .find(|e| &e.name == entry)
             .ok_or_else(|| fail("source", format!("{} is no longer in the ZIP", f.name)))?;
@@ -891,7 +971,7 @@ impl Reader {
         }
         // the size the entry claims; the reader gives no more (a longer stream fails its CRC-32)
         self.take(f, e.size)?;
-        zip.read(e, mncf::MAX_FILE)
+        mncf::zip::read_entry(&data, e, mncf::MAX_FILE)
             .map_err(|err| fail("source", format!("{}: {}", f.name, err.0)))
     }
 }

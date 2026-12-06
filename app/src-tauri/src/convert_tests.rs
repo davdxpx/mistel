@@ -715,7 +715,9 @@ fn a_job_reads_each_archive_once() {
     for s in &found.sources {
         assert_eq!(reader.read(s).unwrap(), txt.as_bytes());
     }
+    // the file read once, and its central directory parsed once, not again for the second entry
     assert_eq!(reader.opened, 1);
+    assert_eq!(reader.parsed, 1);
     assert_eq!(reader.left, READ_BUDGET - 2 * txt.len() as u64);
 }
 
@@ -776,7 +778,7 @@ fn a_dropped_thing_is_read_up_to_its_budget() {
     for k in 0..5 {
         t.put(&format!("drop/{:02}/{}.txt", k, BUILD), txt.as_bytes());
     }
-    let found = inspect_bounded(&t.0.join("drop"), 2 * txt.len() as u64 + 10, MAX_DIRS);
+    let found = inspect_bounded(&t.0.join("drop"), 2 * txt.len() as u64 + 10, LIMITS);
     assert_eq!(found.sources.len(), 2);
     assert!(
         found.skipped.last().unwrap().why.contains("reads at most"),
@@ -788,7 +790,7 @@ fn a_dropped_thing_is_read_up_to_its_budget() {
     let entries: Vec<(&str, &[u8])> = e.iter().map(|n| (n.as_str(), txt.as_bytes())).collect();
     let z = t.put("five.zip", &mncf::zip::write_stored(&entries));
     assert_eq!(
-        inspect_bounded(&z, 3 * txt.len() as u64, MAX_DIRS)
+        inspect_bounded(&z, 3 * txt.len() as u64, LIMITS)
             .sources
             .len(),
         3
@@ -804,7 +806,14 @@ fn a_folder_walk_stops_at_its_folder_limit() {
             cheats(&code(1)).as_bytes(),
         );
     }
-    let found = inspect_bounded(&t.0.join("drop"), READ_BUDGET, 4);
+    let found = inspect_bounded(
+        &t.0.join("drop"),
+        READ_BUDGET,
+        Limits {
+            dirs: 4,
+            files: MAX_FILES,
+        },
+    );
     // the dropped folder and three below it
     assert_eq!(found.sources.len(), 3);
     assert!(
@@ -814,5 +823,75 @@ fn a_folder_walk_stops_at_its_folder_limit() {
             .any(|s| s.why.contains("more than 4 folders")),
         "{:?}",
         found.skipped
+    );
+}
+
+#[test]
+fn a_folder_walk_names_the_files_past_its_limit() {
+    let t = Tmp::new("files");
+    for k in 0..5 {
+        t.put(
+            &format!("drop/{:02}-{}.txt", k, BUILD),
+            cheats(&code(1)).as_bytes(),
+        );
+    }
+    let limits = Limits {
+        dirs: MAX_DIRS,
+        files: 2,
+    };
+    let found = inspect_bounded(&t.0.join("drop"), READ_BUDGET, limits);
+    assert_eq!(found.sources.len(), 2);
+    assert!(
+        found
+            .skipped
+            .iter()
+            .any(|s| s.why == "more than 2 files: the rest was not looked at"),
+        "{:?}",
+        found.skipped
+    );
+}
+
+#[test]
+fn a_big_folder_is_read_only_as_far_as_the_limits_allow() {
+    let t = Tmp::new("big-folder");
+    for k in 0..5 {
+        t.put(
+            &format!("drop/{:02}-{}.txt", k, BUILD),
+            cheats(&code(1)).as_bytes(),
+        );
+    }
+    // room for two files and no folder: three entries are read, the third only to know there is more
+    let found = inspect_bounded(&t.0.join("drop"), READ_BUDGET, Limits { dirs: 1, files: 2 });
+    assert_eq!(found.sources.len(), 2);
+    assert!(
+        found
+            .skipped
+            .iter()
+            .any(|s| s.why.starts_with("holds more than Mistel looks at")),
+        "{:?}",
+        found.skipped
+    );
+}
+
+#[test]
+fn one_budget_holds_for_everything_dropped_at_once() {
+    let t = Tmp::new("budget-all");
+    let txt = cheats(&code(1));
+    for (dir, k) in [("a", 0), ("a", 1), ("b", 2), ("b", 3)] {
+        t.put(&format!("{}/{:02}/{}.txt", dir, k, BUILD), txt.as_bytes());
+    }
+    let paths = [t.0.join("a"), t.0.join("b")];
+    let found = inspect_all(&paths, 3 * txt.len() as u64, LIMITS);
+    assert_eq!(
+        found.iter().map(|f| f.sources.len()).collect::<Vec<_>>(),
+        vec![2, 1]
+    );
+    assert!(
+        found[1]
+            .skipped
+            .iter()
+            .any(|s| s.why.contains("of what is dropped at once")),
+        "{:?}",
+        found[1].skipped
     );
 }
