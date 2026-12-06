@@ -103,6 +103,8 @@ pub struct FileEntry {
     pub authors: Vec<String>,
     /// verified, unsigned, unknown-key, invalid or revoked.
     pub signature: String,
+    /// Key ids of the signature lines, so the app can tell the player's own files from others'.
+    pub key_ids: Vec<String>,
     pub cheats: Vec<CheatInfo>,
     pub builds: Vec<BuildInfo>,
     pub warnings: Vec<String>,
@@ -120,6 +122,8 @@ pub struct PackEntry {
     pub id: Option<String>,
     pub file_version: Option<String>,
     pub signature: String,
+    /// Key ids of the pack's signature lines.
+    pub key_ids: Vec<String>,
     /// Each file's path in the pack and its status: ok, missing or hash.
     pub files: Vec<(String, String)>,
 }
@@ -338,6 +342,7 @@ fn file_entry(path: &Path, in_pack: Option<String>, meta: (u64, u64), data: &[u8
         id: None,
         authors: vec![],
         signature: String::new(),
+        key_ids: vec![],
         cheats: vec![],
         builds: vec![],
         warnings: vec![],
@@ -356,6 +361,7 @@ fn file_entry(path: &Path, in_pack: Option<String>, meta: (u64, u64), data: &[u8
             e.id = f.id.clone();
             e.authors = f.authors.clone();
             e.signature = f.signature.result.clone();
+            e.key_ids = f.signature.key_ids.clone();
             e.cheats = f
                 .cheats
                 .iter()
@@ -405,6 +411,7 @@ fn read_path(path: &Path, meta: (u64, u64)) -> (Vec<(FileEntry, Option<MncfFile>
         id: None,
         file_version: None,
         signature: String::new(),
+        key_ids: vec![],
         files: vec![],
     };
     let pack = data.and_then(|d| read_pack(&d, None).map_err(Error::from));
@@ -418,6 +425,7 @@ fn read_path(path: &Path, meta: (u64, u64)) -> (Vec<(FileEntry, Option<MncfFile>
             p.id = pack.id.clone();
             p.file_version = pack.file_version.clone();
             p.signature = pack.signature.result.clone();
+            p.key_ids = pack.signature.key_ids.clone();
             p.files = pack.files.iter().map(|f| (f.path.clone(), f.status.clone())).collect();
             let files = pack
                 .files
