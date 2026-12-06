@@ -9,6 +9,8 @@ use tauri::State;
 
 pub mod editor;
 
+pub mod convert;
+
 /// What the status bar shows about the backend.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -81,8 +83,20 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(editor::EditorState::default()))
+        .manage(Arc::new(convert::ConvertState::default()))
         .invoke_handler(tauri::generate_handler![
-            app_info, mncf_read, mncf_parse, mncf_edit, mncf_check, mncf_save
+            app_info,
+            mncf_read,
+            mncf_parse,
+            mncf_edit,
+            mncf_check,
+            mncf_save,
+            convert::convert_inspect,
+            convert::convert_dumps,
+            convert::convert_run,
+            convert::convert_stop,
+            convert::convert_save,
+            convert::convert_back
         ])
         .run(tauri::generate_context!())
         .expect("the Mistel window could not start");

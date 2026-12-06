@@ -3,6 +3,7 @@
   import CommandPalette from './components/CommandPalette.svelte';
   import Toasts from './components/Toasts.svelte';
   import Frame from './screens/Frame.svelte';
+  import Convert from './screens/Convert.svelte';
   import Sidebar from './shell/Sidebar.svelte';
   import StatusBar from './shell/StatusBar.svelte';
   import TabStrip from './shell/TabStrip.svelte';
@@ -35,6 +36,8 @@
         {#if tab && view}
           {@const View = view}
           <View {tab} />
+        {:else if workspace.screen === 'convert'}
+          <Convert />
         {:else if workspace.screen === 'gallery' && import.meta.env.DEV}
           {#await import('./screens/Gallery.svelte') then m}<m.default />{/await}
         {:else}

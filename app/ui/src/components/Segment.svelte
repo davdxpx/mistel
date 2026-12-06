@@ -1,6 +1,7 @@
 <script lang="ts" generics="T extends string">
   import { Spring } from 'svelte/motion';
   import { SLIDE, ms } from '$lib/motion';
+  import type { Fit } from './FitCell.svelte';
 
   /** A row of choices where one is on. The ink marker slides to the chosen one. */
   interface Option {
@@ -8,6 +9,8 @@
     label: string;
     /** A count beside the label, in leaf while on. */
     count?: number | string;
+    /** A state square before the label, as the result kinds of the import show it. */
+    fit?: Fit;
   }
 
   let { options, value = $bindable(), label }: { options: Option[]; value: T; label?: string } = $props();
@@ -65,7 +68,7 @@
       class:on={o.value === value}
       onclick={() => (value = o.value)}
       onkeydown={(e) => key(e, i)}
-    >{o.label}{#if o.count !== undefined}<b>{o.count}</b>{/if}</button>
+    >{#if o.fit}<i class="sq {o.fit}"></i>{/if}{o.label}{#if o.count !== undefined}<b>{o.count}</b>{/if}</button>
   {/each}
 </div>
 

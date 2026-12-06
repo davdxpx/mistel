@@ -3,6 +3,7 @@ import './styles/fonts.css';
 import './styles/tokens.css';
 import App from './App.svelte';
 import { registerEditorCommands } from './editor/tab';
+import { registerConvertCommands } from './convert/commands.svelte';
 import { registerShellCommands } from '$lib/shellCommands';
 import { inTauri, status } from '$lib/status.svelte';
 import { registerBuiltinTabTypes } from '$lib/tabs/builtin';
@@ -11,6 +12,7 @@ import { workspace } from '$lib/workspace.svelte';
 registerBuiltinTabTypes();
 registerShellCommands();
 registerEditorCommands();
+registerConvertCommands();
 workspace.restore();
 
 if (inTauri) {
