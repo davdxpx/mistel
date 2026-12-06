@@ -1,6 +1,7 @@
 # install-check.ps1 <folder>: installs the setup.exe and the MSI in <folder> one after the other, opens a made-up
 # cheat file the way a double click does (the shell's open verb), checks that the installed Mistel starts with it
-# and keeps running, then uninstalls and checks that the program, its entries and its file types are gone.
+# and opens it in a tab, and that a second file opened while it runs goes to the same window; then uninstalls and
+# checks that the program, its entries and its file types are gone.
 # The App release workflow runs it; the MSI needs an administrator, which the runner is.
 param([Parameter(Mandatory)] [string] $Folder)
 $ErrorActionPreference = 'Stop'
@@ -10,8 +11,7 @@ function Check($ok, $what) { if (-not $ok) { Fail $what }; Write-Host "ok: $what
 
 $demo = Join-Path ([IO.Path]::GetTempPath()) 'mistel-install-check'
 New-Item -ItemType Directory -Force $demo | Out-Null
-$file = Join-Path $demo 'lumen-drift.mncf'
-Set-Content -Encoding utf8 $file @'
+$cheat = @'
 format = "mncf/1"
 name = "Lumen Drift cheats"
 
@@ -28,17 +28,47 @@ name = "Moon jump"
   value = 1
 '@
 
+function New-Cheat($name) {
+  $f = Join-Path $demo $name
+  Set-Content -Encoding utf8 $f $cheat
+  $f
+}
+
+# Mistel keeps its open tabs in the webview's local storage, here however it was installed.
+$profileDir = Join-Path $env:LOCALAPPDATA 'io.github.davdxpx.mistel'
+function Wait-Tab($file) {
+  foreach ($i in 1..45) {
+    python "$PSScriptRoot\in_local_storage.py" $profileDir (Split-Path -Leaf $file)
+    if ($LASTEXITCODE -eq 0) { return $true }
+    Start-Sleep 1
+  }
+  $false
+}
+
+# New names each time, as the tabs of an earlier run come back.
 function Check-Opens($exe) {
-  Start-Process $file
+  $id = Get-Random
+  $first = New-Cheat "lumen-drift-$id.mncf"
+  $second = New-Cheat "night-tide-$id.mncf"
+  Start-Process $first
   $proc = $null
   foreach ($i in 1..30) {
     Start-Sleep 1
-    $proc = Get-CimInstance Win32_Process -Filter "Name='mistel.exe'" | Where-Object { $_.CommandLine -like '*lumen-drift.mncf*' }
+    $proc = Get-CimInstance Win32_Process -Filter "Name='mistel.exe'" | Where-Object { $_.CommandLine -like "*lumen-drift-$id.mncf*" }
     if ($proc) { break }
   }
   Check ($proc -and $proc.ExecutablePath -eq $exe) "opening a .mncf starts $exe with the file"
-  Start-Sleep 8
-  Check (Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue) 'Mistel is still running 8 s later'
+  Check (Wait-Tab $first) 'the file is open in a tab'
+  Start-Process $second
+  Check (Wait-Tab $second) 'a second .mncf opened while Mistel runs is in a tab too'
+  $others = $null
+  foreach ($i in 1..15) {
+    $others = Get-Process mistel -ErrorAction SilentlyContinue | Where-Object Id -ne $proc.ProcessId
+    if (-not $others) { break }
+    Start-Sleep 1
+  }
+  Check (-not $others) 'the second start handed its file to the open window and ended'
+  Check (Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue) 'Mistel is still running'
   Stop-Process -Id $proc.ProcessId -Force
   Start-Sleep 2
 }
@@ -97,4 +127,4 @@ Check (-not (Test-Path "$dir\mistel.exe")) "mistel.exe is gone from $dir"
 Check (-not (Uninstall-Entry 'HKLM:')) 'the uninstall entry is gone'
 Check-Types 'HKLM:' $false
 
-Write-Host 'install-check: both Windows installers install, open a cheat file and uninstall cleanly'
+Write-Host 'install-check: both Windows installers install, open cheat files in one window and uninstall cleanly'

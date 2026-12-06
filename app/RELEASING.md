@@ -4,7 +4,7 @@ How a release of the Mistel app is made, what it contains, and the two decisions
 
 ## What a release is
 
-A tag `app-v<version>` on `main` starts the [App release](../.github/workflows/app-release.yml) workflow. It builds on Windows and Linux, runs the app's checks (`npm run check`, `npm test`, `cargo fmt --check`, `cargo clippy`, `cargo test`, the version check), installs what it built (`scripts/install-check.ps1` for the setup.exe and the MSI, `scripts/install-check.sh` for the .deb and the AppImage: install, open a made-up cheat file the way a double click does, uninstall, nothing left) and makes a **draft** GitHub Release with:
+A tag `app-v<version>` on `main` starts the [App release](../.github/workflows/app-release.yml) workflow. It builds on Windows and Linux, runs the app's checks (`npm run check`, `npm test`, `cargo fmt --check`, `cargo clippy`, `cargo test`, the version check), installs what it built (`scripts/install-check.ps1` for the setup.exe and the MSI, `scripts/install-check.sh` for the .deb and the AppImage: install, open a made-up cheat file the way a double click does and see it in a tab, open a second one while Mistel runs and see it go to the same window, uninstall, nothing left) and makes a **draft** GitHub Release with:
 
 | File | For |
 |---|---|
@@ -16,7 +16,7 @@ A tag `app-v<version>` on `main` starts the [App release](../.github/workflows/a
 | `SHA256SUMS` | The SHA-256 of every file above |
 | `latest.json` and one `.sig` per installer | Only once updates are on (see below): what the app's updater reads |
 
-The release notes are GitHub's list of the pull requests merged since the last `app-v` tag (all of them for the first release). The release stays a draft until it is published by hand.
+The release notes are GitHub's list of the pull requests merged since the last app release (all of them for the first release): for a version, since the version before it, so that its notes also hold what its pre-releases had; for a pre-release, since the tag just below it (`scripts/notes-start.sh`). The release stays a draft until it is published by hand.
 
 The same workflow runs as a dry run, with the same files kept as workflow artifacts and no release: by hand (Actions, App release, Run workflow, any branch), and on every pull request that changes the packaging (the workflow, `app/scripts/`, `tauri.conf.json`, `src-tauri/linux/`, `src-tauri/windows/`).
 
@@ -48,7 +48,7 @@ CI runs the check on every pull request (job "Mistel app, one version everywhere
 5. Wait for the workflow. If it fails, fix on `main`, delete the tag (`git push origin :refs/tags/app-v<version>` and `git tag -d app-v<version>`) and tag again.
 6. **Updates, when signed offline:** sign the installers of the draft and add `latest.json` (commands below).
 7. **The draft:** check that all files are there, compare one download against `SHA256SUMS`, and put a short paragraph at the top of the notes that says what players gain.
-8. **Publish** with "Set as the latest release" ticked: the updater reads the latest release. Releases of other parts of this repository must not be marked as the latest release.
+8. **Publish** with "Set as the latest release" ticked. The updater reads `releases/latest/download/latest.json`, so no release that is not an app release may ever be marked as the latest release of this repository (`gh release create --latest=false`); while one is, installed apps find no update.
 9. Once updates are on: start the previous version and check that it offers the new one and installs it.
 
 ### Install checks

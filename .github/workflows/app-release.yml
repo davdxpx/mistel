@@ -50,9 +50,11 @@ jobs:
         with:
           python-version: '3.13'
       - name: One version everywhere, and the tag's
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           python -m unittest discover -s scripts
-          python scripts/version.py check "${{ github.ref_type == 'tag' && github.ref_name || '' }}"
+          python scripts/version.py check "$TAG"
       - name: WebKitGTK and the other Linux libraries of Tauri
         if: runner.os == 'Linux'
         run: |
@@ -80,7 +82,7 @@ jobs:
           pubkey=$(python -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['plugins']['updater']['pubkey'])")
           if [ -n "$pubkey" ] && [ -n "$KEY" ]; then
             echo '{"bundle": {"createUpdaterArtifacts": true}}' > src-tauri/tauri.sign.conf.json
-            echo "args=--config src-tauri/tauri.sign.conf.json" >> "$GITHUB_OUTPUT"
+            echo "config=src-tauri/tauri.sign.conf.json" >> "$GITHUB_OUTPUT"
             echo "Updates on: the installers get .sig files"
           elif [ -n "$pubkey" ]; then
             echo "::notice::Updates on, the installers are not signed here: sign them offline before the release is published (app/RELEASING.md)"
@@ -89,9 +91,11 @@ jobs:
           fi
       - name: Installers
         env:
+          BUNDLES: ${{ matrix.bundles }}
+          SIGN_CONFIG: ${{ steps.key.outputs.config }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ github.event_name != 'pull_request' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
-        run: npx tauri build --ci --bundles ${{ matrix.bundles }} ${{ steps.key.outputs.args }}
+        run: npx tauri build --ci --bundles "$BUNDLES" ${SIGN_CONFIG:+--config "$SIGN_CONFIG"}
       - name: The installers in one folder
         run: |
           mkdir -p ../dist
@@ -115,15 +119,11 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: SHA256SUMS, latest.json and the draft release
+    name: SHA256SUMS and latest.json
     needs: installers
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           pattern: installers-*
@@ -140,16 +140,31 @@ jobs:
           name: release-files
           path: dist/
           if-no-files-found: error
+
+  publish:
+    name: The draft release
+    # Only a pushed tag makes a release and gets write access; pull requests and runs by hand stay read-only.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: dist
       - name: The draft release, with the merged pull requests since the last app release as notes
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="$GITHUB_REF_NAME"
           version="${tag#app-v}"
           set -- --draft --verify-tag --title "Mistel $version" --generate-notes
-          # The app tag just below this one; none before the first release.
-          prev=$(git tag --list 'app-v*' --sort=v:refname | grep -B1 -xF "$tag" | grep -vxF "$tag" || true)
+          prev=$(sh app/scripts/notes-start.sh "$tag")
           if [ -n "$prev" ]; then set -- "$@" --notes-start-tag "$prev"; fi
           case "$version" in *-*) set -- "$@" --prerelease ;; esac
           gh release create "$tag" "$@" dist/*
