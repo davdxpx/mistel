@@ -16,7 +16,7 @@
 //! the dumps changed. Every file is untrusted: sizes are bounded before anything is read, and a file that cannot be
 //! read is listed with its error instead of stopping the scan.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -511,10 +511,13 @@ impl Library {
         let mut dump_problems = BTreeMap::new();
         let paths = walk(folders, &mut index.problems, &|p| p.extension().is_some_and(|x| x == "mncf" || x == "mncp"));
         let total = paths.len();
+        let found: HashSet<PathBuf> = paths.iter().map(|(p, _)| p.clone()).collect();
         let mut seen = HashMap::new();
         for (i, (path, meta)) in paths.into_iter().enumerate() {
             if cancel.is_some_and(Cancel::is_cancelled) {
                 // keep what was read and what was not reached yet for the next scan
+                // files gone from the folders leave the cache with the stop
+                self.seen.retain(|p, _| found.contains(p));
                 self.seen.extend(seen);
                 self.dump_problems.extend(dump_problems);
                 return Err(Error::Cancelled);
@@ -637,6 +640,31 @@ mod tests {
         assert_eq!(problems.len(), 1, "a file left out is named");
         assert!(walk_limited(folders, &mut problems, &cheats, 10, 3).is_empty());
         assert_eq!(problems.len(), 2, "so is a walk stopped by the entries it looked at");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_scan_forgets_files_that_are_gone() {
+        let d = std::env::temp_dir().join(format!("mistel-core-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for n in ["a", "b", "c"] {
+            std::fs::write(d.join(format!("{n}.mncf")), "not a cheat file").unwrap();
+        }
+        let folders = std::slice::from_ref(&d);
+        let mut lib = Library::new();
+        lib.scan(folders, &[], None, None).unwrap();
+        std::fs::remove_file(d.join("c.mncf")).unwrap();
+        let cancel = Cancel::new();
+        let stop = |done: usize, _: usize| {
+            if done == 1 {
+                cancel.cancel();
+            }
+        };
+        assert!(lib.scan(folders, &[], Some(&stop), Some(&cancel)).is_err());
+        let mut kept: Vec<_> = lib.seen.keys().filter_map(|p| p.file_name()).collect();
+        kept.sort();
+        assert_eq!(kept, ["a.mncf", "b.mncf"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

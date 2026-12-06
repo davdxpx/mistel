@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use mistel_core::error::{io_error, read};
 use mistel_core::keystore::{KeyInfo, Keychain, Keys};
@@ -40,19 +40,38 @@ pub struct Runs {
     cancels: Mutex<HashMap<String, Arc<Cancel>>>,
 }
 
-impl Runs {
-    /// The cancel flag of a new run; refused while a run of that name goes on, so that its flag stays its own.
-    fn start(&self, run: &str) -> Result<Arc<Cancel>> {
-        let mut cancels = self.cancels.lock().expect("cancel map");
-        if cancels.contains_key(run) {
-            return Err(Error::Value(format!("a {run} is running already")));
-        }
-        let c = Arc::new(Cancel::new());
-        cancels.insert(run.to_string(), c.clone());
-        Ok(c)
+/// A run going on, with its cancel flag. The run ends when this is dropped, also when its work panics, so that a
+/// failed run never blocks the next one.
+struct Run<'a> {
+    runs: &'a Runs,
+    name: &'static str,
+    cancel: Arc<Cancel>,
+}
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        self.runs
+            .cancels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(self.name);
     }
-    fn end(&self, run: &str) {
-        self.cancels.lock().expect("cancel map").remove(run);
+}
+
+impl Runs {
+    /// A new run; refused while a run of that name goes on, so that its cancel flag stays its own.
+    fn start(&self, name: &'static str) -> Result<Run<'_>> {
+        let mut cancels = self.cancels.lock().unwrap_or_else(PoisonError::into_inner);
+        if cancels.contains_key(name) {
+            return Err(Error::Value(format!("a {name} is running already")));
+        }
+        let cancel = Arc::new(Cancel::new());
+        cancels.insert(name.to_string(), cancel.clone());
+        Ok(Run {
+            runs: self,
+            name,
+            cancel,
+        })
     }
     pub fn cancel(&self, run: &str) -> bool {
         self.cancels
@@ -103,15 +122,15 @@ pub fn scan(
     config: &Config,
     progress: &(dyn Fn(usize, usize) + Send + Sync),
 ) -> Result<Index> {
-    let cancel = runs.start("scan")?;
-    let out = runs.library.lock().expect("library").scan(
+    let run = runs.start("scan")?;
+    // a scan that panicked leaves the cache as it was then: still usable, at worst read again
+    let mut library = runs.library.lock().unwrap_or_else(PoisonError::into_inner);
+    library.scan(
         &config.folders,
         &config.dump_folders,
         Some(progress),
-        Some(&cancel),
-    );
-    runs.end("scan");
-    out
+        Some(&run.cancel),
+    )
 }
 
 /// One file of a pack, with what its manifest says and what the file itself says.
@@ -446,10 +465,8 @@ pub fn copy_run(
     items: &[CopyItem],
     progress: &(dyn Fn(usize, usize) + Send + Sync),
 ) -> Result<Copied> {
-    let cancel = runs.start("copy")?;
-    let out = copy(items, progress, &cancel);
-    runs.end("copy");
-    out
+    let run = runs.start("copy")?;
+    copy(items, progress, &run.cancel)
 }
 
 #[cfg(test)]
@@ -775,11 +792,29 @@ file_version = \"{v}\""
         let first = runs.start("scan").unwrap();
         assert_eq!(runs.start("scan").unwrap_err().kind(), "value");
         assert!(runs.cancel("scan"));
-        assert!(first.is_cancelled(), "the stop reaches the run going on");
-        runs.end("scan");
+        assert!(
+            first.cancel.is_cancelled(),
+            "the stop reaches the run going on"
+        );
+        drop(first);
         assert!(!runs.cancel("scan"));
-        assert!(!runs.start("scan").unwrap().is_cancelled());
+        let again = runs.start("scan").unwrap();
+        assert!(!again.cancel.is_cancelled());
         assert!(runs.start("copy").is_ok(), "a copy runs beside a scan");
+    }
+
+    #[test]
+    fn a_run_that_panics_still_ends() {
+        let runs = Runs::default();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _run = runs.start("scan").unwrap();
+            panic!("a made-up failure in the middle of a scan");
+        }));
+        assert!(failed.is_err());
+        assert!(
+            runs.start("scan").is_ok(),
+            "the next scan runs after one that panicked"
+        );
     }
 
     #[test]
