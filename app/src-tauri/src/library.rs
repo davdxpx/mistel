@@ -255,16 +255,19 @@ const DEVICES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
 /// stream on Windows), no control character, no device name, no trailing dot or space (Windows drops those).
 fn plain_name(name: &str) -> bool {
     let mut parts = Path::new(name).components();
-    let one = matches!((parts.next(), parts.next()), (Some(Component::Normal(n)), None) if n == name);
+    let one =
+        matches!((parts.next(), parts.next()), (Some(Component::Normal(n)), None) if n == name);
     let stem = name
         .split('.')
         .next()
         .unwrap_or_default()
         .trim_end_matches(' ')
         .to_uppercase();
+    // COM1 to COM9 and LPT1 to LPT9, also with the superscript digits Windows takes for 1 to 3
     let numbered = ["COM", "LPT"].iter().any(|p| {
-        stem.strip_prefix(p)
-            .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{b9}" | "\u{b2}" | "\u{b3}"))
+        stem.strip_prefix(p).is_some_and(|n| {
+            matches!(n.as_bytes(), [b'1'..=b'9']) || matches!(n, "\u{b9}" | "\u{b2}" | "\u{b3}")
+        })
     });
     one && !name.contains(':')
         && !name.chars().any(char::is_control)
@@ -707,7 +710,16 @@ file_version = \"{v}\""
             })
             .collect();
         let c = Cancel::new();
-        let done = copy(&items, &|n, _| if n == 2 { c.cancel() }, &c).unwrap();
+        let done = copy(
+            &items,
+            &|n, _| {
+                if n == 2 {
+                    c.cancel()
+                }
+            },
+            &c,
+        )
+        .unwrap();
         assert_eq!((done.written, done.stopped), (2, true));
         assert!(!d.join("out").join("three.mncf").exists());
     }
@@ -728,16 +740,33 @@ file_version = \"{v}\""
             keep_other: true,
         };
         let done = copy(std::slice::from_ref(&item), &|_, _| {}, &Cancel::new()).unwrap();
-        assert_eq!((done.written, done.others.clone()), (0, vec![out.join("solo.mncf")]));
-        assert_eq!(std::fs::read_to_string(out.join("solo.mncf")).unwrap(), file("Mine"));
+        assert_eq!(
+            (done.written, done.others.clone()),
+            (0, vec![out.join("solo.mncf")])
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("solo.mncf")).unwrap(),
+            file("Mine")
+        );
         // the same bytes are no other file
         std::fs::write(out.join("solo.mncf"), file("Solo")).unwrap();
-        assert!(copy(std::slice::from_ref(&item), &|_, _| {}, &Cancel::new()).unwrap().others.is_empty());
+        assert!(
+            copy(std::slice::from_ref(&item), &|_, _| {}, &Cancel::new())
+                .unwrap()
+                .others
+                .is_empty()
+        );
         // and once the player says to replace it, the copy does
         std::fs::write(out.join("solo.mncf"), file("Mine")).unwrap();
         item.keep_other = false;
-        assert_eq!(copy(&[item], &|_, _| {}, &Cancel::new()).unwrap().written, 1);
-        assert_eq!(std::fs::read_to_string(out.join("solo.mncf")).unwrap(), file("Solo"));
+        assert_eq!(
+            copy(&[item], &|_, _| {}, &Cancel::new()).unwrap().written,
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("solo.mncf")).unwrap(),
+            file("Solo")
+        );
     }
 
     #[test]
@@ -786,7 +815,10 @@ file_version = \"{v}\""
             "Lumen Drift.mncf",
         ] {
             let name = good.rsplit('/').next().unwrap();
-            assert_eq!(destination(&item(good)).unwrap(), Path::new("out").join(name));
+            assert_eq!(
+                destination(&item(good)).unwrap(),
+                Path::new("out").join(name)
+            );
         }
     }
 
@@ -807,7 +839,10 @@ file_version = \"{v}\""
             keep_other: false,
         };
         copy(std::slice::from_ref(&item), &|_, _| {}, &Cancel::new()).unwrap();
-        assert_eq!(std::fs::read_to_string(out.join("solo.part")).unwrap(), "mine");
+        assert_eq!(
+            std::fs::read_to_string(out.join("solo.part")).unwrap(),
+            "mine"
+        );
         assert_eq!(
             std::fs::read_to_string(out.join("solo.mncf.part")).unwrap(),
             "mine too"
