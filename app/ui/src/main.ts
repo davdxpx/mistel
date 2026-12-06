@@ -2,6 +2,7 @@ import { mount } from 'svelte';
 import './styles/fonts.css';
 import './styles/tokens.css';
 import App from './App.svelte';
+import { registerEditorCommands } from './editor/tab';
 import { registerShellCommands } from '$lib/shellCommands';
 import { inTauri, status } from '$lib/status.svelte';
 import { registerBuiltinTabTypes } from '$lib/tabs/builtin';
@@ -9,6 +10,7 @@ import { workspace } from '$lib/workspace.svelte';
 
 registerBuiltinTabTypes();
 registerShellCommands();
+registerEditorCommands();
 workspace.restore();
 
 if (inTauri) {
