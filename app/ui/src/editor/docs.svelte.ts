@@ -1,4 +1,4 @@
-import { folders } from '$lib/folders.svelte';
+import { dumpFolders } from '$lib/folders.svelte';
 import type { Tab } from '$lib/tabs/types';
 import { toasts } from '$lib/toasts.svelte';
 import { workspace } from '$lib/workspace.svelte';
@@ -16,7 +16,7 @@ export function docFor(tab: Tab<'mncf'>): Doc {
       onError: (m) => toasts.show(m, 'bad'),
       onReformat: () => toasts.show('The form wrote this file in the library layout: comments and hand spacing are gone.', 'warn'),
       drafts: typeof localStorage === 'undefined' ? null : localStorage,
-      dumps: () => $state.snapshot(folders.dumps),
+      dumps: dumpFolders,
     });
     docs.set(tab.id, d);
   }

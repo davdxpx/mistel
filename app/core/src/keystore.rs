@@ -436,12 +436,16 @@ pub fn open_backup(text: &str, passphrase: &str) -> Result<(String, Seed)> {
 mod tests {
     use super::*;
 
+    /// A key store in a new, empty folder of its own: tests running side by side must never share one.
     fn keys() -> (Keys, PathBuf) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
         let d = std::env::temp_dir().join(format!(
             "mistel-core-store-{}-{}",
             std::process::id(),
-            random::<4>().unwrap()[0]
+            N.fetch_add(1, Ordering::Relaxed)
         ));
+        let _ = std::fs::remove_dir_all(&d);
         (Keys::new(&d, Box::new(MemoryStore::default())), d)
     }
 

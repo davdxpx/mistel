@@ -6,6 +6,7 @@
   import Switch from '../components/Switch.svelte';
   import DeviceGate from './test/DeviceGate.svelte';
   import { commands } from '$lib/commands.svelte';
+  import { handoff } from '$lib/handoff.svelte';
   import { FAST, ms } from '$lib/motion';
   import { inTauri } from '$lib/status.svelte';
   import { toasts } from '$lib/toasts.svelte';
@@ -30,6 +31,17 @@
   const sources = $derived([...new Set([...openFiles, ...chosen, ...(device.source ? [device.source.path] : [])])]);
   const sourceOptions = $derived(sources.map((p) => ({ value: p, label: fileName(p) })));
   const unsaved = $derived(workspace.tabs.some((t) => t.kind === 'mncf' && t.dirty && (t.data as { path: string }).path === device.source?.path));
+
+  // a file the Library sends here to test, also one in a pack
+  $effect(() => {
+    const h = handoff.test;
+    if (!h) return;
+    handoff.test = null;
+    untrack(() => {
+      device.source = { path: h.file, inPack: h.inPack };
+      device.game = null;
+    });
+  });
 
   // the open file in front, or the first open one, until the player picks
   $effect(() => {

@@ -274,7 +274,10 @@ mod tests {
     #[test]
     fn refuses() {
         assert!(sign_bytes(b"format = \"mncf/1\"", &Zeroizing::new(SEED)).is_err());
-        assert!(keygen("Test", &tools().join("never-here"), None).is_err());
+        // Only where the sources are a git work tree: in a copy without .git this would write a real key here.
+        if repository_of(&tools()).is_some() {
+            assert!(keygen("Test", &tools().join("never-here"), None).is_err());
+        }
         assert_eq!(stem("Test key"), "Test-key");
         assert_eq!(stem("--"), "key");
     }
@@ -282,6 +285,8 @@ mod tests {
     #[test]
     fn keys_go_nowhere_near_a_repository() {
         let d = std::env::temp_dir().join(format!("mistel-core-keys-{}", std::process::id()));
+        // a run that stopped half way under a process id used again left its keys here
+        let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("repo").join(".git")).unwrap();
         assert!(keygen("Test", &d.join("repo").join("keys"), None).is_err());
         if repository_of(&d).is_none() {

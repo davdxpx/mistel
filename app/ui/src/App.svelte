@@ -3,6 +3,8 @@
   import CommandPalette from './components/CommandPalette.svelte';
   import Toasts from './components/Toasts.svelte';
   import Frame from './screens/Frame.svelte';
+  import Library from './screens/Library.svelte';
+  import Packs from './screens/Packs.svelte';
   import Sidebar from './shell/Sidebar.svelte';
   import StatusBar from './shell/StatusBar.svelte';
   import TabStrip from './shell/TabStrip.svelte';
@@ -38,6 +40,10 @@
           <View {tab} />
         {:else if workspace.screen === 'test'}
           <Test />
+        {:else if workspace.screen === 'library'}
+          <Library />
+        {:else if workspace.screen === 'packs'}
+          <Packs />
         {:else if workspace.screen === 'gallery' && import.meta.env.DEV}
           {#await import('./screens/Gallery.svelte') then m}<m.default />{/await}
         {:else}
