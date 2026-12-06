@@ -174,6 +174,9 @@ describe('save note', () => {
     expect(saveNote(test, new Date(2026, 0, 1, 14, 2).getTime(), 1)).toBe('Taken at 14:02, before the game started: it plays on the copy, the save in Peanuts stays as it was.');
     expect(saveNote('dev.nxnative.android.peanutsdev', null, 2)).toBe("2 cheats touch the save. This build plays on the game's own save, and Peanuts takes no backup: copy the save first.");
     expect(saveNote(test, null, 0).startsWith('No cheat of this file touches the save.')).toBe(true);
+    expect(saveNote(null, null, null)).toBe('Shows here once a device with a Peanuts Native build is connected.');
+    // nothing chosen yet: no sentence about a file
+    expect(saveNote(test, null, null)).toBe('Each start from here plays on a fresh copy of the save; the save in Peanuts stays as it was.');
   });
 });
 

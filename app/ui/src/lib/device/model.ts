@@ -233,11 +233,14 @@ export function playsOnCopy(pkg: string | null | undefined): boolean {
 }
 
 /** The Save backup note: the copy the game plays on, or why there is none. */
-export function saveNote(pkg: string | null | undefined, copyAt: number | null, touching: number): string {
-  const which = touching === 0 ? 'No cheat of this file touches the save.' : touching === 1 ? 'One cheat touches the save.' : `${touching} cheats touch the save.`;
-  if (!playsOnCopy(pkg)) return `${which} This build plays on the game's own save, and Peanuts takes no backup: copy the save first.`;
+export function saveNote(pkg: string | null | undefined, copyAt: number | null, touching: number | null): string {
+  if (!pkg) return 'Shows here once a device with a Peanuts Native build is connected.';
+  // without a file there is nothing to count
+  const which =
+    touching === null ? '' : touching === 0 ? 'No cheat of this file touches the save. ' : touching === 1 ? 'One cheat touches the save. ' : `${touching} cheats touch the save. `;
+  if (!playsOnCopy(pkg)) return `${which}This build plays on the game's own save, and Peanuts takes no backup: copy the save first.`;
   if (copyAt !== null) return `Taken at ${clock(copyAt / 1000)}, before the game started: it plays on the copy, the save in Peanuts stays as it was.`;
-  return `${which} Each start from here plays on a fresh copy of the save; the save in Peanuts stays as it was.`;
+  return `${which}Each start from here plays on a fresh copy of the save; the save in Peanuts stays as it was.`;
 }
 
 /** The colour of a log line, as the board's: facts grey, writes green, refusals vermilion. */

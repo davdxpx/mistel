@@ -221,7 +221,7 @@
     </div>
     <div class="sect two">
       <div><div class="h3">Crash guard</div><div class="note">Peanuts on Android has none yet: a cheat that was on in a crash is on again at the next start. Switch it off in the in-game panel first.</div></div>
-      <div><div class="h3">Save backup</div><div class="note">{saveNote(device.target?.package, device.copyAt, saving)}</div></div>
+      <div><div class="h3">Save backup</div><div class="note">{saveNote(device.target?.package, device.copyAt, test ? saving : null)}</div></div>
     </div>
   </aside>
 </div>
