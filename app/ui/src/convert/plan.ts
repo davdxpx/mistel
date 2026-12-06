@@ -95,7 +95,9 @@ export function codeChoices(found: Found, choices: Choices, dumps: DumpInfo[]): 
   if (known.length) {
     const one = src.length === 1 ? choices.version : '';
     const has = known.filter((s) => dumpFor(s.buildId!, dumps, family(s.kind) === 'patch'));
-    const module = src.every((s) => family(s.kind) === 'patch') ? 'the module' : 'main';
+    // the module the dumps give the patch files (main, subsdk0 and so on), where they all name the same one
+    const modules = new Set(has.map((s) => dumpFor(s.buildId!, dumps, family(s.kind) === 'patch')!.module));
+    const module = modules.size === 1 ? [...modules][0] : 'the modules';
     const names = (list: SourceFile[]) => list.map((s) => buildWords(s, one)).join(', ');
     let label: string;
     if (has.length === known.length) label = `${module} of ${names(has)}, from the dumps folder`;

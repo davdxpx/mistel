@@ -6,6 +6,7 @@
   import TableHead from '../components/TableHead.svelte';
   import { KIND_WORDS, RESULT_KINDS, baseName, buildsOf, counts, fitOf, kindHelp, kindOf, rowsOf, whatOf, type ResultKind } from './plan';
   import { queue } from './commands.svelte';
+  import type { CheatRow } from './api';
   import type { Item, Result } from './queue.svelte';
 
   /** The right side of the Import screen: what the row in front became, cheat by cheat, or what it holds. */
@@ -19,6 +20,9 @@
   const n = $derived(counts(rows));
   const mncf = $derived(!!result && result.job.sources.every((s) => s.file.kind === 'mncf'));
   const shown = $derived(kind === 'all' ? rows : rows.filter((r) => kindOf(r.outcome) === kind));
+  // the strip groups the squares by what the cheats became, in the order of the kinds
+  const order = (r: CheatRow) => RESULT_KINDS.findIndex((k) => k.kind === kindOf(r.outcome));
+  const strip = $derived([...rows].sort((a, b) => order(a) - order(b)));
   const kinds = $derived([
     { value: 'all' as const, label: 'All', count: rows.length },
     ...RESULT_KINDS.map((k) => ({ value: k.kind, label: k.label, count: n[k.kind], fit: k.fit })),
@@ -66,7 +70,7 @@
 
     {#if result}
       <div class="strip" role="img" aria-label="{rows.length} cheats by what they became">
-        {#each rows as r, i (i)}<i class="bar {fitOf(r.outcome)}" class:dim={kind !== 'all' && kindOf(r.outcome) !== kind} title={r.name}></i>{/each}
+        {#each strip as r, i (i)}<i class="bar {fitOf(r.outcome)}" class:dim={kind !== 'all' && kindOf(r.outcome) !== kind} title={r.name}></i>{/each}
       </div>
       <Segment label="What the cheats became" options={kinds} bind:value={kind} />
       <span class="note">{kindHelp(kind, n, builds, mncf)}</span>

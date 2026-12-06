@@ -127,7 +127,10 @@
       const skipped = files.reduce((n, x) => n + x.skipped.length, 0);
       const without = b.rows.filter((x) => x.reason).map((x) => x.build);
       const parts = [`Wrote ${files.map((x) => x.name).join(', ') || 'nothing'}: ${written} cheats`];
-      if (files.some((x) => x.same !== null)) parts.push(differ ? `${same} with the same code as the source, ${differ} with other code` : `${same} with the same code as the source`);
+      const compared = files.filter((x) => x.same !== null);
+      // cheats a build gets by their patterns, beyond what its own source had
+      const extra = compared.reduce((n, x) => n + x.written - (x.same ?? 0) - x.differ.length, 0);
+      if (compared.length) parts.push(`${same} with the same code as the source${differ ? `, ${differ} with other code` : ''}${extra > 0 ? `, ${extra} placed by their patterns` : ''}`);
       if (skipped) parts.push(`${skipped} left out (${files.flatMap((x) => x.skipped.map(([id, why]) => `${id}: ${why}`)).slice(0, 2).join('; ')})`);
       if (without.length) parts.push(`${without.join(', ')} name no main module`);
       toasts.show(parts.join('; '), differ || skipped ? 'warn' : 'ok');
@@ -156,10 +159,10 @@
     <div class="sect">
       <div class="drop" class:dragging role="region" aria-label="Drop cheat files, folders or ZIPs here">
         <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true"><path d="M14 19V5M8 11l6-6 6 6M5 19v4h18v-4" /></svg>
-        <span class="words"><span class="big">Drop cheat files, folders or zips</span><span class="meta">Several versions of one game become one file</span></span>
-        <span class="picks">
-          <Button onclick={() => void pickFiles()}>Files</Button>
-          <Button onclick={() => void pickFolders()}>Folder</Button>
+        <span class="words">
+          <span class="big">Drop cheat files, folders or zips</span>
+          <span class="meta">Several versions of one game become one file</span>
+          <span class="meta picks">Or pick <button type="button" class="link" onclick={() => void pickFiles()}>files</button> or <button type="button" class="link" onclick={() => void pickFolders()}>a folder</button></span>
         </span>
       </div>
       {#each queue.items as it (it.id)}
@@ -202,7 +205,7 @@
         <Field
           label="Game version"
           mono
-          placeholder={plain.length === 1 ? (plain[0].version ?? 'As the name says') : plain.length ? 'Per file' : ''}
+          placeholder={plain.length === 1 ? (plain[0].version ?? 'Not in its name') : plain.length ? 'Per file' : ''}
           disabled={!item || plain.length !== 1 || queue.running}
           bind:value={() => item?.choices.version ?? '', (v) => item && queue.choose(item.id, { version: v })}
         />
@@ -266,12 +269,12 @@
   .drop path { stroke: var(--ink); stroke-width: 1.8; fill: none; stroke-linecap: round; stroke-linejoin: round; }
   .words { display: flex; flex-direction: column; flex: 1; }
   .big { font-weight: 600; }
-  .picks { display: flex; flex-direction: column; gap: 6px; }
-  .picks :global(.btn) { height: 26px; padding: 0 10px; font-size: 13px; }
+  .picks { margin-top: 4px; }
   .qrow { position: relative; }
   .q { grid-template-columns: 1fr auto; padding: 8px 30px 8px 10px; min-height: 48px; border: 1px solid var(--rule); border-radius: var(--radius); }
   .names { display: flex; flex-direction: column; }
-  .qname { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .qname, .names .meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .qname { font-size: 13px; font-weight: 500; }
   .x { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 22px; height: 22px; display: grid; place-items: center; border: 0; border-radius: 4px; background: none; color: var(--ink3); cursor: pointer; opacity: 0; transition: opacity var(--t-fast) var(--ease), background-color var(--t-fast) var(--ease); }
   .qrow:hover .x, .x:focus-visible, .q.on + .x { opacity: 1; }
   .x:hover { background: var(--rule); color: var(--ink); }

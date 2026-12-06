@@ -57,6 +57,11 @@ describe('game code to check against', () => {
     expect(codeChoices(found([]), auto, [])).toEqual([]);
   });
 
+  it('names the module a patch file is for', () => {
+    const f = found([src({ kind: 'ips', buildId: B2, version: '2.1.0' })]);
+    expect(codeChoices(f, auto, [dump(B1, [['subsdk0', B2]])])[0].label).toBe('subsdk0 of 2.1.0, from the dumps folder');
+  });
+
   it('reads .mncf files as they are', () => {
     expect(codeChoices(found([src({ kind: 'mncf' })]), auto, [])).toEqual([{ value: NONE, label: '.mncf files are read as they are' }]);
   });
