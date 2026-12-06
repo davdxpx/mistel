@@ -33,7 +33,9 @@ class Commands {
   /** Runs the command bound to this key press. Returns whether one ran. */
   handle(e: KeyboardEvent): boolean {
     const combo = comboOf(e);
-    const cmd = this.list.find((c) => c.keys === combo && (!c.when || c.when()));
+    const ready = this.list.filter((c) => c.keys === combo && (!c.when || c.when()));
+    // Two commands on the same keys: the one bound to where the player is (it has a `when`) goes before a global one.
+    const cmd = ready.find((c) => c.when) ?? ready[0];
     if (!cmd) return false;
     e.preventDefault();
     cmd.run();

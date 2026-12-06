@@ -60,7 +60,7 @@ Every change runs these, as the `app` job of the CI does on Windows and Linux:
 
 ```bash
 npm run check        # svelte-check, warnings count as errors
-npm test             # the workspace (tabs), the fuzzy search, the editor's file state and the library's rows, tabs and filter
+npm test             # the workspace (tabs), the command keys, the fuzzy search, the editor's file state and the library's rows, tabs and filter
 npm run build
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
