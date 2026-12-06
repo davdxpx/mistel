@@ -306,3 +306,16 @@ jobs:
           cargo test --locked
       - name: The app, built without bundling
         run: npx tauri build --no-bundle
+
+  app-version:
+    name: Mistel app, one version everywhere
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: The release scripts and the version
+        run: |
+          python -m unittest discover -s app/scripts -v
+          python app/scripts/version.py check

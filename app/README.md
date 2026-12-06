@@ -13,6 +13,27 @@ Built with [Tauri 2](https://tauri.app): a Rust backend and the system's web vie
 | Library: the games in the folders you choose, the fit of each cheat per game version, where the cheats run; scan with progress, only changed files read again | Done |
 | Packs: what each pack holds and whether it checks out, copying its cheats to the places they run | Done |
 | Import and convert, Port, Release and sign, Test on a device, Muninn, Settings | Empty frames; each screen comes with its own area |
+| Installers for Windows and Linux; `.mncf` and `.mncp` files open in Mistel by double click, always in the one open window; a release workflow; in-app updates, off until an update key exists ([RELEASING.md](RELEASING.md)) | Done |
+
+## Install
+
+Every app release on the [releases page](https://github.com/davdxpx/mistel/releases) has these files:
+
+| System | File | How |
+|---|---|---|
+| Windows 10 and 11 | `Mistel_<version>_x64-setup.exe` | Double click. Installs for your user only, without administrator rights |
+| Windows, for every user of the computer | `Mistel_<version>_x64_en-US.msi` | Double click; needs an administrator |
+| Ubuntu 22.04 and later, Debian 12 and later | `Mistel_<version>_amd64.deb` | `sudo apt install ./Mistel_<version>_amd64.deb` |
+| Fedora, openSUSE | `Mistel-<version>-1.x86_64.rpm` | `sudo dnf install ./Mistel-<version>-1.x86_64.rpm` |
+| Any other Linux | `Mistel_<version>_amd64.AppImage` | `chmod +x` it and start it; nothing is installed, so `.mncf` files do not open in it by double click |
+
+`SHA256SUMS` has the checksum of every file: `sha256sum -c SHA256SUMS --ignore-missing` in the download folder. On Linux, Mistel needs WebKitGTK 4.1, which the `.deb` and `.rpm` packages pull in.
+
+The Windows installers are not code-signed yet, so Windows SmartScreen may show "Windows protected your PC" for a new version: "More info", then "Run anyway".
+
+After the install, a double click on a `.mncf` cheat file starts Mistel and opens the file in the editor, and a `.mncp` pack opens in its own tab. While Mistel runs, files opened this way go to the window that is open; a second Mistel never starts.
+
+To remove Mistel: Windows Settings, Apps, Mistel, Uninstall; `sudo apt remove mistel` or `sudo dnf remove mistel`; or delete the AppImage.
 
 ## Folders
 
@@ -24,7 +45,10 @@ Built with [Tauri 2](https://tauri.app): a Rust backend and the system's web vie
 | `ui/src/editor/` | The editor tab: the open file's state (`doc.svelte.ts`), the tree, form, source and check views |
 | `ui/src/screens/` | One view per screen; `Gallery.svelte` shows every component in all its states (development builds only) |
 | `ui/src/styles/` | The design tokens and the fonts |
-| `src-tauri/` | The Tauri shell in Rust: the window and the commands the interface calls; `editor.rs` reads, changes, checks and saves cheat files through the format library, `library.rs` lists folders, scans them, shows pack details and copies cheats |
+| `src-tauri/` | The Tauri shell in Rust: the window and the commands the interface calls; `editor.rs` reads, changes, checks and saves cheat files through the format library; `library.rs` lists folders, scans them, shows pack details and copies cheats; `launch.rs` takes the files the system hands to Mistel; `update.rs` the in-app updates |
+| `src-tauri/linux/` | The file types for Linux desktops, installed with the `.deb` and `.rpm` packages |
+| `src-tauri/windows/` | Hooks of the Windows setup.exe: the uninstaller also removes the `.mncf` and `.mncp` keys |
+| `scripts/` | The app's version (`version.py`), the update manifest of a release (`update_manifest.py`), the tag a release's notes start from (`notes-start.sh`), with their tests, and the install checks the release workflow runs on what it built (`install-check.ps1`, `install-check.sh`, which read the open tabs with `in_local_storage.py`) |
 
 The work itself (port, release, keys, check, the library index) is the `mistel-core` crate in `core/`, beside `src-tauri/` in the same Cargo workspace ([core/README.md](core/README.md)).
 
@@ -54,17 +78,28 @@ npx tauri build --no-bundle
 
 The program is then in `target/release/` (`mistel.exe` on Windows, `mistel` on Linux).
 
+The installers of your system, as a release has them:
+
+```bash
+npm run icons
+npx tauri build      # Windows: setup.exe and MSI; Linux: AppImage, .deb and .rpm
+```
+
+They are in `target/release/bundle/`, one folder per kind. The first run downloads the tools Tauri builds them with (NSIS and WiX on Windows, linuxdeploy on Linux). `npx tauri build --bundles deb` builds one kind only. How a release is made, the version and the open decisions on update keys and Windows code signing: [RELEASING.md](RELEASING.md).
+
 ## Checks
 
 Every change runs these, as the `app` job of the CI does on Windows and Linux:
 
 ```bash
 npm run check        # svelte-check, warnings count as errors
-npm test             # the workspace (tabs), the command keys, the fuzzy search, the editor's file state and the library's rows, tabs and filter
+npm test             # the workspace (tabs), the command keys, the fuzzy search, the editor's file state, opened files and the library's rows, tabs and filter
 npm run build
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+python scripts/version.py check                # one version in Cargo.toml, package.json and the lock files
+python -m unittest discover -s scripts         # the release scripts
 ```
 
 ## Tabs
