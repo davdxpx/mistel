@@ -806,6 +806,260 @@ fn probe_a_real_device() {
     assert!(pushed, "the pushed file did not read back the same");
 }
 
+/// The review's fixes against a real device, without starting a game: `MISTEL_PROBE_ADB`, `_SERIAL`, `_PKG`, `_OUT`,
+/// `_FILE` and `_FILE_B` (two versions of one cheat file that write differently, for a game whose save the build has)
+/// and `_STEPS` (any of `push,newer,release,env`, in that order). Run by a device job:
+/// `mistel_app-<hash> probe_the_review_paths --ignored --nocapture`.
+#[test]
+#[ignore]
+fn probe_the_review_paths() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let env = |k: &str| {
+        std::env::var(format!("MISTEL_PROBE_{k}"))
+            .unwrap_or_else(|_| panic!("MISTEL_PROBE_{k} is not set"))
+    };
+    let program = adb::Program(PathBuf::from(env("ADB")));
+    let out = PathBuf::from(env("OUT"));
+    let (serial, pkg, steps) = (env("SERIAL"), env("PKG"), env("STEPS"));
+    let step = |s: &str| steps.split(',').any(|x| x == s);
+    let journal = save::Journal(out.join("journal"));
+    let mut lines: Vec<String> = Vec::new();
+    let mut bad = 0;
+    macro_rules! say {
+        ($($t:tt)*) => {{
+            let s = format!($($t)*);
+            println!("{s}");
+            lines.push(s);
+        }};
+    }
+    macro_rules! check {
+        ($ok:expr, $($t:tt)*) => {{
+            let ok: bool = $ok;
+            say!("{} {}", if ok { "ok  " } else { "FAIL" }, format!($($t)*));
+            if !ok {
+                bad += 1;
+            }
+        }};
+    }
+    // reads as the app on the device, bytes as they are
+    let sh = |cmd: &str| -> Vec<u8> {
+        let c = format!("run-as {pkg} sh -c '{cmd}'");
+        adb::Adb::run(&program, &["-s", &serial, "exec-out", &c], None, adb::SHORT)
+            .map(|o| o.stdout)
+            .unwrap_or_default()
+    };
+    let copies = |s: &TestState| -> Vec<String> {
+        s.push
+            .builds
+            .iter()
+            .map(|b| format!("{}:{:?}", b.build, b.copy))
+            .collect()
+    };
+
+    let d = discover(&program, &program.0, &Seen::default());
+    let dev = d
+        .devices
+        .iter()
+        .find(|x| x.serial == serial)
+        .expect("the device is listed");
+    say!(
+        "device: {:?} Android {:?}, skew {:?} s",
+        dev.model,
+        dev.android,
+        dev.clock_skew
+    );
+    let t = Target {
+        serial: serial.clone(),
+        package: pkg.clone(),
+        clock_skew: dev.clock_skew,
+    };
+    let dir = out.join("review");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(PathBuf::from(env("FILE")).file_name().unwrap());
+    if !path.exists() {
+        std::fs::copy(env("FILE"), &path).unwrap();
+    }
+    let req = StateRequest {
+        target: t.clone(),
+        source: SourceRef {
+            path: path.clone(),
+            in_pack: None,
+        },
+        game: None,
+    };
+    let first = state(&program, &req, &load(&req.source).unwrap()).unwrap();
+    let title = first.file.game_id.clone();
+    let folder = format!(
+        "files/cheats/{}/sources/{}",
+        title.to_uppercase(),
+        first.push.source_id
+    );
+    let builds: Vec<String> = first.push.builds.iter().map(|b| b.build.clone()).collect();
+    let texts = |ext: &str| -> Vec<Vec<u8>> {
+        builds
+            .iter()
+            .map(|b| sh(&format!("cat {folder}/{b}.{ext}")))
+            .collect()
+    };
+
+    if step("push") {
+        let a = load(&req.source).unwrap();
+        let r = push(&program, &req, &a, false);
+        check!(r.as_ref().is_ok_and(|n| *n > 0), "push: {r:?}");
+        let s = state(&program, &req, &a).unwrap();
+        check!(
+            s.push.there
+                && !builds.is_empty()
+                && s.push.builds.iter().all(|b| b.copy == CopyState::Same),
+            "the .txt files read back the same: there {}, {:?}",
+            s.push.there,
+            copies(&s)
+        );
+        let tsv = String::from_utf8_lossy(&sh(&format!("cat {folder}/source.tsv"))).into_owned();
+        check!(
+            tsv.lines().any(|l| l.starts_with("name\t"))
+                && tsv.lines().any(|l| l.starts_with("enabled\t")),
+            "source.tsv reads back: {tsv:?}"
+        );
+    }
+
+    if step("newer") {
+        let on_device = texts("txt");
+        // the same file, changed, but older than the device's copy: as if pushed from another computer since
+        std::fs::write(&path, std::fs::read(env("FILE_B")).unwrap()).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let b = load(&req.source).unwrap();
+        let s = state(&program, &req, &b).unwrap();
+        check!(
+            s.push.builds.iter().any(|x| x.copy == CopyState::Newer),
+            "the device's copy shows as newer: {:?}",
+            copies(&s)
+        );
+        let r = push(&program, &req, &b, false);
+        check!(
+            matches!(&r, Err(e) if e.starts_with("newer:")),
+            "push without asking: {r:?}"
+        );
+        check!(texts("txt") == on_device, "the newer copy stays as it was");
+        let r = push(&program, &req, &b, true);
+        check!(r.is_ok(), "push when asked: {r:?}");
+        let s = state(&program, &req, &b).unwrap();
+        check!(
+            s.push.builds.iter().all(|x| x.copy == CopyState::Same),
+            "the file replaced it: {:?}",
+            copies(&s)
+        );
+        check!(
+            texts("txt.bak") == on_device,
+            "the replaced copy is kept as .bak"
+        );
+        say!(
+            "folder:\n{}",
+            String::from_utf8_lossy(&sh(&format!("ls -l {folder}")))
+        );
+    }
+
+    if step("release") {
+        /// Counts what would go to adb and sends none of it: the release build gets nothing, also if this fails.
+        struct Nothing(AtomicUsize);
+        impl adb::Adb for Nothing {
+            fn run(&self, _: &[&str], _: Option<&[u8]>, _: Duration) -> Result<adb::Out, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err("not sent".into())
+            }
+        }
+        let guard = Nothing(AtomicUsize::new(0));
+        let mut rt = t.clone();
+        rt.package = adb::RELEASE_BUILD.into();
+        let mut rreq = req.clone();
+        rreq.target = rt.clone();
+        let a = load(&req.source).unwrap();
+        let no_wait = |_: Duration| {};
+        let refused = [
+            ("state", state(&guard, &rreq, &a).err()),
+            ("push", push(&guard, &rreq, &a, true).err()),
+            ("hello", hello(&guard, &rt, &journal).err()),
+            (
+                "start",
+                run_game(&guard, &rt, &title, true, &journal, &no_wait).err(),
+            ),
+            (
+                "stop",
+                run_game(&guard, &rt, &title, false, &journal, &no_wait).err(),
+            ),
+            ("cheat", set_cheat(&guard, &rt, &title, "probe", true).err()),
+            ("stats", ask_stats(&guard, &rt).err()),
+            (
+                "save copy",
+                save::prepare(&guard, &rt, &title, &journal).err(),
+            ),
+        ];
+        for (what, e) in &refused {
+            check!(
+                e.as_deref().is_some_and(|e| e.contains("release build")),
+                "release build, {what}: {e:?}"
+            );
+        }
+        let calls = guard.0.load(Ordering::SeqCst);
+        check!(calls == 0, "adb calls for the release build: {calls}");
+    }
+
+    if step("env") {
+        let env_file = save::env_path(&pkg, &title);
+        let read = || {
+            sh(&format!(
+                "[ -f {env_file} ] && cat {env_file} || echo @@none"
+            ))
+        };
+        let before = read();
+        say!("env file before: {:?}", String::from_utf8_lossy(&before));
+        let p = save::prepare(&program, &t, &title, &journal);
+        let during = String::from_utf8_lossy(&read()).into_owned();
+        check!(
+            p.as_ref().is_ok_and(|p| p.made) && during.contains("DM_SAVE="),
+            "save copy: {:?}, env file during: {during:?}",
+            p.as_ref().map(|p| &p.copy)
+        );
+        if let Ok(p) = &p {
+            let r = save::put_back(&program, &t, &title, p.env_before.as_deref(), &journal);
+            check!(r.is_ok(), "put back: {r:?}");
+        }
+        let after = read();
+        check!(
+            after == before,
+            "env file byte-identical: {:?}",
+            String::from_utf8_lossy(&after)
+        );
+        check!(
+            journal.kept(&t, &title).is_none(),
+            "nothing left in the journal"
+        );
+    }
+
+    let tmp = adb::Adb::run(
+        &program,
+        &["-s", &serial, "shell", "ls /data/local/tmp"],
+        None,
+        adb::SHORT,
+    )
+    .map(|o| o.text())
+    .unwrap_or_default();
+    let left: Vec<&str> = tmp.lines().filter(|l| l.contains("mistel-")).collect();
+    check!(left.is_empty(), "temporary files left: {left:?}");
+    std::fs::write(
+        out.join(format!("review-{}.txt", steps.replace(',', "-"))),
+        lines.join("\n") + "\n",
+    )
+    .unwrap();
+    assert_eq!(bad, 0, "{bad} checks failed");
+}
+
 // ---- Review findings (2026-12-06): each test failed on the code before its fix ----
 
 /// The device has Mistel's copy of 1.0.2, written after the file was last changed, with another text.

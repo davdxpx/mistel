@@ -835,7 +835,6 @@ pub fn state(adb: &dyn Adb, req: &StateRequest, loaded: &Loaded) -> Result<TestS
     })
 }
 
-/// Puts the source's files into the game's cheats folder on the device.
 /// Puts the source's files into the game's cheats folder on the device. A copy there that is newer than the file (pushed
 /// from elsewhere since) is replaced only with `replace_newer`: else the answer starts with `newer:`. The copies it
 /// replaces stay beside the new ones as `.bak`.
