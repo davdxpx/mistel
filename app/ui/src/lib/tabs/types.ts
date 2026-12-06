@@ -41,6 +41,8 @@ export interface TabType<K extends TabKind = TabKind> {
   /** The sidebar place that lights up while a tab of this kind is in front. */
   screen: ScreenId;
   view: Component<{ tab: Tab<K> }>;
+  /** Drawn at the right end of the tab strip while a tab of this kind is in front (save state, a run's progress). */
+  aside?: Component<{ tab: Tab<K> }>;
   /** Asked before the tab closes; false keeps it open. Without it, a tab closes at once. */
   beforeClose?: (tab: Tab<K>) => boolean | Promise<boolean>;
 }

@@ -1,6 +1,8 @@
 <script lang="ts">
   import PageHeader from '../components/PageHeader.svelte';
+  import Button from '../components/Button.svelte';
   import Field from '../components/Field.svelte';
+  import { openFiles } from '../editor/tab';
   import type { ScreenId } from '$lib/screens';
 
   /** The empty frame of a screen with its page header, until its area brings the real screen. */
@@ -22,5 +24,6 @@
 </script>
 
 <PageHeader title={head.title} sub={head.sub}>
+  {#if id === 'editor'}<Button variant="pri" keys="Ctrl O" onclick={() => void openFiles()}>Open cheat files</Button>{/if}
   {#if id === 'settings'}<Field placeholder="Find a setting" aria-label="Find a setting" style="width:280px" />{/if}
 </PageHeader>
