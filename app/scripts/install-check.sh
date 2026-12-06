@@ -26,11 +26,13 @@ runs() {
     || { cat "$demo/app.log"; return 1; }
 }
 
-sudo apt-get install -y -qq "$folder"/*.deb xvfb > /dev/null
+# desktop-file-utils builds the list of which program opens which type, as on every Linux desktop.
+sudo apt-get install -y -qq desktop-file-utils xvfb > /dev/null
+sudo apt-get install -y -qq "$folder"/*.deb > /dev/null
 check '[ -x /usr/bin/mistel ]' '/usr/bin/mistel is installed'
 check 'grep -q "^Exec=mistel %F" /usr/share/applications/Mistel.desktop' 'the desktop entry passes files to Mistel'
 check '[ "$(type_of "$demo/lumen-drift.mncf")" = application/x-mncf ]' '.mncf files are application/x-mncf'
-check 'gio mime application/x-mncf | grep -q Mistel.desktop' 'Mistel opens application/x-mncf'
+check 'gio mime application/x-mncf | tee /dev/stderr | grep -q Mistel.desktop' 'Mistel opens application/x-mncf'
 check 'gio mime application/x-mncp | grep -q Mistel.desktop' 'Mistel opens application/x-mncp'
 check 'runs /usr/bin/mistel' 'the installed Mistel starts with a cheat file and keeps running'
 sudo apt-get remove -y -qq mistel > /dev/null

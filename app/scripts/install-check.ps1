@@ -79,6 +79,7 @@ Check ($p.ExitCode -eq 0) 'uninstall.exe /S ended with 0'
 Start-Sleep 5  # the uninstaller copies itself away and finishes from there
 Check (-not (Test-Path $dir)) "$dir is gone"
 Check (-not (Uninstall-Entry 'HKCU:')) 'the uninstall entry is gone'
+Check (-not (Test-Path 'HKCU:\Software\The Mistel contributors')) 'the install folder is forgotten'
 Check-Types 'HKCU:' $false
 
 # The MSI: for all users of the computer.

@@ -18,4 +18,11 @@
 !macro NSIS_HOOK_POSTUNINSTALL
   !insertmacro MISTEL_FORGET_TYPE "mncf" "Mistel cheat file"
   !insertmacro MISTEL_FORGET_TYPE "mncp" "Mistel pack"
+  ; Tauri forgets the install folder ("Software\<publisher>\Mistel") only when the app data is deleted too.
+  ; The MSI takes that folder as its own, so a later MSI would land in this user's folder. The app data
+  ; (settings, open tabs) stays, as before.
+  ${If} $UpdateMode <> 1
+    DeleteRegKey SHCTX "${MANUPRODUCTKEY}"
+    DeleteRegKey /ifempty SHCTX "${MANUKEY}"
+  ${EndIf}
 !macroend
