@@ -72,7 +72,7 @@
     <div class="net">
       <span class="h3">Over the network</span>
       <div class="form">
-        <Field label="Address" placeholder="192.0.2.20:37155" mono bind:value={address} />
+        <Field label="Address" placeholder="host:port" mono bind:value={address} />
         <Field label="Pairing code (once, Android 11 and later)" placeholder="six digits" mono bind:value={code} />
         <Button variant="pri" disabled={!address.trim() || device.busy === 'connect'} onclick={() => void connect()}>{code.trim() ? 'Pair and connect' : 'Connect'}</Button>
       </div>

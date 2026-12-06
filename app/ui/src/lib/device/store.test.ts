@@ -35,7 +35,7 @@ const said = (over: Partial<Said> = {}): Said => ({ ok: true, error: null, messa
 function backend(over: Partial<DeviceBackend> = {}): DeviceBackend {
   return {
     discover: vi.fn(async () => discovery),
-    connect: vi.fn(async () => 'connected to 192.0.2.20:5555'),
+    connect: vi.fn(async () => 'connected to thor.test:40100'),
     pair: vi.fn(async () => 'Successfully paired'),
     state: vi.fn(async () => test(true)),
     push: vi.fn(async () => 2),

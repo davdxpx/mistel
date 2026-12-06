@@ -417,7 +417,7 @@ mod tests {
         // Made up: serials, models and addresses.
         let text = "List of devices attached\n\
             THOR0000TEST01         device usb:1-4 product:thor model:AYN_Thor device:thor transport_id:3\n\
-            192.0.2.20:5555     offline transport_id:4\n\
+            thor.test:40100     offline transport_id:4\n\
             PHONE00002             unauthorized usb:1-2 transport_id:5\n\
             adb-THOR0000TEST01-AbCdEf._adb-tls-connect._tcp device product:thor model:AYN_Thor device:thor transport_id:6\n\
             emulator-5554          device product:sdk_gphone64 model:sdk_gphone64_x86_64 device:emu64x transport_id:7\n\
@@ -449,13 +449,13 @@ mod tests {
     #[test]
     fn mdns_lists_connect_and_pairing() {
         let text = "List of discovered mdns services\n\
-            adb-THOR0000TEST01-AbCdEf\t_adb-tls-connect._tcp\t192.0.2.20:37155\n\
-            adb-THOR0000TEST01-AbCdEf\t_adb-tls-pairing._tcp\t192.0.2.20:41231\n";
+            adb-THOR0000TEST01-AbCdEf\t_adb-tls-connect._tcp\tthor.test:37155\n\
+            adb-THOR0000TEST01-AbCdEf\t_adb-tls-pairing._tcp\tthor.test:41231\n";
         let f = parse_mdns(text);
         assert_eq!(f.len(), 2);
         assert_eq!(
             (f[0].address.as_str(), f[0].pairing),
-            ("192.0.2.20:37155", false)
+            ("thor.test:37155", false)
         );
         assert!(f[1].pairing);
     }

@@ -402,7 +402,7 @@ fn discovery_asks_every_ready_device() {
     let fake = Fake::new(vec![
         (vec!["devices", "-l"], "List of devices attached\nTHOR0000TEST01 device usb:1-4 model:AYN_Thor transport_id:3\nPHONE00002 unauthorized usb:1-2 transport_id:5\n"),
         (vec!["-s THOR0000TEST01", "exec-out"], "maker=AYN\nmodel=AYN Thor\nandroid=13\nnow=4102444800\npkg=dev.nxnative.android.test.peanuts\n  versionName=0.1.11\n  pkgFlags=[ DEBUGGABLE ]\n"),
-        (vec!["mdns"], "List of discovered mdns services\nadb-PHONE3-Xy\t_adb-tls-connect._tcp\t192.0.2.30:40001\n"),
+        (vec!["mdns"], "List of discovered mdns services\nadb-PHONE3-Xy\t_adb-tls-connect._tcp\tphone.test:40001\n"),
     ]);
     let seen = Seen::default();
     let d = discover(&fake, Path::new("/sdk/adb"), &seen);
@@ -446,21 +446,21 @@ fn discovery_asks_every_ready_device() {
 #[test]
 fn connect_and_pair_say_what_adb_said() {
     let fake = Fake::new(vec![
-        (vec!["connect"], "connected to 192.0.2.20:5555\n"),
+        (vec!["connect"], "connected to thor.test:40100\n"),
         (
             vec!["pair"],
-            "Successfully paired to 192.0.2.20:41231 [guid=adb-X]\n",
+            "Successfully paired to thor.test:41231 [guid=adb-X]\n",
         ),
     ]);
-    assert!(connect(&fake, "192.0.2.20:5555").is_ok());
-    assert!(pair(&fake, "192.0.2.20:41231", "123456").is_ok());
-    assert!(pair(&fake, "192.0.2.20:41231", "12a").is_err());
-    assert!(connect(&fake, "192.0.2.20; reboot").is_err());
+    assert!(connect(&fake, "thor.test:40100").is_ok());
+    assert!(pair(&fake, "thor.test:41231", "123456").is_ok());
+    assert!(pair(&fake, "thor.test:41231", "12a").is_err());
+    assert!(connect(&fake, "thor.test; reboot").is_err());
     let refused = Fake::new(vec![(
         vec!["connect"],
-        "failed to connect to '192.0.2.21:5555': Connection refused\n",
+        "failed to connect to 'other.test:40100': Connection refused\n",
     )]);
-    assert!(connect(&refused, "192.0.2.21:5555")
+    assert!(connect(&refused, "other.test:40100")
         .unwrap_err()
         .contains("Connection refused"));
 }
