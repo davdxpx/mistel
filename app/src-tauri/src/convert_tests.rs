@@ -638,3 +638,181 @@ fn dumps_name_every_module_and_the_rewritten_list() {
     assert_eq!(ids, vec![("main", BUILD), ("subsdk0", BUILD2)]);
     assert_eq!(load_module(&d, "../main", false).unwrap_err().code, "error");
 }
+
+#[test]
+fn back_compares_with_the_source_before_it_replaces_it() {
+    // the source is the <build ID>.txt in the folder written to: the comparison must see it as it was
+    let t = Tmp::new("back-same-folder");
+    let c = code(1);
+    let d = dump(&t, BUILD, &c);
+    let p = t.put(&format!("sd/{}.txt", BUILD), cheats(&c).as_bytes());
+    let mut s = source(&inspect_one(&p).sources[0], Some(&d));
+    s.version = Some("1.0.2".into());
+    let r = run(&job(vec![s.clone()]));
+    let b = back(&BackRequest {
+        text: r.text.clone(),
+        folder: t.0.join("sd"),
+        dumps: vec![("1.0.2".into(), d.clone())],
+        sources: vec![s],
+        replace: true,
+    })
+    .unwrap();
+    let row = &b.rows[0];
+    assert_eq!(row.error, None);
+    // against the file it had just written, nothing was ever missing
+    assert_eq!(row.missing, vec!["Debug off".to_string()]);
+    assert!(!std::fs::read_to_string(&p).unwrap().contains("[Debug off]"));
+}
+
+#[test]
+fn back_goes_on_when_a_source_does_not_read() {
+    let t = Tmp::new("back-missing");
+    let (c1, c2) = (code(1), code(1));
+    let a = t.put(&format!("a/{}.txt", BUILD), cheats(&c1).as_bytes());
+    let b = t.put(&format!("b/{}.txt", BUILD2), cheats(&c2).as_bytes());
+    let mut s1 = source(&inspect_one(&a).sources[0], None);
+    let mut s2 = source(&inspect_one(&b).sources[0], None);
+    s1.version = Some("1.0.2".into());
+    s2.version = Some("1.0.0".into());
+    let r = run(&job(vec![s1.clone(), s2.clone()]));
+    std::fs::remove_file(&b).unwrap();
+    let out = t.0.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let back = back(&BackRequest {
+        text: r.text,
+        folder: out.clone(),
+        dumps: vec![],
+        sources: vec![s1, s2],
+        replace: false,
+    })
+    .unwrap();
+    assert_eq!(back.rows.len(), 2);
+    assert!(
+        back.rows.iter().all(|row| row.path.is_some()),
+        "both files are written"
+    );
+    assert_eq!(back.rows[0].error, None);
+    assert!(back.rows[1]
+        .error
+        .as_deref()
+        .is_some_and(|e| e.starts_with("not compared with its source")));
+    assert!(out.join(format!("{}.txt", BUILD2)).is_file());
+}
+
+#[test]
+fn a_job_reads_each_archive_once() {
+    let t = Tmp::new("reader");
+    let txt = cheats(&code(1));
+    let e1 = format!("atmosphere/contents/{}/cheats/{}.txt", GAME, BUILD);
+    let e2 = format!("atmosphere/contents/{}/cheats/{}.txt", GAME, BUILD2);
+    let z = t.put(
+        "two.zip",
+        &mncf::zip::write_stored(&[(e1.as_str(), txt.as_bytes()), (e2.as_str(), txt.as_bytes())]),
+    );
+    let found = inspect_one(&z);
+    assert_eq!(found.sources.len(), 2);
+    let mut reader = Reader::new();
+    for s in &found.sources {
+        assert_eq!(reader.read(s).unwrap(), txt.as_bytes());
+    }
+    assert_eq!(reader.opened, 1);
+    assert_eq!(reader.left, READ_BUDGET - 2 * txt.len() as u64);
+}
+
+/// The ZIP with its central directory written `copies` times: every entry repeated, pointing at the same data.
+fn repeat_directory(zip: &[u8], copies: usize) -> Vec<u8> {
+    let end = zip.len() - 22;
+    let count = u16::from_le_bytes([zip[end + 10], zip[end + 11]]) as usize;
+    let size = u32::from_le_bytes(zip[end + 12..end + 16].try_into().unwrap()) as usize;
+    let offset = u32::from_le_bytes(zip[end + 16..end + 20].try_into().unwrap()) as usize;
+    let mut out = zip[..offset].to_vec();
+    for _ in 0..copies {
+        out.extend_from_slice(&zip[offset..offset + size]);
+    }
+    let mut rec = zip[end..].to_vec();
+    rec[8..10].copy_from_slice(&((count * copies) as u16).to_le_bytes());
+    rec[10..12].copy_from_slice(&((count * copies) as u16).to_le_bytes());
+    rec[12..16].copy_from_slice(&((size * copies) as u32).to_le_bytes());
+    out.extend_from_slice(&rec);
+    out
+}
+
+#[test]
+fn a_zip_whose_entries_share_one_place_is_refused() {
+    let t = Tmp::new("zip-bomb");
+    let txt = cheats(&code(1));
+    let entry = format!("{}.txt", BUILD);
+    let zip = mncf::zip::write_stored(&[(entry.as_str(), txt.as_bytes())]);
+    // the format library reads such entries as Python does: the same data again for each
+    let bomb = repeat_directory(&zip, 3);
+    assert_eq!(mncf::zip::Archive::open(&bomb).unwrap().entries.len(), 3);
+    let found = inspect_one(&t.put("bomb.zip", &bomb));
+    assert!(found.sources.is_empty(), "{:?}", found.sources);
+    assert!(
+        found.skipped[0].why.contains("share one place"),
+        "{:?}",
+        found.skipped
+    );
+}
+
+#[test]
+fn a_zip_of_too_many_entries_is_refused() {
+    let t = Tmp::new("zip-many");
+    let names: Vec<String> = (0..=MAX_ENTRIES).map(|k| format!("{}.md", k)).collect();
+    let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
+    let found = inspect_one(&t.put("many.zip", &mncf::zip::write_stored(&entries)));
+    assert_eq!(found.others, 0);
+    assert!(
+        found.skipped[0].why.contains("entries"),
+        "{:?}",
+        found.skipped
+    );
+}
+
+#[test]
+fn a_dropped_thing_is_read_up_to_its_budget() {
+    let t = Tmp::new("budget");
+    let txt = cheats(&code(1));
+    for k in 0..5 {
+        t.put(&format!("drop/{:02}/{}.txt", k, BUILD), txt.as_bytes());
+    }
+    let found = inspect_bounded(&t.0.join("drop"), 2 * txt.len() as u64 + 10, MAX_DIRS);
+    assert_eq!(found.sources.len(), 2);
+    assert!(
+        found.skipped.last().unwrap().why.contains("reads at most"),
+        "{:?}",
+        found.skipped
+    );
+    // and so is a ZIP, by the sizes its entries claim
+    let e: Vec<String> = (0..5).map(|k| format!("{:02}/{}.txt", k, BUILD)).collect();
+    let entries: Vec<(&str, &[u8])> = e.iter().map(|n| (n.as_str(), txt.as_bytes())).collect();
+    let z = t.put("five.zip", &mncf::zip::write_stored(&entries));
+    assert_eq!(
+        inspect_bounded(&z, 3 * txt.len() as u64, MAX_DIRS)
+            .sources
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn a_folder_walk_stops_at_its_folder_limit() {
+    let t = Tmp::new("dirs");
+    for k in 0..6 {
+        t.put(
+            &format!("drop/{:02}/{}.txt", k, BUILD),
+            cheats(&code(1)).as_bytes(),
+        );
+    }
+    let found = inspect_bounded(&t.0.join("drop"), READ_BUDGET, 4);
+    // the dropped folder and three below it
+    assert_eq!(found.sources.len(), 3);
+    assert!(
+        found
+            .skipped
+            .iter()
+            .any(|s| s.why.contains("more than 4 folders")),
+        "{:?}",
+        found.skipped
+    );
+}

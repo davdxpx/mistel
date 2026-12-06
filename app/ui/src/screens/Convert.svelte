@@ -133,7 +133,9 @@
       if (compared.length) parts.push(`${same} with the same code as the source${differ ? `, ${differ} with other code` : ''}${extra > 0 ? `, ${extra} placed by their patterns` : ''}`);
       if (skipped) parts.push(`${skipped} left out (${files.flatMap((x) => x.skipped.map(([id, why]) => `${id}: ${why}`)).slice(0, 2).join('; ')})`);
       if (without.length) parts.push(`${without.join(', ')} name no main module`);
-      toasts.show(parts.join('; '), differ || skipped ? 'warn' : 'ok');
+      const errors = b.rows.filter((x) => x.error).map((x) => `${x.name ?? x.build}: ${x.error}`);
+      parts.push(...errors);
+      toasts.show(parts.join('; '), errors.length ? 'bad' : differ || skipped ? 'warn' : 'ok');
     } catch (e) {
       toasts.show(failureText(e), 'bad');
     }

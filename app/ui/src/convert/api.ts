@@ -138,6 +138,8 @@ export interface BackRow {
   same: number | null;
   differ: string[];
   missing: string[];
+  /** What went wrong for this build alone: its source did not read, or its file could not be written. */
+  error: string | null;
 }
 
 export interface Back {

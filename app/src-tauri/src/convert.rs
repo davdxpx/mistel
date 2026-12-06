@@ -5,6 +5,7 @@
 //! reads the sources, converts them, saves the result and writes it back to Atmosphère. Every input is untrusted:
 //! sizes are bounded before anything is read, and ZIPs and packs are read by the format library's own readers.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,8 +24,14 @@ use tauri::{AppHandle, Emitter, State};
 const MAX_DEPTH: usize = 12;
 /// Files looked at under one dropped folder.
 const MAX_FILES: usize = 50_000;
+/// Folders looked into under one dropped folder.
+const MAX_DIRS: usize = 10_000;
 /// Cheat files one dropped thing may hold; the rest is named as left out.
 const MAX_SOURCES: usize = 2048;
+/// Entries of a ZIP that is opened, as many as a pack may have.
+const MAX_ENTRIES: usize = mncf::pack::MAX_ENTRIES;
+/// The bytes read from one dropped thing (files, and ZIP entries as they inflate), and by one job.
+const READ_BUDGET: u64 = mncf::pack::MAX_TOTAL as u64;
 /// The largest ZIP or pack that is opened.
 const MAX_ZIP: u64 = mncf::pack::MAX_TOTAL as u64;
 /// The largest code module read from a dump: a little more than the largest image.
@@ -95,6 +102,11 @@ pub struct Found {
     pub others: usize,
     /// Why nothing in it could be looked at.
     pub error: Option<String>,
+    /// The bytes it may still read; past them the rest is not looked at.
+    #[serde(skip)]
+    left: u64,
+    #[serde(skip)]
+    over: bool,
 }
 
 /// A module of a dump and its build ID.
@@ -375,11 +387,21 @@ fn classify(name: &str, data: &[u8]) -> Result<Option<Classified>, String> {
 
 const CANDIDATES: [&str; 7] = ["txt", "ips", "ips32", "pchtxt", "mncf", "zip", "mncp"];
 
-/// Every file under a folder, sorted, not following links, at most MAX_DEPTH deep and MAX_FILES many.
-fn walk(root: &Path, problems: &mut Vec<Skipped>) -> Vec<PathBuf> {
+/// Every file under a folder, sorted, not following links, at most MAX_DEPTH deep, `max_dirs` folders and MAX_FILES
+/// files many.
+fn walk(root: &Path, max_dirs: usize, problems: &mut Vec<Skipped>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut todo = vec![(root.to_path_buf(), 0usize)];
+    let mut dirs_seen = 0usize;
     while let Some((dir, depth)) = todo.pop() {
+        dirs_seen += 1;
+        if dirs_seen > max_dirs {
+            problems.push(Skipped {
+                name: root.display().to_string(),
+                why: format!("more than {} folders: the rest was not looked at", max_dirs),
+            });
+            break;
+        }
         let rd = match std::fs::read_dir(&dir) {
             Ok(r) => r,
             Err(e) => {
@@ -443,6 +465,16 @@ impl Found {
         }
     }
 
+    /// Takes `n` bytes from what this dropped thing may still read; false, and the rest not looked at, past it.
+    fn take(&mut self, n: u64) -> bool {
+        if self.over || n > self.left {
+            self.over = true;
+            return false;
+        }
+        self.left -= n;
+        true
+    }
+
     /// A ZIP's or pack's cheat files, under `prefix/` (the name it shows them by).
     fn add_archive(&mut self, path: &Path, prefix: &str, pack: bool) {
         let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -463,6 +495,7 @@ impl Found {
             }
         };
         if pack {
+            // the pack reader keeps its own limits: 4096 entries, 256 MiB in all
             let p = match mncf::pack::read_pack(&data, None) {
                 Ok(p) => p,
                 Err(e) => {
@@ -475,7 +508,12 @@ impl Found {
             for f in p.files {
                 let name = format!("{}/{}", prefix, f.path);
                 match (f.status.as_str(), &f.data) {
-                    ("ok", Some(d)) => self.add(path, Some(f.path.clone()), name, d),
+                    ("ok", Some(d)) => {
+                        if !self.take(d.len() as u64) {
+                            return;
+                        }
+                        self.add(path, Some(f.path.clone()), name, d)
+                    }
                     ("hash", _) => self.skipped.push(Skipped {
                         name,
                         why: "its bytes differ from the pack's list".into(),
@@ -497,6 +535,20 @@ impl Found {
                 })
             }
         };
+        if zip.entries.len() > MAX_ENTRIES {
+            return self.skipped.push(Skipped {
+                name: prefix.into(),
+                why: format!("more than {} entries", MAX_ENTRIES),
+            });
+        }
+        // Entries that share one local header read the same data again and again: a ZIP bomb's trick.
+        let mut places = std::collections::HashSet::new();
+        if !zip.entries.iter().all(|e| places.insert(e.header_offset())) {
+            return self.skipped.push(Skipped {
+                name: prefix.into(),
+                why: "two entries share one place in the ZIP (possibly a ZIP bomb)".into(),
+            });
+        }
         for e in &zip.entries {
             if e.name.ends_with('/') {
                 continue;
@@ -513,6 +565,10 @@ impl Found {
                 });
                 continue;
             }
+            // the size the entry claims; the reader gives no more than that (a longer stream fails its CRC-32)
+            if !self.take(e.size) {
+                return;
+            }
             match zip.read(e, mncf::MAX_FILE) {
                 Ok(d) => self.add(path, Some(e.name.clone()), name, &d),
                 Err(err) => self.skipped.push(Skipped { name, why: err.0 }),
@@ -522,6 +578,9 @@ impl Found {
 
     /// One file of the dropped thing: a cheat file, or a ZIP or pack whose entries are.
     fn look_at(&mut self, path: &Path, name: String) {
+        if self.over {
+            return;
+        }
         let ext = ext_of(&name);
         if !CANDIDATES.contains(&ext.as_str()) {
             self.others += 1;
@@ -539,6 +598,9 @@ impl Found {
                 why: "larger than a cheat file can be".into(),
             });
         }
+        if !self.take(size) {
+            return;
+        }
         match std::fs::read(path) {
             Ok(d) => self.add(path, None, name, &d),
             Err(e) => self.skipped.push(Skipped {
@@ -549,8 +611,12 @@ impl Found {
     }
 }
 
-/// What a dropped file, folder, ZIP or pack holds.
+/// What a dropped file, folder, ZIP or pack holds, reading at most READ_BUDGET bytes of it.
 pub fn inspect_one(path: &Path) -> Found {
+    inspect_bounded(path, READ_BUDGET, MAX_DIRS)
+}
+
+fn inspect_bounded(path: &Path, budget: u64, max_dirs: usize) -> Found {
     let name = file_name(path);
     let mut found = Found {
         path: path.to_path_buf(),
@@ -560,6 +626,8 @@ pub fn inspect_one(path: &Path) -> Found {
         skipped: Vec::new(),
         others: 0,
         error: None,
+        left: budget,
+        over: false,
     };
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -571,7 +639,10 @@ pub fn inspect_one(path: &Path) -> Found {
     if meta.is_dir() {
         found.container = "folder";
         let mut problems = Vec::new();
-        for f in walk(path, &mut problems) {
+        for f in walk(path, max_dirs, &mut problems) {
+            if found.over {
+                break;
+            }
             let rel = f.strip_prefix(path).unwrap_or(&f);
             let rel: Vec<String> = rel
                 .components()
@@ -587,6 +658,15 @@ pub fn inspect_one(path: &Path) -> Found {
             _ => "file",
         };
         found.look_at(path, name.clone());
+    }
+    if found.over {
+        found.skipped.push(Skipped {
+            name: name.clone(),
+            why: format!(
+                "Mistel reads at most {} MiB from one dropped thing: the rest was not looked at",
+                budget >> 20
+            ),
+        });
     }
     // The folders above the dropped thing may name the game; a lone source may take its version from the name.
     let outer = game_in(
@@ -705,51 +785,115 @@ fn load_module(dump: &Path, name: &str, exclude: bool) -> Done<CodeModule> {
 
 // ---- one job
 
-/// The bytes of a source: a file, an entry of a ZIP, or a file of a pack whose hash matches.
-fn read_source(f: &SourceFile) -> Done<Vec<u8>> {
-    let size = std::fs::metadata(&f.path)
-        .map_err(|e| fail("source", format!("{}: {}", f.name, e)))?
-        .len();
-    let Some(entry) = &f.entry else {
-        if size > mncf::MAX_FILE as u64 {
+/// Reads one job's sources: each ZIP or pack is read and checked once, however many of its entries the job uses,
+/// and the job reads at most READ_BUDGET bytes in all.
+struct Reader {
+    archives: HashMap<PathBuf, Arc<Vec<u8>>>,
+    packs: HashMap<PathBuf, Arc<HashMap<String, Vec<u8>>>>,
+    left: u64,
+    /// Archives read from disk.
+    opened: usize,
+}
+
+impl Reader {
+    fn new() -> Reader {
+        Reader {
+            archives: HashMap::new(),
+            packs: HashMap::new(),
+            left: READ_BUDGET,
+            opened: 0,
+        }
+    }
+
+    fn take(&mut self, f: &SourceFile, n: u64) -> Done<()> {
+        if n > self.left {
+            return Err(fail(
+                "source",
+                format!("{}: a job reads at most {} MiB", f.name, READ_BUDGET >> 20),
+            ));
+        }
+        self.left -= n;
+        Ok(())
+    }
+
+    fn archive(&mut self, f: &SourceFile) -> Done<Arc<Vec<u8>>> {
+        if let Some(a) = self.archives.get(&f.path) {
+            return Ok(a.clone());
+        }
+        let size = std::fs::metadata(&f.path)
+            .map_err(|e| fail("source", format!("{}: {}", f.name, e)))?
+            .len();
+        if size > MAX_ZIP {
+            return Err(fail(
+                "source",
+                format!("{} is in an archive larger than Mistel opens", f.name),
+            ));
+        }
+        let data = Arc::new(
+            std::fs::read(&f.path).map_err(|e| fail("source", format!("{}: {}", f.name, e)))?,
+        );
+        self.opened += 1;
+        self.archives.insert(f.path.clone(), data.clone());
+        Ok(data)
+    }
+
+    /// The bytes of a source: a file, an entry of a ZIP, or a file of a pack whose hash matches.
+    fn read(&mut self, f: &SourceFile) -> Done<Vec<u8>> {
+        let Some(entry) = &f.entry else {
+            let size = std::fs::metadata(&f.path)
+                .map_err(|e| fail("source", format!("{}: {}", f.name, e)))?
+                .len();
+            if size > mncf::MAX_FILE as u64 {
+                return Err(fail(
+                    "source",
+                    format!("{} is larger than a cheat file can be", f.name),
+                ));
+            }
+            self.take(f, size)?;
+            return std::fs::read(&f.path)
+                .map_err(|e| fail("source", format!("{}: {}", f.name, e)));
+        };
+        if ext_of(&f.path.to_string_lossy()) == "mncp" {
+            if !self.packs.contains_key(&f.path) {
+                let data = self.archive(f)?;
+                let p = mncf::pack::read_pack(&data, None)
+                    .map_err(|e| fail("source", format!("{}: {}", f.name, e.message)))?;
+                let files = p
+                    .files
+                    .into_iter()
+                    .filter(|x| x.status == "ok")
+                    .filter_map(|x| Some((x.path, x.data?)))
+                    .collect();
+                self.packs.insert(f.path.clone(), Arc::new(files));
+            }
+            let d = self.packs[&f.path].get(entry).cloned().ok_or_else(|| {
+                fail(
+                    "source",
+                    format!("{} is no longer in the pack as its list says", f.name),
+                )
+            })?;
+            self.take(f, d.len() as u64)?;
+            return Ok(d);
+        }
+        let data = self.archive(f)?;
+        let zip = mncf::zip::Archive::open(&data)
+            .map_err(|e| fail("source", format!("{}: {}", f.name, e.0)))?;
+        let e = zip
+            .entries
+            .iter()
+            .find(|e| &e.name == entry)
+            .ok_or_else(|| fail("source", format!("{} is no longer in the ZIP", f.name)))?;
+        if e.size > mncf::MAX_FILE as u64 {
             return Err(fail(
                 "source",
                 format!("{} is larger than a cheat file can be", f.name),
             ));
         }
-        return std::fs::read(&f.path).map_err(|e| fail("source", format!("{}: {}", f.name, e)));
-    };
-    if size > MAX_ZIP {
-        return Err(fail(
-            "source",
-            format!("{} is in an archive larger than Mistel opens", f.name),
-        ));
+        // the size the entry claims; the reader gives no more (a longer stream fails its CRC-32)
+        self.take(f, e.size)?;
+        zip.read(e, mncf::MAX_FILE)
+            .map_err(|err| fail("source", format!("{}: {}", f.name, err.0)))
     }
-    let data = std::fs::read(&f.path).map_err(|e| fail("source", format!("{}: {}", f.name, e)))?;
-    if ext_of(&f.path.to_string_lossy()) == "mncp" {
-        let p = mncf::pack::read_pack(&data, None)
-            .map_err(|e| fail("source", format!("{}: {}", f.name, e.message)))?;
-        return p
-            .files
-            .into_iter()
-            .find(|x| &x.path == entry && x.status == "ok")
-            .and_then(|x| x.data)
-            .ok_or_else(|| {
-                fail(
-                    "source",
-                    format!("{} is no longer in the pack as its list says", f.name),
-                )
-            });
-    }
-    let zip = mncf::zip::Archive::open(&data)
-        .map_err(|e| fail("source", format!("{}: {}", f.name, e.0)))?;
-    let e = zip
-        .entries
-        .iter()
-        .find(|e| &e.name == entry)
-        .ok_or_else(|| fail("source", format!("{} is no longer in the ZIP", f.name)))?;
-    zip.read(e, mncf::MAX_FILE)
-        .map_err(|err| fail("source", format!("{}: {}", f.name, err.0)))
 }
 
 /// ARM64 instructions as text for the `asm` fields, or None where the bytes are not whole instructions.
@@ -1028,6 +1172,7 @@ fn read_mncf(src: &JobSource, data: &[u8]) -> Done<JobResult> {
 /// `cancel` stops it between two steps.
 pub fn run_job(job: &Job, cancel: &Cancel, progress: &dyn Fn(usize, usize)) -> Done<JobResult> {
     let total = job.sources.len() + 1;
+    let mut reader = Reader::new();
     let first = job
         .sources
         .first()
@@ -1036,7 +1181,7 @@ pub fn run_job(job: &Job, cancel: &Cancel, progress: &dyn Fn(usize, usize)) -> D
         if job.sources.len() != 1 {
             return Err(fail("error", "a .mncf file is read on its own"));
         }
-        let data = read_source(&first.file)?;
+        let data = reader.read(&first.file)?;
         progress(total, total);
         return read_mncf(first, &data);
     }
@@ -1065,7 +1210,7 @@ pub fn run_job(job: &Job, cancel: &Cancel, progress: &dyn Fn(usize, usize)) -> D
         if cancel.is_cancelled() {
             return Err(fail("stopped", "Stopped"));
         }
-        let data = read_source(&s.file)?;
+        let data = reader.read(&s.file)?;
         let module_name = if patch {
             s.module.clone().unwrap_or_else(|| "main".into())
         } else {
@@ -1377,6 +1522,8 @@ pub struct BackRow {
     pub same: Option<usize>,
     pub differ: Vec<String>,
     pub missing: Vec<String>,
+    /// What went wrong for this build alone: its source did not read, or its file could not be written.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1425,8 +1572,11 @@ pub fn back(req: &BackRequest) -> Done<Back> {
             conflicts,
         });
     }
+    // The sources' code first: the folder may hold a source this writes over. A source that does not read leaves its
+    // row without the comparison, and says why.
+    let mut reader = Reader::new();
     let mut rows = Vec::new();
-    for b in files {
+    for b in &files {
         let mut row = BackRow {
             build: b.build.clone(),
             name: b.name.clone(),
@@ -1437,12 +1587,9 @@ pub fn back(req: &BackRequest) -> Done<Back> {
             same: None,
             differ: Vec::new(),
             missing: Vec::new(),
+            error: None,
         };
         if let (Some(name), Some(text), Some(report)) = (&b.name, &b.text, &b.report) {
-            let path = req.folder.join(name);
-            std::fs::write(&path, text)
-                .map_err(|e| fail("error", format!("{}: {}", path.display(), e)))?;
-            row.path = Some(path);
             row.written = report.written.len();
             row.skipped = report.skipped.clone();
             let id = name.trim_end_matches(".txt");
@@ -1454,14 +1601,33 @@ pub fn back(req: &BackRequest) -> Done<Back> {
                         .is_some_and(|b| same_build(b, id))
             });
             if let Some(s) = source {
-                let original = text_of(&read_source(&s.file)?);
-                let (same, differ, missing) = convert::compare(&original, text, false);
-                row.same = Some(same.len());
-                row.differ = differ;
-                row.missing = missing;
+                match reader.read(&s.file) {
+                    Ok(d) => {
+                        let (same, differ, missing) = convert::compare(&text_of(&d), text, false);
+                        row.same = Some(same.len());
+                        row.differ = differ;
+                        row.missing = missing;
+                    }
+                    Err(e) => {
+                        row.error = Some(format!("not compared with its source: {}", e.message))
+                    }
+                }
             }
         }
         rows.push(row);
+    }
+    // Then each file on its own, through a file beside it: one that cannot be written says so in its row.
+    for (row, b) in rows.iter_mut().zip(&files) {
+        if let (Some(name), Some(text)) = (&b.name, &b.text) {
+            let path = req.folder.join(name);
+            match crate::editor::save(&path, text) {
+                Ok(()) => row.path = Some(path),
+                Err(e) => {
+                    row.written = 0;
+                    row.error = Some(format!("not written: {}", e));
+                }
+            }
+        }
     }
     Ok(Back {
         rows,
