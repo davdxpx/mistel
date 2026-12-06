@@ -141,7 +141,8 @@ pub fn parse(text: &str, mut notes: Option<&mut Vec<(usize, String)>>) -> Result
     let text = text.trim_start_matches('\u{feff}');
     for (k, raw) in py_splitlines(text).into_iter().enumerate() {
         let n = k + 1;
-        let mut line: String = py_strip(raw).to_string();
+        // a slice of the line, moved past each name: a line of many names stays linear
+        let mut line: &str = py_strip(raw);
         while !line.is_empty() {
             let first = line.chars().next().unwrap();
             if first == '[' || first == '{' {
@@ -157,16 +158,16 @@ pub fn parse(text: &str, mut notes: Option<&mut Vec<(usize, String)>>) -> Result
                     words: Vec::new(),
                     broken: Vec::new(),
                 });
-                line = py_strip(&line[end + 1..]).to_string();
+                line = py_strip(&line[end + 1..]);
                 continue;
             }
-            let tokens = py_split(&line);
+            let tokens = py_split(line);
             let bad: Vec<&str> = tokens.iter().copied().filter(|t| !is_word(t)).collect();
             if !bad.is_empty() {
                 if let Some(notes) = notes.as_deref_mut() {
                     match entries.last_mut() {
-                        Some(cur) if bad.len() != tokens.len() => cur.broken.push(line.clone()),
-                        _ => notes.push((n, line.clone())),
+                        Some(cur) if bad.len() != tokens.len() => cur.broken.push(line.to_string()),
+                        _ => notes.push((n, line.to_string())),
                     }
                     break;
                 }
@@ -174,13 +175,13 @@ pub fn parse(text: &str, mut notes: Option<&mut Vec<(usize, String)>>) -> Result
             }
             let Some(cur) = entries.last_mut() else {
                 if let Some(notes) = notes.as_deref_mut() {
-                    notes.push((n, line.clone()));
+                    notes.push((n, line.to_string()));
                     break;
                 }
                 return Err(AtmosphereError(format!("line {}: code before the first name", n)));
             };
             cur.words.extend(tokens.iter().map(|t| u32::from_str_radix(t, 16).expect("checked")));
-            cur.lines.push(line.clone());
+            cur.lines.push(line.to_string());
             break;
         }
     }

@@ -101,6 +101,12 @@ impl Entry {
     pub fn readable(&self) -> bool {
         (self.method == 0 || self.method == 8) && self.flags & 1 == 0
     }
+
+    /// Where the entry's local header is. Two entries with the same one read the same data, which `read` allows
+    /// as Python's zipfile does; a caller with no use for that can refuse such archives.
+    pub fn header_offset(&self) -> u64 {
+        self.header_offset
+    }
 }
 
 pub struct Archive<'a> {
