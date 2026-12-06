@@ -636,31 +636,30 @@ pub fn state(adb: &dyn Adb, req: &StateRequest, loaded: &Loaded) -> Result<TestS
         .as_ref()
         .and_then(|s| s.library.iter().find(|r| r.title_id == game.id).cloned());
     let source_id = peanuts::source_id(&loaded.stem);
-    let mut extra: Vec<String> = Vec::new();
     let pack_id = library
         .as_ref()
         .and_then(|r| r.pack.as_deref())
         .and_then(|p| read_pack_build(adb, t, p));
-    let (folder, problem) = {
-        // first without knowing the build, to learn it from the last start where the pack does not tell
-        let first = peanuts::read_folder(adb, &t.serial, &t.package, &game.id, &[]);
-        match first {
-            Ok(f) => (f, None),
-            Err(e) => (peanuts::Folder::default(), Some(e)),
-        }
+    // Mistel's own files always, the merged file of the build where the pack names it
+    let mut extra: Vec<String> = made
+        .iter()
+        .map(|m| format!("sources/{source_id}/{}.txt", m.build))
+        .collect();
+    extra.extend(pack_id.iter().map(|b| format!("{b}.txt")));
+    let (folder, problem) = match peanuts::read_folder(adb, &t.serial, &t.package, &game.id, &extra)
+    {
+        Ok(f) => (f, None),
+        Err(e) => (peanuts::Folder::default(), Some(e)),
     };
     let (build_id, from) = match (&pack_id, folder.merged_builds().first()) {
         (Some(b), _) => (Some(b.clone()), "pack"),
         (None, Some(b)) => (Some(b.clone()), "last-start"),
         (None, None) => (None, ""),
     };
-    let folder = match (&build_id, &problem) {
-        (Some(b), None) => {
+    // a build learnt from the last start: its merged file is read too
+    let folder = match &build_id {
+        Some(b) if from == "last-start" => {
             extra.push(format!("{b}.txt"));
-            extra.extend(
-                made.iter()
-                    .map(|m| format!("sources/{source_id}/{}.txt", m.build)),
-            );
             peanuts::read_folder(adb, &t.serial, &t.package, &game.id, &extra).unwrap_or(folder)
         }
         _ => folder,
@@ -1050,7 +1049,7 @@ pub mod save {
                 }
             };
             let _ = adb.run(
-                &["-s", &t.serial, "exec-in", &wrap(&write)],
+                &["-s", &t.serial, "shell", "-T", &wrap(&write)],
                 Some(text.unwrap_or("").as_bytes()),
                 LONG,
             )?;

@@ -332,14 +332,24 @@ for p in $(pm list packages dev.nxnative.android | cut -d: -f2); do echo \"pkg=$
 dumpsys package \"$p\" | grep -m2 -E \"versionName=|pkgFlags=\"; done";
 
 /// The name a Peanuts package goes by; None for a package that is no Peanuts Native build.
-pub fn label(package: &str) -> Option<&'static str> {
-    match package {
-        "dev.nxnative.android.peanuts" => Some("Peanuts Native"),
-        "dev.nxnative.android.test.peanuts" => Some("Peanuts Native test build"),
-        "dev.nxnative.android.peanutsdev" => Some("Peanuts Native developer build"),
-        p if p.contains("peanuts") => Some("Peanuts Native build"),
-        _ => None,
-    }
+pub fn label(package: &str) -> Option<String> {
+    let named = match package {
+        "dev.nxnative.android.peanuts" => "Peanuts Native",
+        "dev.nxnative.android.test.peanuts" => "Peanuts Native test build",
+        "dev.nxnative.android.peanutsdev" => "Peanuts Native developer build",
+        p if !p.contains("peanuts") => return None,
+        // dev.nxnative.android.<kind>.peanuts: another build of the app, named by its kind
+        p => match p
+            .strip_prefix("dev.nxnative.android.")
+            .and_then(|k| k.strip_suffix(".peanuts"))
+        {
+            Some(kind) if !kind.contains('.') => {
+                return Some(format!("Peanuts Native {kind} build"))
+            }
+            _ => "Peanuts Native build",
+        },
+    };
+    Some(named.to_string())
 }
 
 fn some(v: &str) -> Option<String> {
@@ -357,7 +367,7 @@ pub fn parse_about(text: &str) -> About {
             a.peanuts.extend(current.take());
             current = label(p).map(|l| Installed {
                 package: p.to_string(),
-                label: l.to_string(),
+                label: l,
                 version: None,
                 debuggable: false,
             });
@@ -476,6 +486,11 @@ mod tests {
         assert_eq!(a.peanuts[1].label, "Peanuts Native");
         assert!(!a.peanuts[1].debuggable);
         assert_eq!(a.peanuts[1].version.as_deref(), Some("0.1.11"));
+        assert_eq!(
+            label("dev.nxnative.android.manual.peanuts").as_deref(),
+            Some("Peanuts Native manual build")
+        );
+        assert_eq!(label("dev.nxnative.android"), None);
     }
 
     #[test]

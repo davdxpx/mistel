@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applyLog, deviceLine, gameHead, gate, isLoadLine, keep, pushLine, rowView, saveNote, type Live, type RowContext } from './model';
+import { applyLog, deviceLine, gameHead, gate, isLoadLine, keep, pushLine, rowView, saveNote, startBlock, type Live, type RowContext } from './model';
 import type { CheatRow, Device, Discovery, LogLine, TestState } from './types';
 
 // Made up: serials, models, versions, games, cheats.
@@ -174,5 +174,19 @@ describe('save note', () => {
     expect(saveNote(test, new Date(2026, 0, 1, 14, 2).getTime(), 1)).toBe('Taken at 14:02, before the game started: it plays on the copy, the save in Peanuts stays as it was.');
     expect(saveNote('dev.nxnative.android.peanutsdev', null, 2)).toBe("2 cheats touch the save. This build plays on the game's own save, and Peanuts takes no backup: copy the save first.");
     expect(saveNote(test, null, 0).startsWith('No cheat of this file touches the save.')).toBe(true);
+  });
+});
+
+describe('start', () => {
+  it('says why Peanuts would refuse a start', () => {
+    const stopped = { running: false, titleId: null, name: null, since: null, endedAs: null };
+    const ready = { titleId: '0100000000ABC000', name: 'Lumen Drift', state: 'ready', pack: '/x' };
+    expect(startBlock(state({ game: stopped, library: ready }))).toBeNull();
+    expect(startBlock(state({ game: stopped, library: { ...ready, state: 'build' } }))).toBe('Lumen Drift is not built in Peanuts yet: build it there, then start it here.');
+    expect(startBlock(state({ game: stopped, library: null }))).toContain('does not list Lumen Drift');
+    expect(startBlock(state({ game: { ...stopped, running: true, titleId: '0100000000DEF000', name: 'Other Game' } }))).toContain('Another game runs on the device (Other Game)');
+    // running here, or nothing known yet: the button stays
+    expect(startBlock(state())).toBeNull();
+    expect(startBlock(state({ statusKnown: false, game: stopped, library: null }))).toBeNull();
   });
 });

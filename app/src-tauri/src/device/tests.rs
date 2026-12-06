@@ -233,7 +233,7 @@ fn the_state_reads_the_device_as_peanuts_has_it() {
     // the listing named the merged file and Mistel's own files
     let lines = fake.lines();
     let last = lines.iter().rev().find(|l| l.contains("run-as")).unwrap();
-    assert!(last.contains(&format!("{B102}.txt sources/mistel-lumen-drift/A1B2C3D4E5F60718.txt sources/mistel-lumen-drift/{B102}.txt")));
+    assert!(last.contains(&format!("sources/mistel-lumen-drift/A1B2C3D4E5F60718.txt sources/mistel-lumen-drift/{B102}.txt {B102}.txt")));
 }
 
 #[test]
@@ -263,6 +263,27 @@ fn the_copy_is_same_or_newer() {
     )
     .unwrap();
     assert_eq!(s.push.builds[1].copy, CopyState::Older);
+}
+
+#[test]
+fn the_copy_is_known_before_the_game_ever_started() {
+    // no pack, no start yet: the version is not known, Mistel's own copy still is
+    let m = made_102();
+    let listing = format!(
+        "@@now 1765000200\n./sources/mistel-lumen-drift/{B102}.txt|1|1764000000\n@@file sources/mistel-lumen-drift/{B102}.txt\n{}\n@@end\n",
+        m.text
+    );
+    let fake = Fake::new(vec![(vec!["status.json"], ""), (vec!["run-as"], &listing)]);
+    let s = state(&fake, &request(), &loaded()).unwrap();
+    assert!(s.build.is_none());
+    assert_eq!(s.push.builds[1].copy, CopyState::Same);
+    assert_eq!(
+        fake.lines()
+            .iter()
+            .filter(|l| l.contains("cd files/cheats"))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -311,13 +332,13 @@ fn push_writes_and_reads_back() {
         ));
     }
     let fake = Fake::new(vec![
-        (vec!["exec-in"], "@@written\n"),
+        (vec!["shell -T"], "@@written\n"),
         (vec!["run-as", "mistel-lumen-drift/"], &back),
         (vec!["run-as"], "@@now 1\n"),
     ]);
     assert_eq!(push(&fake, &request(), &l).unwrap(), 2);
     let lines = fake.lines();
-    assert_eq!(lines.iter().filter(|x| x.contains("exec-in")).count(), 3);
+    assert_eq!(lines.iter().filter(|x| x.contains("shell -T")).count(), 3);
     assert!(lines[1].contains("sources/mistel-lumen-drift/A1B2C3D4E5F60718.txt.mistel"));
     let st = fake.input(3);
     assert!(
@@ -328,7 +349,7 @@ fn push_writes_and_reads_back() {
 
     // a file that did not arrive whole is an error
     let short = Fake::new(vec![
-        (vec!["exec-in"], "@@written\n"),
+        (vec!["shell -T"], "@@written\n"),
         (vec!["run-as"], "@@now 1\n"),
     ]);
     assert!(push(&short, &request(), &l)
@@ -505,7 +526,7 @@ fn save_device(env: &str) -> Fake {
     Fake::new(vec![
         (vec!["cp -r"], "@@copied\n"),
         (vec!["@@there"], env),
-        (vec!["exec-in"], ""),
+        (vec!["shell -T"], ""),
         (vec!["echo @@ok"], "@@ok\n"),
         (vec!["am start"], "Starting: Intent { cmp=x }\n"),
         (
@@ -530,11 +551,11 @@ fn a_start_from_mistel_plays_on_a_copy_of_the_save() {
             .unwrap_or_else(|| panic!("no call with {w}"))
     };
     // copy, env file, then the start; the env file goes again once the game runs
-    assert!(at("cp -r") < at("exec-in") && at("exec-in") < at("am start"));
+    assert!(at("cp -r") < at("shell -T") && at("shell -T") < at("am start"));
     assert!(lines[at("cp -r")].contains(&format!("cp -r {EXT}/saves/{TITLE}/. {copy}/")));
-    let env = lines.iter().position(|l| l.contains("exec-in")).unwrap();
+    let env = lines.iter().position(|l| l.contains("shell -T")).unwrap();
     assert_eq!(fake.input(env), format!("DM_SAVE={copy}\n"));
-    let last = lines.iter().rposition(|l| l.contains("exec-in")).unwrap();
+    let last = lines.iter().rposition(|l| l.contains("shell -T")).unwrap();
     assert!(last > at("am start") && lines[last].contains(&format!("rm -f {EXT}/env-{TITLE}.txt")));
 }
 
@@ -549,7 +570,7 @@ fn an_env_file_keeps_its_other_lines_and_comes_back() {
     let env = fake
         .lines()
         .iter()
-        .position(|l| l.contains("exec-in"))
+        .position(|l| l.contains("shell -T"))
         .unwrap();
     assert_eq!(
         fake.input(env),
@@ -559,7 +580,7 @@ fn an_env_file_keeps_its_other_lines_and_comes_back() {
     let last = fake
         .lines()
         .iter()
-        .rposition(|l| l.contains("exec-in"))
+        .rposition(|l| l.contains("shell -T"))
         .unwrap();
     assert_eq!(
         fake.input(last),
@@ -577,12 +598,12 @@ fn no_start_without_the_copy() {
     assert!(!fake
         .lines()
         .iter()
-        .any(|l| l.contains("am start") || l.contains("exec-in")));
+        .any(|l| l.contains("am start") || l.contains("shell -T")));
     // the env file does not take: nothing starts either
     let fake = Fake::new(vec![
         (vec!["cp -r"], "@@copied\n"),
         (vec!["@@there"], ""),
-        (vec!["exec-in"], ""),
+        (vec!["shell -T"], ""),
         (vec!["echo @@ok"], ""),
     ]);
     assert!(run_game(&fake, &target(), TITLE, true)
@@ -595,7 +616,7 @@ fn no_start_without_the_copy() {
         (vec!["@@there"], "@@there\n@@unreadable\n"),
     ]);
     assert!(save::prepare(&fake, &target(), TITLE).is_err());
-    assert!(!fake.lines().iter().any(|l| l.contains("exec-in")));
+    assert!(!fake.lines().iter().any(|l| l.contains("shell -T")));
     // another build than the test build starts on its own save, as Peanuts does
     let mut dev = target();
     dev.package = "dev.nxnative.android.peanutsdev".into();
@@ -680,7 +701,7 @@ fn probe_a_real_device() {
     );
     let after = state(&program, &req, &loaded).unwrap();
     show(&mut report, &after, "after push");
-    assert!(after.push.builds.iter().any(|b| b.copy == CopyState::Same));
+    let pushed = after.push.builds.iter().any(|b| b.copy == CopyState::Same);
 
     if std::env::var("MISTEL_PROBE_PLAY").as_deref() == Ok("1") {
         let lines: Arc<Mutex<Vec<log::Line>>> = Arc::default();
@@ -692,54 +713,57 @@ fn probe_a_real_device() {
             })
             .unwrap();
         let title = before.file.game_id.clone();
-        say(
-            &mut report,
-            format!("start: {:?}", run_game(&program, &t, &title, true)),
-        );
+        let started = run_game(&program, &t, &title, true);
+        say(&mut report, format!("start: {started:?}"));
+        let ok = started.as_ref().is_ok_and(|s| s.ok);
         let mut running = None;
-        for _ in 0..60 {
+        for _ in 0..if ok { 60 } else { 0 } {
             std::thread::sleep(Duration::from_secs(2));
             let s = state(&program, &req, &loaded).unwrap();
-            if s.game.running
-                && s.game.title_id.as_deref() == Some(title.as_str())
-                && lines
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|l| l.text.contains(": build "))
-            {
+            let loaded_line = lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.text.contains(": build "));
+            if s.game.running && s.game.title_id.as_deref() == Some(title.as_str()) && loaded_line {
                 running = Some(s);
                 break;
             }
         }
-        std::thread::sleep(Duration::from_secs(10));
-        let s = running.unwrap_or_else(|| state(&program, &req, &loaded).unwrap());
-        show(&mut report, &s, "running");
-        if let Some(c) = s.cheats.iter().find(|c| c.key.is_some()) {
-            say(
-                &mut report,
-                format!(
-                    "cheat {:?} on: {:?}",
-                    c.key,
-                    set_cheat(&program, &t, &title, c.key.as_deref().unwrap(), true)
-                ),
-            );
+        if ok {
+            std::thread::sleep(Duration::from_secs(10));
         }
-        say(&mut report, format!("stats: {:?}", ask_stats(&program, &t)));
-        std::thread::sleep(Duration::from_secs(4));
+        let s = running.unwrap_or_else(|| state(&program, &req, &loaded).unwrap());
+        show(&mut report, &s, if ok { "running" } else { "not started" });
+        let key = s
+            .cheats
+            .iter()
+            .find_map(|c| c.key.clone())
+            .unwrap_or_else(|| "Mistel probe A".into());
         say(
             &mut report,
-            format!("stop: {:?}", run_game(&program, &t, &title, false)),
+            format!(
+                "cheat {key:?} on: {:?}",
+                set_cheat(&program, &t, &title, &key, true)
+            ),
         );
-        for _ in 0..20 {
-            std::thread::sleep(Duration::from_secs(2));
-            if !state(&program, &req, &loaded).unwrap().game.running {
-                break;
+        say(&mut report, format!("stats: {:?}", ask_stats(&program, &t)));
+        std::thread::sleep(Duration::from_secs(4));
+        if ok {
+            say(
+                &mut report,
+                format!("stop: {:?}", run_game(&program, &t, &title, false)),
+            );
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_secs(2));
+                if !state(&program, &req, &loaded).unwrap().game.running {
+                    break;
+                }
             }
         }
         stream.stop();
         let end = state(&program, &req, &loaded).unwrap();
-        show(&mut report, &end, "stopped");
+        show(&mut report, &end, "end");
         for l in lines.lock().unwrap().iter() {
             say(
                 &mut report,
@@ -750,5 +774,6 @@ fn probe_a_real_device() {
             );
         }
     }
-    std::fs::write(out.join("probe.txt"), report).unwrap();
+    std::fs::write(out.join("probe.txt"), &report).unwrap();
+    assert!(pushed, "the pushed file did not read back the same");
 }

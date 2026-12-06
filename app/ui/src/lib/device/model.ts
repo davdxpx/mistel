@@ -78,6 +78,16 @@ export function runsHere(s: TestState): boolean {
   return s.game.running && s.game.titleId?.toUpperCase() === s.file.gameId.toUpperCase();
 }
 
+/** Why Start cannot be used now, in words; null when Peanuts can start the game (or has not said). */
+export function startBlock(s: TestState): string | null {
+  const name = s.file.gameName ?? s.file.gameId;
+  if (runsHere(s) || !s.statusKnown) return null;
+  if (s.game.running) return `Another game runs on the device (${s.game.name ?? s.game.titleId}): stop it there first.`;
+  if (!s.library) return `Peanuts Native does not list ${name} on this device: add the game in Peanuts first.`;
+  if (s.library.state !== 'ready') return `${name} is not built in Peanuts yet: build it there, then start it here.`;
+  return null;
+}
+
 /** Whether the computer can switch cheats in the running game: unknown until the first try. */
 export type Control = 'unknown' | 'missing' | 'ready';
 

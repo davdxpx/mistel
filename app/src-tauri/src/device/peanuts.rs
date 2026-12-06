@@ -520,7 +520,7 @@ pub fn write_file(
     }
     let script = format!("mkdir -p {dir} && cat > {dir}/{name}.mistel && mv {dir}/{name}.mistel {dir}/{name} && echo @@written");
     let line = format!("run-as {package} sh -c {}", quote(&script));
-    let o: Out = adb.run(&["-s", serial, "exec-in", &line], Some(data), LONG)?;
+    let o: Out = adb.run(&["-s", serial, "shell", "-T", &line], Some(data), LONG)?;
     if o.ok && o.text().contains("@@written") {
         Ok(())
     } else {
@@ -821,7 +821,7 @@ mod tests {
 
     #[test]
     fn push_writes_each_build_then_the_source() {
-        let fake = Fake::new(vec![(vec!["exec-in"], "@@written\n")]);
+        let fake = Fake::new(vec![(vec!["shell -T"], "@@written\n")]);
         let files = vec![PushFile {
             build: "1122334455667788".into(),
             text: "[A]\r\n04000000 0 1\r\n".into(),
@@ -843,7 +843,7 @@ mod tests {
         let calls = fake.calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
         let dir = "files/cheats/0100000000ABC000/sources/mistel-lumen-drift";
-        assert_eq!(calls[0].0, format!("-s T1 exec-in run-as dev.nxnative.android.test.peanuts sh -c 'mkdir -p {dir} && cat > {dir}/1122334455667788.txt.mistel && mv {dir}/1122334455667788.txt.mistel {dir}/1122334455667788.txt && echo @@written'"));
+        assert_eq!(calls[0].0, format!("-s T1 shell -T run-as dev.nxnative.android.test.peanuts sh -c 'mkdir -p {dir} && cat > {dir}/1122334455667788.txt.mistel && mv {dir}/1122334455667788.txt.mistel {dir}/1122334455667788.txt && echo @@written'"));
         assert_eq!(calls[0].1.as_deref(), Some(&b"[A]\n04000000 0 1\n"[..]));
         // kept: when it was added and the player's off; new: the name
         assert_eq!(
@@ -851,7 +851,7 @@ mod tests {
             "name\tlumen-drift.mncf\nfrom\tfile\nadded\t1764000000000\nenabled\t0\n"
         );
         drop(calls);
-        let fresh = Fake::new(vec![(vec!["exec-in"], "@@written\n")]);
+        let fresh = Fake::new(vec![(vec!["shell -T"], "@@written\n")]);
         push(
             &fresh,
             &to(
@@ -871,7 +871,7 @@ mod tests {
 
     #[test]
     fn push_refuses_what_it_should_not_write() {
-        let fake = Fake::new(vec![(vec!["exec-in"], "")]);
+        let fake = Fake::new(vec![(vec!["shell -T"], "")]);
         let f = vec![PushFile {
             build: "1122334455667788".into(),
             text: "x".into(),
@@ -906,7 +906,7 @@ mod tests {
         .is_err());
         assert!(fake.calls.lock().unwrap().is_empty());
         // a write the device refused is an error, not a silent success
-        let refused = Fake::new(vec![(vec!["exec-in"], "run-as: package not debuggable\n")]);
+        let refused = Fake::new(vec![(vec!["shell -T"], "run-as: package not debuggable\n")]);
         assert!(push(
             &refused,
             &to("p.q", "0100000000ABC000", "mistel-x", "n"),

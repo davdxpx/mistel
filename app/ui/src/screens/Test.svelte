@@ -10,7 +10,7 @@
   import { inTauri } from '$lib/status.svelte';
   import { toasts } from '$lib/toasts.svelte';
   import { workspace } from '$lib/workspace.svelte';
-  import { deviceLine, gameHead, logColour, playsOnCopy, pushLine, rowView, saveNote } from '$lib/device/model';
+  import { deviceLine, gameHead, logColour, playsOnCopy, pushLine, rowView, saveNote, startBlock } from '$lib/device/model';
   import { device } from '$lib/device/store.svelte';
   import type { CheatRow } from '$lib/device/types';
 
@@ -23,6 +23,7 @@
   const head = $derived(test ? gameHead(test, device.fps) : null);
   const push = $derived(test ? pushLine(test) : null);
   const running = $derived(device.running);
+  const blocked = $derived(test ? startBlock(test) : null);
 
   const fileName = (p: string) => p.split(/[\\/]/).pop() || p;
   const openFiles = $derived(workspace.tabs.filter((t) => t.kind === 'mncf').map((t) => (t.data as { path: string }).path));
@@ -133,7 +134,7 @@
 
   $effect(() =>
     commands.add(
-      { id: 'device.run', label: running ? 'Stop the game on the device' : 'Start the game on the device', keys: 'F5', when: () => ready && device.test !== null && device.busy === null, run: () => void startStop() },
+      { id: 'device.run', label: running ? 'Stop the game on the device' : 'Start the game on the device', keys: 'F5', when: () => ready && device.test !== null && blocked === null && device.busy === null, run: () => void startStop() },
       { id: 'device.push', label: 'Push to the device', keys: 'F6', when: () => ready && device.busy === null, run: () => void device.push() },
       { id: 'device.connect', label: 'Connect a device over the network', run: () => (device.connectOpen = !device.connectOpen) },
       { id: 'device.source', label: 'Choose a cheat file or pack to test', run: () => void chooseSource() },
@@ -153,7 +154,7 @@
     <span class="sub dev"><i class="dot off"></i>{gate?.kind === 'no-adb' ? 'adb not found' : 'No device'}</span>
   {/if}
   <span class="meta push">{ready ? (playsOnCopy(device.target?.package) ? 'Plays on a copy of your save' : "Plays on the game's own save") : ''}</span>
-  <Button variant={running ? 'bad' : 'pri'} keys="F5" disabled={!ready || !test || device.busy !== null} onclick={() => void startStop()}>
+  <Button variant={running ? 'bad' : 'pri'} keys="F5" disabled={!ready || !test || blocked !== null || device.busy !== null} title={blocked ?? undefined} onclick={() => void startStop()}>
     {device.busy === 'start' ? 'Starting' : device.busy === 'stop' ? 'Stopping' : running ? 'Stop the game' : 'Start the game'}
   </Button>
 </div>
@@ -177,6 +178,7 @@
         <Button variant="pri" keys="F6" class="push" disabled={device.busy !== null} onclick={() => void device.push()}>{device.busy === 'push' ? 'Pushing' : 'Push to the device'}</Button>
       </div>
       {#if device.error}<p class="note warn">{device.error}</p>{/if}
+      {#if blocked}<p class="note">{blocked}</p>{/if}
       {#if test?.problem}<p class="note warn">The cheats folder on the device cannot be read: {test.problem}</p>{/if}
       {#if unsaved}<p class="note warn">This file has changes that are not saved: Push sends the file as it is saved.</p>{/if}
       {#if test && test.push.others.length}
