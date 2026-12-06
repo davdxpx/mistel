@@ -33,8 +33,10 @@ use crate::{Cancel, Progress};
 
 /// How deep a scan goes into folders.
 pub const MAX_DEPTH: usize = 12;
-/// How many files a scan looks at, at most, so that a wrong folder (a whole drive) ends.
+/// How many cheat files (or dump modules) a scan takes, at most.
 pub const MAX_FILES: usize = 200_000;
+/// How many folder entries a scan looks at, at most, so that a wrong folder (a whole drive) ends.
+pub const MAX_ENTRIES: usize = 2_000_000;
 /// The code modules a dump's exefs folder may hold.
 const MODULES: [&str; 12] = [
     "rtld", "main", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "subsdk4", "subsdk5", "subsdk6", "subsdk7", "subsdk8",
@@ -181,10 +183,13 @@ struct Seen {
     dumps: u64,
 }
 
-/// The library between scans: what each path held when it was read last.
+/// The library between scans: what each path held when it was read last, and the problems of the dumps read for it.
 #[derive(Default)]
 pub struct Library {
     seen: HashMap<PathBuf, Seen>,
+    /// Modules of a dump that did not read, by build ID, for the dumps of `dumps_stamp`.
+    dump_problems: BTreeMap<String, Vec<(PathBuf, String)>>,
+    dumps_stamp: u64,
 }
 
 fn stamp(meta: &std::fs::Metadata) -> u64 {
@@ -195,9 +200,26 @@ fn hex16(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Every file under the folders, with its metadata, not following links, at most MAX_DEPTH deep.
-fn walk(folders: &[PathBuf], problems: &mut Vec<(PathBuf, String)>) -> Vec<(PathBuf, std::fs::Metadata)> {
+/// The files under the folders that `keep` takes, with their metadata, not following links, at most MAX_DEPTH deep.
+fn walk(
+    folders: &[PathBuf],
+    problems: &mut Vec<(PathBuf, String)>,
+    keep: &dyn Fn(&Path) -> bool,
+) -> Vec<(PathBuf, std::fs::Metadata)> {
+    walk_limited(folders, problems, keep, MAX_FILES, MAX_ENTRIES)
+}
+
+/// `walk` with its limits: at most `max_files` files taken and `max_entries` entries looked at. Where a limit stops
+/// the walk, that is a problem of the folder it stopped in.
+fn walk_limited(
+    folders: &[PathBuf],
+    problems: &mut Vec<(PathBuf, String)>,
+    keep: &dyn Fn(&Path) -> bool,
+    max_files: usize,
+    max_entries: usize,
+) -> Vec<(PathBuf, std::fs::Metadata)> {
     let mut out = Vec::new();
+    let mut entries = 0;
     let mut todo: Vec<(PathBuf, usize)> = folders.iter().map(|f| (f.clone(), 0)).collect();
     while let Some((dir, depth)) = todo.pop() {
         let rd = match std::fs::read_dir(&dir) {
@@ -210,12 +232,23 @@ fn walk(folders: &[PathBuf], problems: &mut Vec<(PathBuf, String)>) -> Vec<(Path
         let mut items: Vec<_> = rd.filter_map(|e| e.ok()).collect();
         items.sort_by_key(|e| e.file_name());
         for e in items {
+            entries += 1;
+            if entries > max_entries {
+                problems
+                    .push((dir, format!("more than {} entries in these folders; the rest is left out", max_entries)));
+                return out;
+            }
             let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
             if meta.is_dir() {
                 if depth + 1 < MAX_DEPTH {
                     todo.push((e.path(), depth + 1));
                 }
-            } else if meta.is_file() && out.len() < MAX_FILES {
+            } else if meta.is_file() && keep(&e.path()) {
+                if out.len() == max_files {
+                    problems
+                        .push((dir, format!("more than {} files in these folders; the rest is left out", max_files)));
+                    return out;
+                }
                 out.push((e.path(), meta));
             }
         }
@@ -238,10 +271,7 @@ fn nso_build_id(path: &Path) -> Option<String> {
 /// The dumps under the folders: each folder with a main module in it (an `exefs` folder, or the folder itself).
 pub fn find_dumps(folders: &[PathBuf], problems: &mut Vec<(PathBuf, String)>) -> Vec<Dump> {
     let mut out: Vec<Dump> = Vec::new();
-    for (path, _) in walk(folders, problems) {
-        if path.file_name().and_then(|n| n.to_str()) != Some("main") {
-            continue;
-        }
+    for (path, _) in walk(folders, problems, &|p| p.file_name().is_some_and(|n| n == "main")) {
         let Some(build_id) = nso_build_id(&path) else { continue };
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let modules = MODULES.iter().filter(|m| dir.join(m).is_file()).map(|m| m.to_string()).collect();
@@ -473,14 +503,20 @@ impl Library {
         let dstamp = dumps_stamp(&dumps);
         let by_build: HashMap<&str, &Dump> = dumps.iter().map(|d| (d.build_id.as_str(), d)).collect();
         let mut loaded: HashMap<String, Modules> = HashMap::new();
-        let paths: Vec<_> = walk(folders, &mut index.problems)
-            .into_iter()
-            .filter(|(p, _)| p.extension().is_some_and(|x| x == "mncf" || x == "mncp"))
-            .collect();
+        if dstamp != self.dumps_stamp {
+            // other dumps: the problems of the old ones say nothing about them
+            self.dump_problems.clear();
+            self.dumps_stamp = dstamp;
+        }
+        let mut dump_problems = BTreeMap::new();
+        let paths = walk(folders, &mut index.problems, &|p| p.extension().is_some_and(|x| x == "mncf" || x == "mncp"));
         let total = paths.len();
         let mut seen = HashMap::new();
         for (i, (path, meta)) in paths.into_iter().enumerate() {
             if cancel.is_some_and(Cancel::is_cancelled) {
+                // keep what was read and what was not reached yet for the next scan
+                self.seen.extend(seen);
+                self.dump_problems.extend(dump_problems);
                 return Err(Error::Cancelled);
             }
             let m = (stamp(&meta), meta.len());
@@ -502,7 +538,7 @@ impl Library {
                                                 .entry(d.build_id.clone())
                                                 .or_insert_with(|| {
                                                     let (ms, probs) = read_dump(d);
-                                                    index.problems.extend(probs);
+                                                    dump_problems.insert(d.build_id.clone(), probs);
                                                     ms
                                                 })
                                                 .clone()
@@ -525,6 +561,9 @@ impl Library {
             }
         }
         self.seen = seen;
+        // a dump's problems come again with every scan, also when its files were not read again
+        self.dump_problems.extend(dump_problems);
+        index.problems.extend(self.dump_problems.values().flatten().cloned());
         index.games = games(&index.files, &dumps);
         index.dumps = dumps;
         Ok(index)
@@ -575,4 +614,29 @@ fn games(files: &[FileEntry], dumps: &[Dump]) -> Vec<Game> {
         }
     }
     by.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_kept_files_count_and_a_limit_is_a_problem() {
+        let d = std::env::temp_dir().join(format!("mistel-core-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for n in ["a.txt", "b.txt", "c.txt", "d.mncf", "e.mncf"] {
+            std::fs::write(d.join(n), b"x").unwrap();
+        }
+        let cheats = |p: &Path| p.extension().is_some_and(|x| x == "mncf");
+        let folders = std::slice::from_ref(&d);
+        let mut problems = vec![];
+        assert_eq!(walk_limited(folders, &mut problems, &cheats, 2, 100).len(), 2);
+        assert!(problems.is_empty(), "other files do not count against the limit");
+        assert_eq!(walk_limited(folders, &mut problems, &cheats, 1, 100).len(), 1);
+        assert_eq!(problems.len(), 1, "a file left out is named");
+        assert!(walk_limited(folders, &mut problems, &cheats, 10, 3).is_empty());
+        assert_eq!(problems.len(), 2, "so is a walk stopped by the entries it looked at");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

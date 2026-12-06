@@ -3,6 +3,7 @@
 mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use common::*;
 use mistel_core::library::{FitState, Library};
@@ -110,5 +111,61 @@ fn types_serialize_for_the_window() {
     assert_eq!(json["games"][0]["game_id"], GAME_ID);
     let err = serde_json::to_value(Error::Mncf(mncf::MncfError::new("format", "x"))).unwrap();
     assert_eq!(err, serde_json::json!({"kind": "mncf", "code": "format", "message": "format: x"}));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_stopped_scan_keeps_what_it_read_and_changed_files_are_read_again() {
+    let root = folder("stopped");
+    for n in ["a", "b"] {
+        std::fs::write(root.join(format!("{n}.mncf")), file()).unwrap();
+    }
+    let a = root.join("a.mncf");
+    let folders = std::slice::from_ref(&root);
+    let names = |lib: &mut Library| -> Vec<String> {
+        lib.scan(folders, &[], None, None).unwrap().files.into_iter().map(|f| f.name).collect()
+    };
+    let mut lib = Library::new();
+    assert_eq!(names(&mut lib), ["Library example", "Library example"]);
+
+    let cancel = Cancel::new();
+    let stop = |done: usize, _: usize| {
+        if done == 1 {
+            cancel.cancel();
+        }
+    };
+    assert_eq!(lib.scan(folders, &[], Some(&stop), Some(&cancel)).unwrap_err(), Error::Cancelled);
+
+    // other bytes of the same size and time: only a scan that kept its cache shows the old name
+    let when = std::fs::metadata(&a).unwrap().modified().unwrap();
+    std::fs::write(&a, file().replace("Library example", "Library exampl2")).unwrap();
+    std::fs::File::options().write(true).open(&a).unwrap().set_modified(when).unwrap();
+    assert_eq!(names(&mut lib), ["Library example", "Library example"], "the stopped scan lost what it had read");
+
+    // a new time, or a new size, is read again
+    std::fs::File::options().write(true).open(&a).unwrap().set_modified(when + Duration::from_secs(2)).unwrap();
+    assert_eq!(names(&mut lib), ["Library exampl2", "Library example"]);
+    std::fs::write(&a, file().replace("Library example", "Changed")).unwrap();
+    assert_eq!(names(&mut lib), ["Changed", "Library example"]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_broken_dump_module_is_named_by_every_scan() {
+    let root = folder("dump-problems");
+    let (cheats, dumps) = (root.join("cheats"), root.join("dumps"));
+    std::fs::create_dir_all(&cheats).unwrap();
+    std::fs::write(cheats.join("example.mncf"), file()).unwrap();
+    let exefs = dumps.join(GAME_ID).join("1.0.0").join("exefs");
+    std::fs::create_dir_all(&exefs).unwrap();
+    std::fs::write(exefs.join("main"), nso(&code(), BUILD_A)).unwrap();
+    std::fs::write(exefs.join("subsdk0"), b"NSO0, cut short").unwrap();
+    let mut lib = Library::new();
+    let mut broken = || {
+        let index = lib.scan(std::slice::from_ref(&cheats), std::slice::from_ref(&dumps), None, None).unwrap();
+        index.problems.iter().filter(|(p, _)| p.ends_with("subsdk0")).count()
+    };
+    assert_eq!(broken(), 1);
+    assert_eq!(broken(), 1, "a scan that read nothing again still names the broken module");
     std::fs::remove_dir_all(root).unwrap();
 }
