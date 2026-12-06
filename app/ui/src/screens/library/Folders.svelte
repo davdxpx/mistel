@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { open } from '@tauri-apps/plugin-dialog';
   import { slide } from 'svelte/transition';
   import Button from '../../components/Button.svelte';
   import { MID, ease, ms } from '$lib/motion';
@@ -19,6 +18,7 @@
   const paths = (c: Config, k: List): string[] => (k === 'targets' ? c.targets.map((t) => t.path) : c[k]);
 
   async function add(k: List) {
+    const { open } = await import('@tauri-apps/plugin-dialog');
     const picked = await open({ directory: true, multiple: false, title: LISTS.find((l) => l.key === k)!.title });
     if (typeof picked !== 'string') return;
     const c = $state.snapshot(library.config) as Config;

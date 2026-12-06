@@ -6,7 +6,6 @@
 </script>
 
 <script lang="ts">
-  import { open } from '@tauri-apps/plugin-dialog';
   import { onMount } from 'svelte';
   import Button from '../components/Button.svelte';
   import Field from '../components/Field.svelte';
@@ -74,6 +73,7 @@
       toasts.show('Add a folder for your cheat files first', 'info');
       return;
     }
+    const { open } = await import('@tauri-apps/plugin-dialog');
     const picked = await open({ multiple: true, title: 'Add cheat files', filters: [{ name: 'Cheat files and packs', extensions: ['mncf', 'mncp'] }] });
     if (!picked?.length) return;
     const ok = await library.copy(picked.map((from) => ({ from, to: into })), `Added ${picked.length} file${picked.length === 1 ? '' : 's'}`);

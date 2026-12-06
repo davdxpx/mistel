@@ -56,7 +56,9 @@ fn progress<'a>(app: &'a AppHandle, run: &'static str) -> impl Fn(usize, usize) 
 }
 
 /// Runs blocking core work off the window's thread.
-async fn blocking_core<T: Send + 'static>(f: impl FnOnce() -> CoreResult<T> + Send + 'static) -> CoreResult<T> {
+async fn blocking_core<T: Send + 'static>(
+    f: impl FnOnce() -> CoreResult<T> + Send + 'static,
+) -> CoreResult<T> {
     tauri::async_runtime::spawn_blocking(f)
         .await
         .map_err(|e| Error::Io(e.to_string()))?
@@ -81,7 +83,8 @@ fn own_keys(app: AppHandle) -> CoreResult<Vec<KeyInfo>> {
 #[tauri::command]
 async fn library_scan(app: AppHandle) -> CoreResult<Index> {
     let config = library::load_config(&config_dir(&app)?)?;
-    blocking_core(move || library::scan(&app.state::<Runs>(), &config, &progress(&app, "scan"))).await
+    blocking_core(move || library::scan(&app.state::<Runs>(), &config, &progress(&app, "scan")))
+        .await
 }
 
 #[tauri::command]
@@ -98,7 +101,8 @@ async fn copy_states(items: Vec<CopyItem>) -> CoreResult<Vec<String>> {
 /// Copies files; `run-progress` events with run `copy` tell how far.
 #[tauri::command]
 async fn copy_files(app: AppHandle, items: Vec<CopyItem>) -> CoreResult<Copied> {
-    blocking_core(move || library::copy_run(&app.state::<Runs>(), &items, &progress(&app, "copy"))).await
+    blocking_core(move || library::copy_run(&app.state::<Runs>(), &items, &progress(&app, "copy")))
+        .await
 }
 
 /// Stops a run (`scan` or `copy`) between two files. False when it was not running.

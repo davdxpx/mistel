@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { open, save } from '@tauri-apps/plugin-dialog';
   import { onMount } from 'svelte';
   import Button from '../components/Button.svelte';
   import Checkbox from '../components/Checkbox.svelte';
@@ -76,6 +75,7 @@
   }
 
   async function openPack() {
+    const { open } = await import('@tauri-apps/plugin-dialog');
     const picked = await open({ multiple: false, title: 'Open a pack', filters: [{ name: 'Packs', extensions: ['mncp'] }] });
     if (typeof picked !== 'string') return;
     if (!opened.includes(picked)) opened.push(picked);
@@ -84,6 +84,7 @@
 
   async function saveCopy() {
     if (!details) return;
+    const { save } = await import('@tauri-apps/plugin-dialog');
     const to = await save({ title: 'Save .mncp', defaultPath: baseName(details.path), filters: [{ name: 'Packs', extensions: ['mncp'] }] });
     if (to) await library.copy([{ from: details.path, to, asFile: true }], `Saved ${baseName(to)}`);
   }

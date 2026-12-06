@@ -1,5 +1,3 @@
-import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
 import { inTauri, status } from '../status.svelte';
 import { toasts } from '../toasts.svelte';
 import { rows } from './model';
@@ -8,6 +6,12 @@ import type { Config, Copied, CopyItem, CopyState, CoreError, Index, KeyInfo, Pa
 /** The library both screens share: the folders, the last scan, the player's keys, and the runs going on. */
 
 export type Run = 'scan' | 'copy';
+
+// The Tauri API loads on demand, as everywhere in the app, so the interface also runs in a plain browser.
+async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<T>(cmd, args);
+}
 
 export function message(e: unknown): string {
   return (e as CoreError)?.message ?? String(e);
@@ -21,6 +25,21 @@ class LibraryStore {
   /** Runs going on, with how far they are. */
   progress = $state<Partial<Record<Run, { done: number; total: number }>>>({});
   #started = false;
+  #config: Promise<void> | null = null;
+
+  /** Reads the folders once per window, without a scan. */
+  loadConfig(): Promise<void> {
+    if (!inTauri) return Promise.resolve();
+    return (this.#config ??= invoke<Config>('library_config').then(
+      (c) => {
+        this.config = c;
+      },
+      (e) => {
+        this.#config = null;
+        throw e;
+      },
+    ));
+  }
 
   /** Reads the folders and scans once per window; later calls only scan again. */
   async start(): Promise<void> {
@@ -30,11 +49,12 @@ class LibraryStore {
       this.error = 'The library scans folders on this PC; open it in the Mistel window.';
       return;
     }
+    const { listen } = await import('@tauri-apps/api/event');
     await listen<{ run: Run; done: number; total: number }>('run-progress', (e) => {
       if (this.progress[e.payload.run]) this.progress[e.payload.run] = { done: e.payload.done, total: e.payload.total };
     });
     try {
-      this.config = await invoke<Config>('library_config');
+      await this.loadConfig();
       this.keys = await invoke<KeyInfo[]>('own_keys').catch(() => []);
     } catch (e) {
       this.error = message(e);
