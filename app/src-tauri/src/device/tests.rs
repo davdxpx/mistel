@@ -629,17 +629,74 @@ fn no_start_without_the_copy() {
     ]);
     assert!(save::prepare(&fake, &target(), TITLE, &journal()).is_err());
     assert!(!fake.lines().iter().any(|l| l.contains("exec-in")));
-    // another build than the test build starts on its own save, as Peanuts does
+}
+
+#[test]
+fn review_the_developer_build_plays_on_a_copy_too() {
+    // Peanuts' GameActivity.testApp() holds for every -PnxApp=peanuts build: the developer build takes DM_SAVE too
     let mut dev = target();
-    dev.package = "dev.nxnative.android.peanutsdev".into();
+    dev.package = adb::DEV_BUILD.into();
     let fake = save_device("");
+    let s = run_game(&fake, &dev, TITLE, true, &journal(), &no_wait).unwrap();
     assert_eq!(
-        run_game(&fake, &dev, TITLE, true, &journal(), &no_wait)
-            .unwrap()
-            .save_copy,
-        None
+        s.save_copy,
+        Some(format!(
+            "/sdcard/Android/data/{}/files/saves-mistel/{TITLE}",
+            adb::DEV_BUILD
+        ))
     );
-    assert!(!fake.lines().iter().any(|l| l.contains("cp -r")));
+    let lines = fake.lines();
+    let copy = lines
+        .iter()
+        .position(|l| l.contains("cp -r") && l.contains(adb::DEV_BUILD))
+        .expect("the save is copied");
+    let start = lines.iter().position(|l| l.contains("am start")).unwrap();
+    assert!(copy < start);
+}
+
+#[test]
+fn review_no_new_copy_while_a_game_runs() {
+    let fake = Fake::device(vec![
+        (vec!["pidof"], "4242\n"),
+        (vec!["cp -r"], "@@copied\n"),
+        (vec!["@@there"], ""),
+        (vec!["echo @@ok"], "@@ok\n"),
+        (vec!["am start"], "Starting: Intent { cmp=x }\n"),
+    ]);
+    let e = run_game(&fake, &target(), TITLE, true, &journal(), &no_wait).unwrap_err();
+    assert!(e.contains("a game runs"), "{e}");
+    assert!(!fake
+        .lines()
+        .iter()
+        .any(|l| l.contains("rm -rf") || l.contains("exec-in") || l.contains("am start")));
+}
+
+#[test]
+fn review_an_empty_dm_save_line_is_replaced_not_doubled() {
+    // as Peanuts reads the file: the last DM_SAVE line wins, and an empty one names no folder
+    assert_eq!(save::named_save(Some("DM_SAVE=\n")), None);
+    assert_eq!(save::named_save(Some("DM_SAVE=/a\nDM_SAVE=\n")), None);
+    assert_eq!(
+        save::named_save(Some("DM_SAVE=\nDM_SAVE=/b\n")).as_deref(),
+        Some("/b")
+    );
+    assert_eq!(
+        save::with_copy(Some("A=1\n DM_SAVE= \nB=2\n"), "/c"),
+        "A=1\nB=2\nDM_SAVE=/c\n"
+    );
+    // on the device: one DM_SAVE line written, and the write is checked for exactly one
+    let fake = save_device("@@there\nA=1\nDM_SAVE=\n");
+    run_game(&fake, &target(), TITLE, true, &journal(), &no_wait).unwrap();
+    let written = fake
+        .inputs()
+        .into_iter()
+        .find(|i| i.contains("DM_SAVE=/"))
+        .expect("the env file is written");
+    assert_eq!(written.matches("DM_SAVE=").count(), 1);
+    assert!(fake
+        .lines()
+        .iter()
+        .any(|l| l.contains("grep -c") && l.contains("DM_SAVE=")));
 }
 
 /// The whole flow against a real device: `MISTEL_PROBE_ADB`, `_SERIAL`, `_PKG`, `_FILE` (a cheat file for a game the

@@ -293,13 +293,15 @@ async fn device_stats(
     blocking(move || device::ask_stats(&adb_program(adb)?, &target)).await
 }
 
-/// Follows the device's log: `device-log` events, one a line about cheats.
+/// Follows the device's log: `device-log` events, one a line about cheats, and `device-log-ended` with `tag` when the
+/// device's log ends on its own (not when the screen stops it).
 #[tauri::command]
 fn device_log_start(
     app: AppHandle,
     stream: State<'_, device::log::Stream>,
     adb: Option<PathBuf>,
     serial: String,
+    tag: u64,
 ) -> Result<(), String> {
     let program = adb_program(adb)?;
     let ended = app.clone();
@@ -310,8 +312,9 @@ fn device_log_start(
         move |line| {
             let _ = app.emit("device-log", line);
         },
+        // the screen's own mark for this stream: an end of another one is not this one's
         move || {
-            let _ = ended.emit("device-log-ended", ());
+            let _ = ended.emit("device-log-ended", tag);
         },
     )
 }

@@ -227,9 +227,12 @@ export function pushLine(s: TestState): { text: string; tone: Tone } {
   }
 }
 
-/** The test build plays a start from Mistel on a copy of the save (DM_SAVE in its env file); other builds on the save. */
+/**
+ * The test and developer builds play a start from Mistel on a copy of the save (DM_SAVE in their env file: Peanuts counts
+ * both as test apps); other builds on the save.
+ */
 export function playsOnCopy(pkg: string | null | undefined): boolean {
-  return pkg === 'dev.nxnative.android.test.peanuts';
+  return pkg === 'dev.nxnative.android.test.peanuts' || pkg === 'dev.nxnative.android.peanutsdev';
 }
 
 /** The Save backup note: the copy the game plays on, or why there is none. */

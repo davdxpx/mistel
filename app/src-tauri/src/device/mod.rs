@@ -994,7 +994,8 @@ pub const GRACE_POLLS: usize = 180;
 
 /// Starts the game as Home's Play does, or ends it as its panel's Stop does (unsaved progress is lost).
 ///
-/// On the test build the game plays on a copy of its save ([`save`]). The env file that names the copy is put back
+/// The game plays on a copy of its save ([`save`]): the test and the developer build both take `DM_SAVE` from
+/// `env-<title ID>.txt` (both are `-PnxApp=peanuts` builds, which Peanuts' `GameActivity.testApp()` counts as test apps). The env file that names the copy is put back
 /// only once the game is seen running, Peanuts refused the start, or [`GRACE_POLLS`] passed, also when the command
 /// itself timed out: a game that starts late must not find the player's own save named. What could not be put back is
 /// said in the answer and stays in the journal, which the next start or [`hello`] puts back.
@@ -1013,17 +1014,10 @@ pub fn run_game(
         return peanuts::command(adb, &t.serial, &t.package, &args, &token(), adb::LONG, wait)
             .map(|a| said(a, "stop"));
     }
-    let prepared = if plays_on_copy(&t.package) {
-        Some(save::prepare(adb, t, title, journal)?)
-    } else {
-        None
-    };
+    let p = save::prepare(adb, t, title, journal)?;
     let id = token();
     let args = [("cmd", "play"), ("title_id", title)];
     let answer = peanuts::command(adb, &t.serial, &t.package, &args, &id, adb::LONG, wait);
-    let Some(p) = prepared else {
-        return answer.map(|a| said(a, "play"));
-    };
     if !p.made {
         // the env file named a save already: it stays as it was, nothing to put back
         let mut s = said(answer?, "play");
@@ -1059,11 +1053,6 @@ pub fn run_game(
         (Err(e), Ok(())) => Err(e),
         (Err(e), Err(b)) => Err(format!("{e}; and the env file could not be put back ({b}): the next start of this game plays on the copy too, until Mistel puts it back")),
     }
-}
-
-/// The test build plays a game on the save `DM_SAVE` names in its `env-<title ID>.txt` (GameActivity's test save).
-pub fn plays_on_copy(package: &str) -> bool {
-    package == adb::TEST_BUILD
 }
 
 /// A copy of the game's save for a start from Mistel: `files/saves-mistel/<title ID>` beside the app's `files/saves`,
@@ -1155,21 +1144,27 @@ pub mod save {
         format!("{}/env-{title}.txt", files(package))
     }
 
-    /// The save an env file's `DM_SAVE` line names, if it has one.
-    pub fn named_save(env: Option<&str>) -> Option<String> {
-        env?.lines()
-            .find_map(|l| l.trim().strip_prefix("DM_SAVE="))
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+    fn save_line(l: &str) -> Option<&str> {
+        l.trim().strip_prefix("DM_SAVE=").map(str::trim)
     }
 
-    /// The env file's text with `DM_SAVE` naming the copy, its other lines kept (it has no `DM_SAVE` line: one that
-    /// names a save is never replaced).
+    /// The save an env file names, if it does: as Peanuts reads the file, the last `DM_SAVE` line wins, and an empty
+    /// one names no folder.
+    pub fn named_save(env: Option<&str>) -> Option<String> {
+        env?.lines()
+            .filter_map(save_line)
+            .next_back()
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    }
+
+    /// The env file's text with one `DM_SAVE` line, naming the copy, and its other lines kept. Used only where
+    /// [`named_save`] found no save, so a `DM_SAVE` line there names none and goes.
     pub fn with_copy(before: Option<&str>, copy: &str) -> String {
         let mut out: String = before
             .unwrap_or("")
             .lines()
-            .filter(|l| !l.trim().is_empty())
+            .filter(|l| !l.trim().is_empty() && save_line(l).is_none())
             .map(|l| format!("{l}\n"))
             .collect();
         out.push_str(&format!("DM_SAVE={copy}\n"));
@@ -1242,6 +1237,23 @@ pub mod save {
     ) -> Result<Prepared, String> {
         peanuts::check_package(&t.package)?;
         peanuts::check_title(title)?;
+        // a game that runs may play on the copy a new start would replace
+        let o = adb.run(
+            &[
+                "-s",
+                &t.serial,
+                "shell",
+                &format!("pidof {}:game", t.package),
+            ],
+            None,
+            SHORT,
+        )?;
+        if o.text()
+            .split_whitespace()
+            .any(|w| w.parse::<u32>().is_ok())
+        {
+            return Err("a game runs in Peanuts Native: stop it before a new start".into());
+        }
         recover(adb, t, title, journal)?;
         let path = env_path(&t.package, title);
         let env_before = read_env(adb, t, &path)?;
@@ -1271,8 +1283,9 @@ pub mod save {
             return Err(format!("the save could not be copied: {}", o.why()));
         }
         journal.keep(t, title, env_before.as_deref())?;
+        // exactly one DM_SAVE line, and it is ours
         let check = format!(
-            "grep -qx {} {path} && echo @@ok",
+            "grep -qx {} {path} && [ \"$(grep -c '^[[:space:]]*DM_SAVE=' {path})\" = 1 ] && echo @@ok",
             quote(&format!("DM_SAVE={copy}"))
         );
         if let Err(e) = write_env(

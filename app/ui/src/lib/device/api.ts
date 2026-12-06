@@ -19,6 +19,8 @@ async function call<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
   return invoke<T>(cmd, args);
 }
 
+let streams = 0;
+
 export const tauriDevice: DeviceBackend = {
   discover: (adb) => call('device_discover', { adb }),
   connect: (adb, address) => call('device_connect', { adb, address }),
@@ -31,10 +33,14 @@ export const tauriDevice: DeviceBackend = {
   stats: (adb, target) => call('device_stats', { adb, target }),
   async logStart(adb, serial, each, ended) {
     const { listen } = await import('@tauri-apps/api/event');
+    // this stream's own mark: the end of a stream before it (a device switch) is not this one's
+    const tag = ++streams;
     const unlisten = await listen<LogLine>('device-log', (e) => each(e.payload));
-    const unlistenEnd = await listen('device-log-ended', () => ended());
+    const unlistenEnd = await listen<number>('device-log-ended', (e) => {
+      if (e.payload === tag) ended();
+    });
     try {
-      await call('device_log_start', { adb, serial });
+      await call('device_log_start', { adb, serial, tag });
     } catch (e) {
       unlisten();
       unlistenEnd();

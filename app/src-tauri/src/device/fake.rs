@@ -17,8 +17,10 @@ pub struct Fake {
 impl Fake {
     pub fn new(rules: Vec<(Vec<&str>, &str)>) -> Fake {
         Fake {
+            // no game runs on the device, unless a rule says one does
             rules: rules
                 .into_iter()
+                .chain([(vec!["pidof"], "")])
                 .map(|(w, t)| {
                     (
                         w.into_iter().map(String::from).collect(),

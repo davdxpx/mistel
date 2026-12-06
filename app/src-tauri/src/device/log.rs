@@ -7,6 +7,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -157,14 +158,32 @@ pub fn pump(mut r: impl BufRead, each: impl Fn(Line), ended: impl FnOnce()) {
     ended();
 }
 
-/// The running `adb logcat` of the screen, if any.
+/// The running `adb logcat` of the screen, if any, with the number of its start.
 #[derive(Default)]
-pub struct Stream(Arc<Mutex<Option<Child>>>);
+pub struct Stream(Arc<Mutex<Option<(u64, Child)>>>, AtomicU64);
+
+/// Takes the adb of start `n` out of the slot if it is still the one there: a stream stopped from here (by
+/// [`Stream::stop`] or a new start) is not, and says nothing more.
+fn take_own<T>(slot: &Mutex<Option<(u64, T)>>, n: u64) -> Option<T> {
+    let mut held = slot.lock().unwrap();
+    if held.as_ref().is_some_and(|(id, _)| *id == n) {
+        held.take().map(|(_, c)| c)
+    } else {
+        None
+    }
+}
+
+fn is_own<T>(slot: &Mutex<Option<(u64, T)>>, n: u64) -> bool {
+    slot.lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|(id, _)| *id == n)
+}
 
 impl Stream {
-    /// Follows the device's log, starting with its last `back` lines, and hands every line for the screen to `each`
-    /// until [`Stream::stop`] or the device goes away; then `ended` runs, and an adb that ended on its own is reaped. A
-    /// stream that was running stops first.
+    /// Follows the device's log, starting with its last `back` lines, and hands every line for the screen to `each`.
+    /// When adb ends on its own (the device went away), it is reaped and `ended` runs; a stream stopped from here
+    /// hands on nothing more and does not run `ended`. A stream that was running stops first.
     pub fn start(
         &self,
         adb: &Program,
@@ -194,28 +213,32 @@ impl Stream {
             .spawn()
             .map_err(|e| format!("adb logcat could not start: {e}"))?;
         let out = child.stdout.take().expect("piped");
-        let pid = child.id();
-        *self.0.lock().unwrap() = Some(child);
+        let n = self.1.fetch_add(1, Ordering::Relaxed);
+        *self.0.lock().unwrap() = Some((n, child));
         let slot = self.0.clone();
         std::thread::spawn(move || {
-            pump(BufReader::new(out), each, || {
-                // this stream's adb, if it is still the one in the slot (a new start may have taken its place)
-                let mut held = slot.lock().unwrap();
-                if held.as_ref().is_some_and(|c| c.id() == pid) {
-                    if let Some(mut c) = held.take() {
+            let lines = slot.clone();
+            pump(
+                BufReader::new(out),
+                move |l| {
+                    if is_own(&lines, n) {
+                        each(l);
+                    }
+                },
+                || {
+                    if let Some(mut c) = take_own(&slot, n) {
                         let _ = c.kill();
                         let _ = c.wait();
+                        ended();
                     }
-                }
-                drop(held);
-                ended();
-            });
+                },
+            );
         });
         Ok(())
     }
 
     pub fn stop(&self) {
-        if let Some(mut c) = self.0.lock().unwrap().take() {
+        if let Some((_, mut c)) = self.0.lock().unwrap().take() {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -231,6 +254,22 @@ impl Drop for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_stopped_from_here_says_nothing_more() {
+        // a new start (1) took the place of start 0: start 0 hands on no line and does not end
+        let slot = Mutex::new(Some((1u64, "adb")));
+        assert!(!is_own(&slot, 0));
+        assert_eq!(take_own(&slot, 0), None);
+        assert!(is_own(&slot, 1));
+        // start 1's adb ended on its own: taken, and so ended, once
+        assert_eq!(take_own(&slot, 1), Some("adb"));
+        assert_eq!(take_own(&slot, 1), None);
+        // stopped from here: nothing is its own any more
+        let stopped: Mutex<Option<(u64, &str)>> = Mutex::new(None);
+        assert!(!is_own(&stopped, 1));
+        assert_eq!(take_own(&stopped, 1), None);
+    }
 
     // Made up: paths, names, numbers; the wording is the host's.
     #[test]
