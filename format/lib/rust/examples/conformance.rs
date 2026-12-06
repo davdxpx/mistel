@@ -619,6 +619,7 @@ fn convert_results(case: &Table, folder: &Path) -> Value {
         origin: str_of(case, "origin"),
         authors: case.get("authors").and_then(Value::str_list),
         asm: false,
+        disasm: None,
         values: case.get("values").and_then(Value::as_bool).unwrap_or(true),
     };
     let sources = case.get("source").and_then(Value::as_array).unwrap();

@@ -49,7 +49,7 @@ std::fs::write("cheats.mncf", &conv.text)?;              // conv.report says wha
 let (name, text, report) = to_atmosphere(&file, "1.0.2", None, "raw", None, None, &ATMOSPHERE_LIMITS)?;
 ```
 
-`from_patches` takes `PatchSource`s of IPS, IPS32 and IPSwitch files with their modules, `to_atmosphere_merged` writes several files into one Atmosphère file for each build. The Python converter fills the `asm` fields of patches where Capstone is installed; this one leaves them out, as the Python one does without it, so its text is the Python converter's with `asm=False`.
+`from_patches` takes `PatchSource`s of IPS, IPS32 and IPSwitch files with their modules, `to_atmosphere_merged` writes several files into one Atmosphère file for each build. The Python converter fills the `asm` fields of patches where Capstone is installed; this one fills them with the caller's disassembler where `Options::disasm` gives one, and leaves them out otherwise, as the Python one does without Capstone. Without it, its text is the Python converter's with `asm=False`.
 
 ## The C interface
 
