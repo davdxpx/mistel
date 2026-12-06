@@ -17,7 +17,7 @@ header = """/*
  */"""
 
 [export]
-exclude = ["MAX_FILE", "PAGE", "MAX_IMAGE", "MAX_ENTRIES", "MAX_TOTAL", "MAX_NESTING", "MAX_ID", "MAX_URL", "MAX_REDIRECTS", "AtmosphereLimits", "NSO_HEADER", "ATMOSPHERE_LIMITS", "NO_LIMITS", "MAX_DEPTH"]
+exclude = ["MAX_FILE", "PAGE", "MAX_IMAGE", "MAX_ENTRIES", "MAX_TOTAL", "MAX_NESTING", "MAX_ID", "MAX_URL", "MAX_REDIRECTS", "AtmosphereLimits", "NSO_HEADER", "MAX_WRITTEN", "MIN_OFFSET", "MAX_OFFSET", "ATMOSPHERE_LIMITS", "NO_LIMITS", "MAX_DEPTH"]
 include = ["mncf_status", "mncf_number_kind", "mncf_state", "mncf_type", "mncf_op_kind", "mncf_action", "mncf_compare", "mncf_when_value", "mncf_uses", "mncf_change_kind"]
 
 [parse]

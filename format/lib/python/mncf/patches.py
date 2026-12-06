@@ -4,6 +4,8 @@ import re
 from dataclasses import dataclass, field
 
 NSO_HEADER = 0x100          # what a patch file's offsets count before the module's image: the NSO file's header
+MAX_WRITTEN = 16 * 1024 * 1024      # the bytes all records of one file write together, a run counted at its length
+MIN_OFFSET, MAX_OFFSET = -(1 << 63), (1 << 63) - 1  # a record's offset, offset_shift added: a signed 64-bit number
 _HEX = re.compile(r'^[0-9A-Fa-f]+\Z', re.A)
 _ESCAPES = {'n': '\n', 't': '\t', 'r': '\r', '0': '\0', '\\': '\\', '"': '"', "'": "'"}
 
@@ -11,6 +13,14 @@ _ESCAPES = {'n': '\n', 't': '\t', 'r': '\r', '0': '\0', '\\': '\\', '"': '"', "'
 class PatchFileError(ValueError):
     """A file that is not a patch file of one of these formats. `code` is `patch`."""
     code = 'patch'
+
+
+def _count_written(total, add):
+    """The running total of the bytes the records write; past MAX_WRITTEN the file is not read."""
+    total += add
+    if total > MAX_WRITTEN:
+        raise PatchFileError(f'the records write more than {MAX_WRITTEN} bytes')
+    return total
 
 
 @dataclass
@@ -56,7 +66,7 @@ def read_ips(data):
         fmt, width, end = 'ips', 3, b'EOF'
     else:
         raise PatchFileError('not an IPS file: it starts with neither PATCH nor IPS32')
-    records, i = [], 5
+    records, i, written = [], 5, 0
     while True:
         if data[i:i + len(end)] == end:
             return PatchFile(fmt, [Patch('', True, records)])
@@ -71,10 +81,12 @@ def read_ips(data):
             count, value = int.from_bytes(data[i:i + 2], 'big'), data[i + 2]
             i += 3
             if count:
+                written = _count_written(written, count)       # before the run is made
                 records.append((offset, bytes([value]) * count))
         else:
             if i + size > len(data):
                 raise PatchFileError(f'a record at 0x{i:X} claims {size} bytes past the end of the file')
+            written = _count_written(written, size)
             records.append((offset, data[i:i + size]))
             i += size
 
@@ -140,7 +152,7 @@ def read_pchtxt(text):
     `@stop` ends. The last comment before a patch names it. A patch line is an offset of 8 hexadecimal digits, a
     space and a value; `@flag offset_shift` adds to every offset after it."""
     patches, notes, comments = [], [], []
-    build_id, shift, little, last, current = None, 0, False, '', None
+    build_id, shift, little, last, current, written = None, 0, False, '', None, 0
     for n, raw_line in enumerate(text.replace('\r\n', '\n').split('\n'), 1):
         line, comment = _uncomment(raw_line)
         stripped = line.strip()
@@ -165,6 +177,8 @@ def read_pchtxt(text):
                     shift = int(words[2], 0)
                 except ValueError:
                     raise PatchFileError(f'line {n}: offset_shift needs a number') from None
+                if not MIN_OFFSET <= shift <= MAX_OFFSET:
+                    raise PatchFileError(f'line {n}: offset_shift is out of range')
         elif lower.startswith('@little-endian'):
             little = True
         elif lower.startswith('@big-endian'):
@@ -180,7 +194,11 @@ def read_pchtxt(text):
             if current is None or len(parts[0]) != 8 or not _HEX.match(parts[0]) or value is None:
                 notes.append((n, raw_line.strip()))
                 continue
-            current.records.append((int(parts[0], 16) + shift, value))
+            at = int(parts[0], 16) + shift
+            if not MIN_OFFSET <= at <= MAX_OFFSET:
+                raise PatchFileError(f'line {n}: the offset is out of range')
+            written = _count_written(written, len(value))
+            current.records.append((at, value))
     return PatchFile('pchtxt', patches, build_id, notes, comments)
 
 

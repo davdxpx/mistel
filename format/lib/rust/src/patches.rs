@@ -7,6 +7,26 @@ use crate::schema::{py_split, py_strip};
 /// What a patch file's offsets count before the module's image: the NSO file's header.
 pub const NSO_HEADER: i128 = 0x100;
 
+/// The bytes all records of one patch file write together, a run counted at its length (spec, section 15).
+pub const MAX_WRITTEN: usize = 16 * 1024 * 1024;
+
+/// The smallest and the largest offset a record may have, `offset_shift` added: a signed 64-bit number.
+pub const MIN_OFFSET: i128 = -(1 << 63);
+pub const MAX_OFFSET: i128 = (1 << 63) - 1;
+
+fn in_range(n: i128) -> bool {
+    (MIN_OFFSET..=MAX_OFFSET).contains(&n)
+}
+
+/// Adds a record's bytes to the running total; past MAX_WRITTEN the file is not read.
+fn count_written(total: &mut usize, add: usize) -> Result<(), PatchFileError> {
+    *total += add;
+    if *total > MAX_WRITTEN {
+        return fail(format!("the records write more than {} bytes", MAX_WRITTEN));
+    }
+    Ok(())
+}
+
 /// A file that is not a patch file of one of these formats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchFileError(pub String);
@@ -64,6 +84,7 @@ pub fn read_ips(data: &[u8]) -> Result<PatchFile, PatchFileError> {
     };
     let be = |b: &[u8]| b.iter().fold(0usize, |acc, &x| acc << 8 | x as usize);
     let mut records = Vec::new();
+    let mut written = 0usize;
     let mut i = 5;
     loop {
         if data.get(i..i + end.len()) == Some(end) {
@@ -88,12 +109,15 @@ pub fn read_ips(data: &[u8]) -> Result<PatchFile, PatchFileError> {
             let (count, value) = (be(&data[i..i + 2]), data[i + 2]);
             i += 3;
             if count != 0 {
+                // counted before the run is made, so a file of runs cannot ask for more memory than the limit
+                count_written(&mut written, count)?;
                 records.push((offset as i128, vec![value; count]));
             }
         } else {
             if i + size > data.len() {
                 return fail(format!("a record at 0x{:X} claims {} bytes past the end of the file", i, size));
             }
+            count_written(&mut written, size)?;
             records.push((offset as i128, data[i..i + size].to_vec()));
             i += size;
         }
@@ -220,6 +244,10 @@ pub fn py_int0(text: &str) -> Option<i128> {
         return None;
     }
     let clean: String = digits.chars().filter(|&c| c != '_').collect();
+    // from_str_radix takes a sign of its own; Python does not after 0x ("0x-5" is no number)
+    if !clean.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
     let n = i128::from_str_radix(&clean, base).ok()?;
     Some(if neg { -n } else { n })
 }
@@ -232,6 +260,7 @@ pub fn read_pchtxt(text: &str) -> Result<PatchFile, PatchFileError> {
     let mut notes = Vec::new();
     let mut comments = Vec::new();
     let (mut build_id, mut shift, mut little, mut last) = (None, 0i128, false, String::new());
+    let mut written = 0usize;
     let text = text.replace("\r\n", "\n");
     for (k, raw_line) in text.split('\n').enumerate() {
         let n = k + 1;
@@ -260,7 +289,8 @@ pub fn read_pchtxt(text: &str) -> Result<PatchFile, PatchFileError> {
             let words = py_split(stripped);
             if words.len() >= 3 && words[1].to_lowercase() == "offset_shift" {
                 shift = match py_int0(words[2]) {
-                    Some(s) => s,
+                    Some(s) if in_range(s) => s,
+                    Some(_) => return fail(format!("line {}: offset_shift is out of range", n)),
                     None => return fail(format!("line {}: offset_shift needs a number", n)),
                 };
             }
@@ -280,7 +310,13 @@ pub fn read_pchtxt(text: &str) -> Result<PatchFile, PatchFileError> {
             let v = rest.filter(|r| !r.is_empty()).and_then(|r| value(r, little));
             match (patches.last_mut(), v) {
                 (Some(cur), Some(v)) if first.len() == 8 && is_hex(first) => {
-                    cur.records.push((i128::from_str_radix(first, 16).unwrap() + shift, v));
+                    // both are within 64 bits, so their sum fits; the sum itself must too
+                    let at = i128::from_str_radix(first, 16).unwrap() + shift;
+                    if !in_range(at) {
+                        return fail(format!("line {}: the offset is out of range", n));
+                    }
+                    count_written(&mut written, v.len())?;
+                    cur.records.push((at, v));
                 }
                 _ => notes.push((n, py_strip(raw_line).to_string())),
             }
@@ -335,16 +371,15 @@ fn bytes_text(n: i128) -> String {
 /// record inside the NSO header or past the image is left out, as loaders do.
 pub fn image_runs(patch: &Patch, size: usize) -> (Vec<(usize, Vec<u8>)>, Vec<String>) {
     let size = size as i128;
-    let mut written = std::collections::BTreeMap::new();
     let mut dropped = Vec::new();
+    // the part of each record inside the image, in file order: (start, end, its bytes)
+    let mut parts: Vec<(usize, usize, &[u8])> = Vec::new();
     for (offset, data) in &patch.records {
         let start = offset - NSO_HEADER;
         let len = data.len() as i128;
-        for (k, &b) in data.iter().enumerate() {
-            let at = start + k as i128;
-            if 0 <= at && at < size {
-                written.insert(at as usize, b);
-            }
+        let (lo, hi) = (start.max(0), (start + len).min(size));
+        if lo < hi {
+            parts.push((lo as usize, hi as usize, &data[(lo - start) as usize..(hi - start) as usize]));
         }
         if start < 0 {
             dropped.push(format!("{}: {} in the NSO header", hex(*offset), bytes_text(len.min(-start))));
@@ -357,12 +392,22 @@ pub fn image_runs(patch: &Patch, size: usize) -> (Vec<(usize, Vec<u8>)>, Vec<Str
             ));
         }
     }
-    let mut runs: Vec<(usize, Vec<u8>)> = Vec::new();
-    for (at, b) in written {
-        match runs.last_mut() {
-            Some((s, d)) if *s + d.len() == at => d.push(b),
-            _ => runs.push((at, vec![b])),
+    // the parts merged where they overlap or touch: one run each, filled by the parts in order (a later one wins),
+    // so memory follows the bytes written, not one map entry per byte
+    let mut bounds: Vec<(usize, usize)> = parts.iter().map(|p| (p.0, p.1)).collect();
+    bounds.sort_unstable();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in bounds {
+        match spans.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => spans.push((s, e)),
         }
+    }
+    let mut runs: Vec<(usize, Vec<u8>)> = spans.iter().map(|&(s, e)| (s, vec![0u8; e - s])).collect();
+    for (s, _, bytes) in parts {
+        let i = spans.partition_point(|sp| sp.0 <= s) - 1;
+        let at = s - spans[i].0;
+        runs[i].1[at..at + bytes.len()].copy_from_slice(bytes);
     }
     (runs, dropped)
 }

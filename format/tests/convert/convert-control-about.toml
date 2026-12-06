@@ -1,0 +1,16 @@
+about = "A control character in a line that is no cheat code: about holds it escaped, so the file reads."
+game = "0100000000ABC000"
+
+[[source]]
+build_id = "0123456789ABCDEF"
+version = "1.0.0"
+text = """
+[Cheats by Ann]
+Read me\u007F first
+
+[Heap]
+04100000 00000010 00000001
+"""
+
+[expect]
+file = "convert-control-about.mncf"
