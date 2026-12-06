@@ -9,9 +9,10 @@ Built with [Tauri 2](https://tauri.app): a Rust backend and the system's web vie
 | The window: own title bar with the Ctrl K search and the window buttons, the sidebar with every place, the status bar | Done |
 | Tabs for every open thing: cheat files, packs, port runs; reorder, close, reopen, restored on the next start | Done |
 | The components of the design system, with motion, and the command palette | Done |
+| The editor: every open `.mncf` file in its own tab, the cheat tree, Form and Source views of the same file kept in step, run modes, buttons, tags, values (only the numbers an `fmov` can hold), places per build, and a live check with the listing of the game's code where a dump is there | Done |
 | Library: the games in the folders you choose, the fit of each cheat per game version, where the cheats run; scan with progress, only changed files read again | Done |
 | Packs: what each pack holds and whether it checks out, copying its cheats to the places they run | Done |
-| Editor, Import and convert, Port, Release and sign, Test on a device, Muninn, Settings | Empty frames; each screen comes with its own area |
+| Import and convert, Port, Release and sign, Test on a device, Muninn, Settings | Empty frames; each screen comes with its own area |
 
 ## Folders
 
@@ -20,9 +21,10 @@ Built with [Tauri 2](https://tauri.app): a Rust backend and the system's web vie
 | `ui/src/lib/` | The state of the app: the workspace (screen, tabs), the tab kinds, the commands and their shortcuts, the fuzzy search, toasts, motion; `library/` the library both screens share |
 | `ui/src/components/` | The components of the design system: button, segment, row, table head, inspector section, fit grid, tag, field, select, check box, switch, toasts, command palette |
 | `ui/src/shell/` | The window around the screens: sidebar, title bar, tab strip, status bar |
+| `ui/src/editor/` | The editor tab: the open file's state (`doc.svelte.ts`), the tree, form, source and check views |
 | `ui/src/screens/` | One view per screen; `Gallery.svelte` shows every component in all its states (development builds only) |
 | `ui/src/styles/` | The design tokens and the fonts |
-| `src-tauri/` | The Tauri shell in Rust: the window and the commands the interface calls (`library.rs`: folders, scan, pack details, copies) |
+| `src-tauri/` | The Tauri shell in Rust: the window and the commands the interface calls; `editor.rs` reads, changes, checks and saves cheat files through the format library, `library.rs` lists folders, scans them, shows pack details and copies cheats |
 
 The work itself (port, release, keys, check, the library index) is the `mistel-core` crate in `core/`, beside `src-tauri/` in the same Cargo workspace ([core/README.md](core/README.md)).
 
@@ -58,7 +60,7 @@ Every change runs these, as the `app` job of the CI does on Windows and Linux:
 
 ```bash
 npm run check        # svelte-check, warnings count as errors
-npm test             # the workspace (tabs), the fuzzy search and the library's rows, tabs and filter
+npm test             # the workspace (tabs), the fuzzy search, the editor's file state and the library's rows, tabs and filter
 npm run build
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings

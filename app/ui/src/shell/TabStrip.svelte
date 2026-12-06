@@ -120,6 +120,11 @@
       </button>
     </div>
   {/each}
+  {#if workspace.activeTab}
+    {@const front = workspace.activeTab}
+    {@const Aside = tabType(front.kind)?.aside}
+    {#if Aside}<div class="aside"><Aside tab={front} /></div>{/if}
+  {/if}
 </div>
 
 <style>
@@ -143,4 +148,5 @@
   .tab.dirty .x :global(svg) { opacity: 0; }
   .tab.dirty .x:hover .dot { opacity: 0; }
   .tab.dirty .x:hover :global(svg) { opacity: 1; }
+  .aside { position: sticky; right: 0; margin-left: auto; display: flex; align-items: center; gap: 8px; padding: 0 16px; background: var(--wash); white-space: nowrap; }
 </style>
