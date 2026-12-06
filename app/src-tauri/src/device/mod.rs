@@ -230,6 +230,8 @@ pub struct Loaded {
     pub files: Vec<MncfFile>,
     /// When the file or pack was last changed, s since 1970.
     pub modified: i64,
+    /// Where it lies (and the file in the pack): two files of the same name are two sources on the device.
+    pub key: String,
 }
 
 pub fn load(r: &SourceRef) -> Result<Loaded, String> {
@@ -251,7 +253,15 @@ pub fn load(r: &SourceRef) -> Result<Loaded, String> {
         .is_some_and(|e| e.eq_ignore_ascii_case("mncp"));
     let mut l = load_bytes(&name, &data, is_pack, r.in_pack.as_deref())?;
     l.modified = modified;
+    l.key = key_of(&r.path.display().to_string(), r.in_pack.as_deref());
     Ok(l)
+}
+
+fn key_of(path: &str, in_pack: Option<&str>) -> String {
+    match in_pack {
+        Some(w) => format!("{path}#{w}"),
+        None => path.to_string(),
+    }
 }
 
 pub fn load_bytes(
@@ -260,6 +270,7 @@ pub fn load_bytes(
     is_pack: bool,
     in_pack: Option<&str>,
 ) -> Result<Loaded, String> {
+    let key = key_of(name, in_pack);
     let stem = Path::new(name)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -273,6 +284,7 @@ pub fn load_bytes(
             is_pack,
             files: vec![f],
             modified: 0,
+            key,
         });
     }
     let p = mncf::pack::read_pack(data, None)
@@ -308,6 +320,7 @@ pub fn load_bytes(
                 is_pack: false,
                 files,
                 modified: 0,
+                key,
             })
         }
         None => Ok(Loaded {
@@ -316,6 +329,7 @@ pub fn load_bytes(
             is_pack: true,
             files,
             modified: 0,
+            key,
         }),
     }
 }
@@ -635,7 +649,7 @@ pub fn state(adb: &dyn Adb, req: &StateRequest, loaded: &Loaded) -> Result<TestS
     let library = status
         .as_ref()
         .and_then(|s| s.library.iter().find(|r| r.title_id == game.id).cloned());
-    let source_id = peanuts::source_id(&loaded.stem);
+    let source_id = peanuts::source_id(&loaded.stem, &loaded.key);
     let pack_id = library
         .as_ref()
         .and_then(|r| r.pack.as_deref())
@@ -822,8 +836,17 @@ pub fn state(adb: &dyn Adb, req: &StateRequest, loaded: &Loaded) -> Result<TestS
 }
 
 /// Puts the source's files into the game's cheats folder on the device.
-pub fn push(adb: &dyn Adb, req: &StateRequest, loaded: &Loaded) -> Result<usize, String> {
+/// Puts the source's files into the game's cheats folder on the device. A copy there that is newer than the file (pushed
+/// from elsewhere since) is replaced only with `replace_newer`: else the answer starts with `newer:`. The copies it
+/// replaces stay beside the new ones as `.bak`.
+pub fn push(
+    adb: &dyn Adb,
+    req: &StateRequest,
+    loaded: &Loaded,
+    replace_newer: bool,
+) -> Result<usize, String> {
     let t = &req.target;
+    peanuts::check_package(&t.package)?;
     let games = games_of(&loaded.files);
     let game = req
         .game
@@ -839,8 +862,28 @@ pub fn push(adb: &dyn Adb, req: &StateRequest, loaded: &Loaded) -> Result<usize,
         return Err(format!("the source has no file for {game}"));
     }
     let made = make(&files)?;
-    let id = peanuts::source_id(&loaded.stem);
-    let folder = peanuts::read_folder(adb, &t.serial, &t.package, &game, &[])?;
+    let id = peanuts::source_id(&loaded.stem, &loaded.key);
+    let ours: Vec<String> = made
+        .iter()
+        .map(|m| format!("sources/{id}/{}.txt", m.build))
+        .collect();
+    let folder = peanuts::read_folder(adb, &t.serial, &t.package, &game, &ours)?;
+    let skew = t.clock_skew.unwrap_or(0);
+    if !replace_newer {
+        for m in &made {
+            let path = format!("sources/{id}/{}.txt", m.build);
+            let (Some(f), text) = (folder.file(&path), folder.texts.get(&path)) else {
+                continue;
+            };
+            let differs = text.is_none_or(|x| !peanuts::same_text(x, &m.text));
+            if differs && f.mtime - skew >= loaded.modified {
+                return Err(format!(
+                    "newer: the device has a newer copy of {} than {}",
+                    m.build, loaded.label
+                ));
+            }
+        }
+    }
     let before = folder
         .texts
         .get(&format!("sources/{id}/source.tsv"))
@@ -859,18 +902,10 @@ pub fn push(adb: &dyn Adb, req: &StateRequest, loaded: &Loaded) -> Result<usize,
         id: &id,
         name: &loaded.label,
     };
-    peanuts::push(
-        adb,
-        &to,
-        &out,
-        before.as_deref(),
-        now_ms() + t.clock_skew.unwrap_or(0) * 1000,
-    )?;
-    // read back: every file must be there with the text that was sent
-    let check: Vec<String> = made
-        .iter()
-        .map(|m| format!("sources/{id}/{}.txt", m.build))
-        .collect();
+    let state = peanuts::push(adb, &to, &out, before.as_deref(), now_ms() + skew * 1000)?;
+    // read back: every file must be there with the text that was sent, source.tsv too
+    let mut check = ours;
+    check.push(format!("sources/{id}/source.tsv"));
     let after = peanuts::read_folder(adb, &t.serial, &t.package, &game, &check)?;
     for m in &made {
         let p = format!("sources/{id}/{}.txt", m.build);
@@ -881,6 +916,13 @@ pub fn push(adb: &dyn Adb, req: &StateRequest, loaded: &Loaded) -> Result<usize,
         {
             return Err(format!("{} did not arrive whole: push again", m.build));
         }
+    }
+    if !after
+        .texts
+        .get(&format!("sources/{id}/source.tsv"))
+        .is_some_and(|x| peanuts::same_text(x, &state))
+    {
+        return Err("source.tsv did not arrive whole: push again".into());
     }
     Ok(made.len())
 }
@@ -896,8 +938,10 @@ pub struct Said {
     pub message: Option<String>,
     /// The command is not in this Peanuts build: `game` answers `bad_args` for an action it does not know.
     pub missing: bool,
-    /// A start: the copy of the save the game plays on, where the build plays on one.
+    /// A start: the save the game plays on, where the build plays on a copy.
     pub save_copy: Option<String>,
+    /// A start: the env file could not be put back yet; the next start of the game plays on the copy too until it is.
+    pub env_left: Option<String>,
 }
 
 fn said(a: peanuts::Answer, action: &str) -> Said {
@@ -912,20 +956,27 @@ fn said(a: peanuts::Answer, action: &str) -> Said {
         message: a.message,
         missing,
         save_copy: None,
+        env_left: None,
     }
 }
 
+/// A command's id, unique in this app's life: Peanuts' answer is found by it.
 fn token() -> String {
-    format!("mistel-{}", now_ms())
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("mistel-{}-{}-{n}", std::process::id(), now_ms())
 }
 
-fn sleep(d: Duration) {
+pub fn sleep(d: Duration) {
     std::thread::sleep(d)
 }
 
-/// Wakes the control door, so the app writes its status file (Peanuts writes it only after a command in its process).
-pub fn hello(adb: &dyn Adb, t: &Target) -> Result<Said, String> {
-    peanuts::command(
+/// Wakes the control door, so the app writes its status file (Peanuts writes it only after a command in its process),
+/// and puts back what an earlier start from Mistel left in an env file.
+pub fn hello(adb: &dyn Adb, t: &Target, journal: &save::Journal) -> Result<Said, String> {
+    peanuts::check_package(&t.package)?;
+    let back = save::recover_all(adb, t, journal);
+    let mut s = peanuts::command(
         adb,
         &t.serial,
         &t.package,
@@ -934,77 +985,167 @@ pub fn hello(adb: &dyn Adb, t: &Target) -> Result<Said, String> {
         Duration::from_secs(8),
         &sleep,
     )
-    .map(|a| said(a, "status"))
+    .map(|a| said(a, "status"))?;
+    s.env_left = back.err();
+    Ok(s)
 }
 
+/// How long a start from Mistel waits for the game to run before it puts the env file back: polls, one a second.
+pub const GRACE_POLLS: usize = 180;
+
 /// Starts the game as Home's Play does, or ends it as its panel's Stop does (unsaved progress is lost).
-pub fn run_game(adb: &dyn Adb, t: &Target, title: &str, start: bool) -> Result<Said, String> {
+///
+/// On the test build the game plays on a copy of its save ([`save`]). The env file that names the copy is put back
+/// only once the game is seen running, Peanuts refused the start, or [`GRACE_POLLS`] passed, also when the command
+/// itself timed out: a game that starts late must not find the player's own save named. What could not be put back is
+/// said in the answer and stays in the journal, which the next start or [`hello`] puts back.
+pub fn run_game(
+    adb: &dyn Adb,
+    t: &Target,
+    title: &str,
+    start: bool,
+    journal: &save::Journal,
+    wait: &dyn Fn(Duration),
+) -> Result<Said, String> {
+    peanuts::check_package(&t.package)?;
     peanuts::check_title(title)?;
     if !start {
         let args = [("cmd", "game"), ("do", "stop"), ("confirm", "true")];
-        return peanuts::command(
-            adb,
-            &t.serial,
-            &t.package,
-            &args,
-            &token(),
-            adb::LONG,
-            &sleep,
-        )
-        .map(|a| said(a, "stop"));
+        return peanuts::command(adb, &t.serial, &t.package, &args, &token(), adb::LONG, wait)
+            .map(|a| said(a, "stop"));
     }
-    let copy = if plays_on_copy(&t.package) {
-        Some(save::prepare(adb, t, title)?)
+    let prepared = if plays_on_copy(&t.package) {
+        Some(save::prepare(adb, t, title, journal)?)
     } else {
         None
     };
+    let id = token();
     let args = [("cmd", "play"), ("title_id", title)];
-    let answer = peanuts::command(
-        adb,
-        &t.serial,
-        &t.package,
-        &args,
-        &token(),
-        adb::LONG,
-        &sleep,
-    );
-    let Some(prepared) = copy else {
+    let answer = peanuts::command(adb, &t.serial, &t.package, &args, &id, adb::LONG, wait);
+    let Some(p) = prepared else {
         return answer.map(|a| said(a, "play"));
     };
-    // the game reads env-<title>.txt as it starts: once it runs, the file is put back as it was
-    if answer.as_ref().is_ok_and(|a| a.ok == Some(true)) {
-        for _ in 0..60 {
-            let st = peanuts::read_status(adb, &t.serial, &t.package)
-                .ok()
-                .flatten();
-            if st.is_some_and(|s| s.game.running && s.game.title_id.as_deref() == Some(title)) {
-                break;
+    if !p.made {
+        // the env file named a save already: it stays as it was, nothing to put back
+        let mut s = said(answer?, "play");
+        s.save_copy = Some(p.copy);
+        return Ok(s);
+    }
+    let refused = matches!(&answer, Ok(a) if a.ok == Some(false));
+    if !refused {
+        for _ in 0..GRACE_POLLS {
+            if let Ok(Some(st)) = peanuts::read_status(adb, &t.serial, &t.package) {
+                if st.game.running && st.game.title_id.as_deref() == Some(title) {
+                    break;
+                }
+                if st.results.iter().any(|a| {
+                    a.id.as_deref() == Some(id.as_str()) && !a.pending && a.ok == Some(false)
+                }) {
+                    break;
+                }
             }
-            sleep(Duration::from_secs(1));
+            wait(Duration::from_secs(1));
         }
     }
-    let back = save::put_back(adb, t, title, prepared.env_before.as_deref());
-    let mut s = said(answer?, "play");
-    back?;
-    s.save_copy = Some(prepared.copy);
-    Ok(s)
+    let back = save::put_back(adb, t, title, p.env_before.as_deref(), journal);
+    match (answer, back) {
+        (Ok(a), back) => {
+            let mut s = said(a, "play");
+            s.save_copy = Some(p.copy);
+            s.env_left = back.err().map(|e| {
+                format!("The env file could not be put back ({e}): the next start of this game plays on the copy too, until Mistel puts it back")
+            });
+            Ok(s)
+        }
+        (Err(e), Ok(())) => Err(e),
+        (Err(e), Err(b)) => Err(format!("{e}; and the env file could not be put back ({b}): the next start of this game plays on the copy too, until Mistel puts it back")),
+    }
 }
 
 /// The test build plays a game on the save `DM_SAVE` names in its `env-<title ID>.txt` (GameActivity's test save).
 pub fn plays_on_copy(package: &str) -> bool {
-    package == "dev.nxnative.android.test.peanuts"
+    package == adb::TEST_BUILD
 }
 
 /// A copy of the game's save for a start from Mistel: `files/saves-mistel/<title ID>` beside the app's `files/saves`,
-/// named in `files/env-<title ID>.txt` until the game runs. The player's save is not touched.
+/// named in `files/env-<title ID>.txt` until the game runs. The player's save is not touched. An env file that names a
+/// save already is left as it is, and the game plays on that one.
 pub mod save {
+    use std::path::PathBuf;
+
     use super::adb::{quote, Adb, LONG, SHORT};
     use super::{peanuts, Target};
 
     pub struct Prepared {
+        /// The save the game plays on.
         pub copy: String,
         /// The env file as it was, None where there was none.
         pub env_before: Option<String>,
+        /// Mistel wrote the env file (false: it named a save already, and stays as it was).
+        pub made: bool,
+    }
+
+    /// What Mistel has to put back, kept on this computer before the env file on the device changes, so that a crash
+    /// or a lost device in between does not leave the copy named for good: one file per device, build and game.
+    pub struct Journal(pub PathBuf);
+
+    impl Journal {
+        fn file(&self, t: &Target, title: &str) -> PathBuf {
+            let serial: String = t
+                .serial
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            self.0
+                .join(format!("env-{serial}-{}-{title}.txt", t.package))
+        }
+
+        /// Keeps the env file as it is now: `absent`, or `there` and its text.
+        pub fn keep(&self, t: &Target, title: &str, before: Option<&str>) -> Result<(), String> {
+            std::fs::create_dir_all(&self.0)
+                .map_err(|e| format!("{} cannot be made: {e}", self.0.display()))?;
+            let text = match before {
+                None => "absent\n".to_string(),
+                Some(b) => format!("there\n{b}"),
+            };
+            let f = self.file(t, title);
+            std::fs::write(&f, text).map_err(|e| format!("{} cannot be written: {e}", f.display()))
+        }
+
+        /// The env file to put back for this game, where one is kept.
+        pub fn kept(&self, t: &Target, title: &str) -> Option<Option<String>> {
+            let text = std::fs::read_to_string(self.file(t, title)).ok()?;
+            if text.starts_with("absent\n") {
+                Some(None)
+            } else {
+                text.strip_prefix("there\n").map(|b| Some(b.to_string()))
+            }
+        }
+
+        pub fn done(&self, t: &Target, title: &str) {
+            let _ = std::fs::remove_file(self.file(t, title));
+        }
+
+        /// The games of this device and build with something kept.
+        pub fn titles(&self, t: &Target) -> Vec<String> {
+            let serial: String = t
+                .serial
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            let lead = format!("env-{serial}-{}-", t.package);
+            let Ok(dir) = std::fs::read_dir(&self.0) else {
+                return Vec::new();
+            };
+            dir.filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .filter_map(|n| {
+                    n.strip_prefix(&lead)?
+                        .strip_suffix(".txt")
+                        .map(str::to_string)
+                })
+                .filter(|title| peanuts::check_title(title).is_ok())
+                .collect()
+        }
     }
 
     fn files(package: &str) -> String {
@@ -1015,12 +1156,21 @@ pub mod save {
         format!("{}/env-{title}.txt", files(package))
     }
 
-    /// The env file's text with `DM_SAVE` set to the copy, its other lines kept.
+    /// The save an env file's `DM_SAVE` line names, if it has one.
+    pub fn named_save(env: Option<&str>) -> Option<String> {
+        env?.lines()
+            .find_map(|l| l.trim().strip_prefix("DM_SAVE="))
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// The env file's text with `DM_SAVE` naming the copy, its other lines kept (it has no `DM_SAVE` line: one that
+    /// names a save is never replaced).
     pub fn with_copy(before: Option<&str>, copy: &str) -> String {
         let mut out: String = before
             .unwrap_or("")
             .lines()
-            .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("DM_SAVE="))
+            .filter(|l| !l.trim().is_empty())
             .map(|l| format!("{l}\n"))
             .collect();
         out.push_str(&format!("DM_SAVE={copy}\n"));
@@ -1028,7 +1178,7 @@ pub mod save {
     }
 
     /// Writes the env file (None: removes it), as the shell user first and as the app where that fails, until `check`
-    /// prints @@ok on the device.
+    /// prints @@ok on the device. The temporary file goes on every way out.
     fn write_env(
         adb: &dyn Adb,
         t: &Target,
@@ -1036,12 +1186,12 @@ pub mod save {
         text: Option<&str>,
         check: &str,
     ) -> Result<(), String> {
-        let tmp = match text {
+        let sent = match text {
             Some(body) => Some(peanuts::send(adb, &t.serial, body.as_bytes())?),
             None => None,
         };
-        let write = match &tmp {
-            Some(tmp) => format!("cp {tmp} {path}.mistel && mv {path}.mistel {path}"),
+        let write = match &sent {
+            Some(s) => format!("cp {} {path}.mistel && mv {path}.mistel {path}", s.path),
             None => format!("rm -f {path}"),
         };
         for as_app in [false, true] {
@@ -1055,24 +1205,54 @@ pub mod save {
             let _ = adb.run(&["-s", &t.serial, "exec-out", &wrap(&write)], None, LONG)?;
             let o = adb.run(&["-s", &t.serial, "exec-out", &wrap(check)], None, SHORT)?;
             if o.text().contains("@@ok") {
-                if let Some(tmp) = &tmp {
-                    peanuts::drop_tmp(adb, &t.serial, tmp);
-                }
                 return Ok(());
             }
         }
-        if let Some(tmp) = &tmp {
-            peanuts::drop_tmp(adb, &t.serial, tmp);
-        }
-        Err(format!(
-            "{path} could not be written: the game would play on the player's own save"
-        ))
+        Err(format!("{path} could not be written"))
     }
 
-    /// Copies the save and names the copy in the env file. Nothing starts when this fails.
-    pub fn prepare(adb: &dyn Adb, t: &Target, title: &str) -> Result<Prepared, String> {
+    fn read_env(adb: &dyn Adb, t: &Target, path: &str) -> Result<Option<String>, String> {
+        // as the app first: it reads both the files it made and the ones adb made
+        let read = format!(
+            "[ -f {path} ] && {{ echo @@there; cat {path} 2>/dev/null || echo @@unreadable; }}"
+        );
+        let as_app = format!("run-as {} sh -c {}", t.package, quote(&read));
+        let mut before = adb
+            .run(&["-s", &t.serial, "exec-out", &as_app], None, SHORT)?
+            .text();
+        if !before.starts_with("@@there") || before.contains("@@unreadable") {
+            before = adb
+                .run(&["-s", &t.serial, "exec-out", &read], None, SHORT)?
+                .text();
+        }
+        if before.contains("@@unreadable") {
+            return Err(format!(
+                "{path} cannot be read, so it could not be put back after the start"
+            ));
+        }
+        Ok(before.strip_prefix("@@there\n").map(str::to_string))
+    }
+
+    /// Copies the save and names the copy in the env file, after the journal keeps the env file as it was. An earlier
+    /// start's env file is put back first. Nothing starts when this fails.
+    pub fn prepare(
+        adb: &dyn Adb,
+        t: &Target,
+        title: &str,
+        journal: &Journal,
+    ) -> Result<Prepared, String> {
         peanuts::check_package(&t.package)?;
         peanuts::check_title(title)?;
+        recover(adb, t, title, journal)?;
+        let path = env_path(&t.package, title);
+        let env_before = read_env(adb, t, &path)?;
+        if let Some(named) = named_save(env_before.as_deref()) {
+            return Ok(Prepared {
+                copy: named,
+                env_before,
+                made: false,
+            });
+        }
         let f = files(&t.package);
         let copy = format!("{f}/saves-mistel/{title}");
         let script = format!(
@@ -1091,57 +1271,46 @@ pub mod save {
         if !o.text().contains("@@copied") {
             return Err(format!("the save could not be copied: {}", o.why()));
         }
-        let path = env_path(&t.package, title);
-        // as the app first: it reads both the files it made and the ones adb made
-        let read = format!(
-            "[ -f {path} ] && {{ echo @@there; cat {path} 2>/dev/null || echo @@unreadable; }}"
-        );
-        let mut before = adb
-            .run(
-                &[
-                    "-s",
-                    &t.serial,
-                    "exec-out",
-                    &format!("run-as {} sh -c {}", t.package, quote(&read)),
-                ],
-                None,
-                SHORT,
-            )?
-            .text();
-        if !before.starts_with("@@there") || before.contains("@@unreadable") {
-            before = adb
-                .run(&["-s", &t.serial, "exec-out", &read], None, SHORT)?
-                .text();
-        }
-        if before.contains("@@unreadable") {
-            return Err(format!(
-                "{path} cannot be read, so it could not be put back after the start"
-            ));
-        }
-        let env_before = before.strip_prefix("@@there\n").map(str::to_string);
+        journal.keep(t, title, env_before.as_deref())?;
         let check = format!(
             "grep -qx {} {path} && echo @@ok",
             quote(&format!("DM_SAVE={copy}"))
         );
-        write_env(
+        if let Err(e) = write_env(
             adb,
             t,
             &path,
             Some(&with_copy(env_before.as_deref(), &copy)),
             &check,
-        )?;
-        Ok(Prepared { copy, env_before })
+        ) {
+            // it may be written in part: put back what is kept, and keep it where even that fails
+            let back = put_back(adb, t, title, env_before.as_deref(), journal);
+            return Err(match back {
+                Ok(()) => format!(
+                    "{e}: the game would play on the player's own save, so it does not start"
+                ),
+                Err(b) => format!(
+                    "{e}, and it could not be put back ({b}): Mistel tries again at its next start"
+                ),
+            });
+        }
+        Ok(Prepared {
+            copy,
+            env_before,
+            made: true,
+        })
     }
 
-    /// Puts the env file back as it was before the start.
+    /// Puts the env file back as it was before the start; the journal forgets it once that is done.
     pub fn put_back(
         adb: &dyn Adb,
         t: &Target,
         title: &str,
         before: Option<&str>,
+        journal: &Journal,
     ) -> Result<(), String> {
         let path = env_path(&t.package, title);
-        match before {
+        let done = match before {
             None => write_env(
                 adb,
                 t,
@@ -1160,6 +1329,41 @@ pub mod save {
                 };
                 write_env(adb, t, &path, Some(text), &check)
             }
+        };
+        if done.is_ok() {
+            journal.done(t, title);
+        }
+        done
+    }
+
+    /// Puts back an env file a start from Mistel left (a crash, a lost device); Ok(false) when there was none.
+    pub fn recover(
+        adb: &dyn Adb,
+        t: &Target,
+        title: &str,
+        journal: &Journal,
+    ) -> Result<bool, String> {
+        match journal.kept(t, title) {
+            Some(before) => put_back(adb, t, title, before.as_deref(), journal).map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// [`recover`] for every game of this device and build.
+    pub fn recover_all(adb: &dyn Adb, t: &Target, journal: &Journal) -> Result<(), String> {
+        let mut left = Vec::new();
+        for title in journal.titles(t) {
+            if let Err(e) = recover(adb, t, &title, journal) {
+                left.push(format!("{title}: {e}"));
+            }
+        }
+        if left.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "env files Mistel could not put back yet: {}",
+                left.join("; ")
+            ))
         }
     }
 }

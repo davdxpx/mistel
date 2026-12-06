@@ -6,7 +6,7 @@ import type { CheatRow, Device, Discovery, LogLine, TestState } from './types';
 function device(over: Partial<Device> = {}): Device {
   return {
     serial: 'THOR0000TEST01', reach: 'ready', state: 'device', link: 'usb', maker: 'AYN', model: 'AYN Thor', android: '13',
-    peanuts: [{ package: 'dev.nxnative.android.test.peanuts', label: 'Peanuts Native test build', version: '0.1.11', debuggable: true }],
+    peanuts: [{ package: 'dev.nxnative.android.test.peanuts', label: 'Peanuts Native test build', version: '0.1.11', debuggable: true, usable: true }],
     clockSkew: 0, problem: null, ...over,
   };
 }
@@ -31,7 +31,7 @@ describe('gate', () => {
   });
 
   it('never offers a release build for files', () => {
-    const release = device({ peanuts: [{ package: 'dev.nxnative.android.peanuts', label: 'Peanuts Native', version: '0.1.11', debuggable: false }] });
+    const release = device({ peanuts: [{ package: 'dev.nxnative.android.peanuts', label: 'Peanuts Native', version: '0.1.11', debuggable: false, usable: false }] });
     const g = gate(disc([release]), null, null, true);
     expect(g?.kind).toBe('release-only');
   });

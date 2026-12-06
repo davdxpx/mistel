@@ -77,11 +77,16 @@ impl Adb for Program {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("adb could not start: {e}"))?;
-        if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
-            stdin
-                .write_all(data)
-                .map_err(|e| format!("adb took no input: {e}"))?;
-        }
+        // the input goes in beside the wait: a child that does not read it must not hold up the time limit
+        let mut writer = match (input, child.stdin.take()) {
+            (Some(data), Some(mut stdin)) => {
+                let data = data.to_vec();
+                Some(std::thread::spawn(move || {
+                    stdin.write_all(&data).map_err(|e| e.to_string())
+                }))
+            }
+            _ => None,
+        };
         let mut out = child.stdout.take().expect("piped");
         let mut err = child.stderr.take().expect("piped");
         let reader = std::thread::spawn(move || {
@@ -96,11 +101,21 @@ impl Adb for Program {
         });
         let end = Instant::now() + limit;
         let status = loop {
+            if writer.as_ref().is_some_and(|w| w.is_finished()) {
+                if let Some(Ok(Err(e))) = writer.take().map(|w| w.join()) {
+                    // the input did not go in whole (a broken pipe): what adb does with half of it is no answer
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("adb took no input: {e}"));
+                }
+            }
             match child.try_wait().map_err(|e| e.to_string())? {
                 Some(s) => break s,
                 None if Instant::now() >= end => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // a writer still blocked (a grandchild may hold the pipe) ends on its own once the pipe closes
+                    drop(writer.take());
                     return Err(format!(
                         "adb did not answer within {} s (adb {})",
                         limit.as_secs(),
@@ -110,6 +125,9 @@ impl Adb for Program {
                 None => std::thread::sleep(Duration::from_millis(15)),
             }
         };
+        if let Some(Ok(Err(e))) = writer.take().map(|w| w.join()) {
+            return Err(format!("adb took no input: {e}"));
+        }
         Ok(Out {
             ok: status.success(),
             stdout: reader.join().unwrap_or_default(),
@@ -309,8 +327,23 @@ pub struct Installed {
     /// "Peanuts Native test build" and the like.
     pub label: String,
     pub version: Option<String>,
-    /// A test or developer build: Mistel can put files into its folders (`run-as`). A release build cannot.
+    /// Its package says it is debuggable (`run-as` reaches its folders).
     pub debuggable: bool,
+    /// The Peanuts Native test or developer build, debuggable: the only builds Mistel sends anything to. The release
+    /// build and other builds on the device (a player's own) get nothing.
+    pub usable: bool,
+}
+
+/// The Peanuts Native test build, made for tests like these.
+pub const TEST_BUILD: &str = "dev.nxnative.android.test.peanuts";
+/// The Peanuts Native developer build.
+pub const DEV_BUILD: &str = "dev.nxnative.android.peanutsdev";
+/// The Peanuts Native release build: Mistel sends it nothing.
+pub const RELEASE_BUILD: &str = "dev.nxnative.android.peanuts";
+
+/// Whether Mistel may send commands and files to this package.
+pub fn allowed(package: &str) -> bool {
+    package == TEST_BUILD || package == DEV_BUILD
 }
 
 /// What a ready device tells of itself.
@@ -370,6 +403,7 @@ pub fn parse_about(text: &str) -> About {
                 label: l,
                 version: None,
                 debuggable: false,
+                usable: false,
             });
         } else if let Some(v) = line.strip_prefix("versionName=") {
             if let Some(c) = current.as_mut() {
@@ -380,6 +414,7 @@ pub fn parse_about(text: &str) -> About {
                 c.debuggable = f
                     .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
                     .any(|w| w == "DEBUGGABLE");
+                c.usable = c.debuggable && allowed(&c.package);
             }
         } else if let Some(v) = line.strip_prefix("maker=") {
             a.maker = some(v);
@@ -393,12 +428,8 @@ pub fn parse_about(text: &str) -> About {
     }
     a.peanuts.extend(current);
     // The test build first: it is the one made for this.
-    a.peanuts.sort_by_key(|p| {
-        (
-            !p.debuggable,
-            p.package != "dev.nxnative.android.test.peanuts",
-        )
-    });
+    a.peanuts
+        .sort_by_key(|p| (!p.usable, p.package != TEST_BUILD));
     a
 }
 
@@ -482,9 +513,9 @@ mod tests {
         // upstream's own test app is no Peanuts build; the test build comes first
         assert_eq!(a.peanuts.len(), 2);
         assert_eq!(a.peanuts[0].package, "dev.nxnative.android.test.peanuts");
-        assert!(a.peanuts[0].debuggable);
+        assert!(a.peanuts[0].debuggable && a.peanuts[0].usable);
         assert_eq!(a.peanuts[1].label, "Peanuts Native");
-        assert!(!a.peanuts[1].debuggable);
+        assert!(!a.peanuts[1].debuggable && !a.peanuts[1].usable);
         assert_eq!(a.peanuts[1].version.as_deref(), Some("0.1.11"));
         assert_eq!(
             label("dev.nxnative.android.manual.peanuts").as_deref(),

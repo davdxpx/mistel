@@ -7,7 +7,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
@@ -138,19 +138,40 @@ pub fn classify(raw: &str) -> Option<Line> {
     }
 }
 
+/// Hands every line of a log for the screen to `each`, until the log ends; then calls `ended`. A line is read as bytes
+/// and made text with the bytes that are no UTF-8 replaced, so one odd byte does not end the log.
+pub fn pump(mut r: impl BufRead, each: impl Fn(Line), ended: impl FnOnce()) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&buf);
+                if let Some(line) = classify(text.trim_end()) {
+                    each(line);
+                }
+            }
+        }
+    }
+    ended();
+}
+
 /// The running `adb logcat` of the screen, if any.
 #[derive(Default)]
-pub struct Stream(Mutex<Option<Child>>);
+pub struct Stream(Arc<Mutex<Option<Child>>>);
 
 impl Stream {
     /// Follows the device's log, starting with its last `back` lines, and hands every line for the screen to `each`
-    /// until [`Stream::stop`] or the device goes away. A stream that was running stops first.
+    /// until [`Stream::stop`] or the device goes away; then `ended` runs, and an adb that ended on its own is reaped. A
+    /// stream that was running stops first.
     pub fn start(
         &self,
         adb: &Program,
         serial: &str,
         back: u32,
         each: impl Fn(Line) + Send + 'static,
+        ended: impl FnOnce() + Send + 'static,
     ) -> Result<(), String> {
         self.stop();
         let back = back.to_string();
@@ -173,15 +194,23 @@ impl Stream {
             .spawn()
             .map_err(|e| format!("adb logcat could not start: {e}"))?;
         let out = child.stdout.take().expect("piped");
-        std::thread::spawn(move || {
-            for l in BufReader::new(out).lines() {
-                let Ok(l) = l else { break };
-                if let Some(line) = classify(l.trim_end()) {
-                    each(line);
-                }
-            }
-        });
+        let pid = child.id();
         *self.0.lock().unwrap() = Some(child);
+        let slot = self.0.clone();
+        std::thread::spawn(move || {
+            pump(BufReader::new(out), each, || {
+                // this stream's adb, if it is still the one in the slot (a new start may have taken its place)
+                let mut held = slot.lock().unwrap();
+                if held.as_ref().is_some_and(|c| c.id() == pid) {
+                    if let Some(mut c) = held.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+                drop(held);
+                ended();
+            });
+        });
         Ok(())
     }
 

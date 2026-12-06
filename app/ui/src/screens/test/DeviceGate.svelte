@@ -60,8 +60,8 @@
     <h2 class="h2">No Peanuts Native on {deviceName(gate.device)}</h2>
     <p class="note">Install a Peanuts Native test or developer build on the device: Mistel puts the cheats into its folders.</p>
   {:else if gate.kind === 'release-only'}
-    <h2 class="h2">{gate.app.label} {gate.app.version ?? ''} cannot take files from a computer</h2>
-    <p class="note">Android lets a computer write into an app's folders only in a test or developer build. Install the Peanuts Native test build beside it; your release build is left as it is.</p>
+    <h2 class="h2">{gate.app.label} {gate.app.version ?? ''} is not a build Mistel works with</h2>
+    <p class="note">Mistel sends commands and files only to the Peanuts Native test or developer build. Install the test build beside it; your other builds are left as they are.</p>
   {:else if gate.kind === 'no-source'}
     <h2 class="h2">Choose what to test</h2>
     <p class="note">Open a cheat file in the editor, or choose a cheat file or a pack.</p>

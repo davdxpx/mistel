@@ -141,31 +141,57 @@ async fn device_state(
 
 /// Puts the source into the game's cheats folder in Peanuts; the number of builds written.
 #[tauri::command]
-async fn device_push(adb: Option<PathBuf>, request: device::StateRequest) -> Result<usize, String> {
+async fn device_push(
+    adb: Option<PathBuf>,
+    request: device::StateRequest,
+    replace_newer: bool,
+) -> Result<usize, String> {
     blocking(move || {
         let loaded = device::load(&request.source)?;
-        device::push(&adb_program(adb)?, &request, &loaded)
+        device::push(&adb_program(adb)?, &request, &loaded, replace_newer)
     })
     .await
 }
 
+/// Where Mistel keeps the env files it has to put back on a device ([`device::save::Journal`]).
+fn journal(app: &AppHandle) -> Result<device::save::Journal, String> {
+    app.path()
+        .app_data_dir()
+        .map(|d| device::save::Journal(d.join("device")))
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn device_hello(
+    app: AppHandle,
     adb: Option<PathBuf>,
     target: device::Target,
 ) -> Result<device::Said, String> {
-    blocking(move || device::hello(&adb_program(adb)?, &target)).await
+    let journal = journal(&app)?;
+    blocking(move || device::hello(&adb_program(adb)?, &target, &journal)).await
 }
 
 /// Starts (`start`) or ends the game on the device.
 #[tauri::command]
 async fn device_game(
+    app: AppHandle,
     adb: Option<PathBuf>,
     target: device::Target,
     title: String,
     start: bool,
 ) -> Result<device::Said, String> {
-    blocking(move || device::run_game(&adb_program(adb)?, &target, &title, start)).await
+    let journal = journal(&app)?;
+    blocking(move || {
+        device::run_game(
+            &adb_program(adb)?,
+            &target,
+            &title,
+            start,
+            &journal,
+            &device::sleep,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -196,9 +222,18 @@ fn device_log_start(
     serial: String,
 ) -> Result<(), String> {
     let program = adb_program(adb)?;
-    stream.start(&program, &serial, 300, move |line| {
-        let _ = app.emit("device-log", line);
-    })
+    let ended = app.clone();
+    stream.start(
+        &program,
+        &serial,
+        300,
+        move |line| {
+            let _ = app.emit("device-log", line);
+        },
+        move || {
+            let _ = ended.emit("device-log-ended", ());
+        },
+    )
 }
 
 #[tauri::command]

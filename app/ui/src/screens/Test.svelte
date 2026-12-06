@@ -19,7 +19,7 @@
 
   const gate = $derived(device.gate);
   const ready = $derived(gate?.kind === 'ready');
-  const test = $derived(device.test);
+  const test = $derived(device.current);
   const head = $derived(test ? gameHead(test, device.fps) : null);
   const push = $derived(test ? pushLine(test) : null);
   const running = $derived(device.running);
@@ -107,6 +107,22 @@
     if (typeof p === 'string') device.chooseAdb(p);
   }
 
+  /** Pushes; a newer copy on the device is replaced only once the player says so (it stays beside as .bak). */
+  async function pushOrAsk(): Promise<void> {
+    const newer = test?.push.builds.some((b) => b.copy === 'newer') ?? false;
+    if (newer && !(await askReplace())) return;
+    const r = await device.push(newer);
+    if (r === 'newer' && (await askReplace())) await device.push(true);
+  }
+
+  async function askReplace(): Promise<boolean> {
+    const text = 'The device has a newer copy of these cheats than your file: it was pushed from another file or computer since. Replace it? The copy on the device is kept beside the new one as .bak.';
+    if (!inTauri) return confirm(text);
+    const { message } = await import('@tauri-apps/plugin-dialog');
+    const r = await message(text, { title: 'Replace the newer copy', kind: 'warning', buttons: { ok: 'Replace', cancel: 'Cancel' } });
+    return r === 'Replace' || r === 'Ok' || r === 'Yes';
+  }
+
   async function startStop(): Promise<void> {
     if (running && inTauri) {
       const { message } = await import('@tauri-apps/plugin-dialog');
@@ -135,7 +151,7 @@
   $effect(() =>
     commands.add(
       { id: 'device.run', label: running ? 'Stop the game on the device' : 'Start the game on the device', keys: 'F5', when: () => ready && device.test !== null && blocked === null && device.busy === null, run: () => void startStop() },
-      { id: 'device.push', label: 'Push to the device', keys: 'F6', when: () => ready && device.busy === null, run: () => void device.push() },
+      { id: 'device.push', label: 'Push to the device', keys: 'F6', when: () => ready && device.busy === null, run: () => void pushOrAsk() },
       { id: 'device.connect', label: 'Connect a device over the network', run: () => (device.connectOpen = !device.connectOpen) },
       { id: 'device.source', label: 'Choose a cheat file or pack to test', run: () => void chooseSource() },
     ),
@@ -175,7 +191,7 @@
           <Select bind:value={gamePick} options={test.file.games.map((g) => ({ value: g.id, label: g.name ?? g.id }))} />
         {/if}
         {#if push}<span class="st {push.tone}">{push.text}</span>{/if}
-        <Button variant="pri" keys="F6" class="push" disabled={device.busy !== null} onclick={() => void device.push()}>{device.busy === 'push' ? 'Pushing' : 'Push to the device'}</Button>
+        <Button variant="pri" keys="F6" class="push" disabled={device.busy !== null} onclick={() => void pushOrAsk()}>{device.busy === 'push' ? 'Pushing' : 'Push to the device'}</Button>
       </div>
       {#if device.error}<p class="note warn">{device.error}</p>{/if}
       {#if blocked}<p class="note">{blocked}</p>{/if}

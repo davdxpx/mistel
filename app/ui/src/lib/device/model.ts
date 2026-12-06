@@ -17,10 +17,10 @@ export function pickDevice(d: Discovery | null, serial: string | null): Device |
   return d.devices.find((x) => x.serial === serial) ?? d.devices.find((x) => x.reach === 'ready') ?? d.devices[0] ?? null;
 }
 
-/** The Peanuts build: the chosen one where Mistel can write into it, else the first such (the test build first). */
+/** The Peanuts build: the chosen one where Mistel may use it (the test or developer build), else the first such. */
 export function pickApp(device: Device | null, pkg: string | null): Installed | null {
   if (!device) return null;
-  const usable = device.peanuts.filter((p) => p.debuggable);
+  const usable = device.peanuts.filter((p) => p.usable);
   return usable.find((p) => p.package === pkg) ?? usable[0] ?? null;
 }
 

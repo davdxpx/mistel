@@ -26,11 +26,17 @@ fn plain(s: &str, extra: &[char]) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
 }
 
+/// Only the Peanuts Native test and developer builds get commands, `run-as` and files; the release build and every
+/// other build get nothing, whatever a caller asks.
 pub fn check_package(p: &str) -> Result<(), String> {
-    if plain(p, &['.', '_']) && !p.starts_with('.') {
+    if super::adb::allowed(p) {
         Ok(())
+    } else if p == super::adb::RELEASE_BUILD {
+        Err("Mistel sends nothing to the release build of Peanuts Native".into())
     } else {
-        Err(format!("{p:?} is no package name"))
+        Err(format!(
+            "{p:?} is not the Peanuts Native test or developer build"
+        ))
     }
 }
 
@@ -42,8 +48,13 @@ pub fn check_title(t: &str) -> Result<(), String> {
     }
 }
 
-/// A source folder's name as Peanuts makes them: letters, digits, '.', '-' and '_', not starting with '.'.
-pub fn source_id(stem: &str) -> String {
+/// A source folder's name as Peanuts makes them (letters, digits, '.', '-' and '_', not starting with '.'): the file's
+/// name and six digits of the SHA-256 of `key`, where it lies, so `a/x.mncf` and `b/x.mncf` are two sources.
+pub fn source_id(stem: &str, key: &str) -> String {
+    format!("{}-{}", name_id(stem), &sha256_hex(key.as_bytes())[..6])
+}
+
+fn name_id(stem: &str) -> String {
     let mut id: String = stem
         .chars()
         .map(|c| {
@@ -502,42 +513,68 @@ pub fn same_text(a: &str, b: &str) -> bool {
 
 // ---- writing ----
 
-/// Puts bytes into a new file in the shell's own temporary folder and checks them there by SHA-256; returns its path.
+/// A file in the shell's own temporary folder, removed from the device when this goes, on every way out.
+pub struct Sent<'a> {
+    adb: &'a dyn Adb,
+    serial: &'a str,
+    pub path: String,
+}
+
+impl Drop for Sent<'_> {
+    fn drop(&mut self) {
+        let _ = self.adb.run(
+            &[
+                "-s",
+                self.serial,
+                "exec-out",
+                &format!("rm -f {}", self.path),
+            ],
+            None,
+            SHORT,
+        );
+    }
+}
+
+/// Puts bytes into a new file in the shell's own temporary folder and checks them there by SHA-256.
 ///
 /// `adb exec-in` with one plain command, because `adb shell` loses the last bytes of its input on Windows (seen with an
 /// AYN Thor: 54,256 of 54,272 bytes arrived), and a longer command after `exec-in` may be cut off when adb closes.
-pub fn send(adb: &dyn Adb, serial: &str, data: &[u8]) -> Result<String, String> {
+pub fn send<'a>(adb: &'a dyn Adb, serial: &'a str, data: &[u8]) -> Result<Sent<'a>, String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = format!("/data/local/tmp/mistel-{}-{n}", std::process::id());
-    adb.run(
-        &["-s", serial, "exec-in", &format!("cat > {tmp}")],
+    let sent = Sent {
+        adb,
+        serial,
+        path: format!("/data/local/tmp/mistel-{}-{n}", std::process::id()),
+    };
+    let o = adb.run(
+        &["-s", serial, "exec-in", &format!("cat > {}", sent.path)],
         Some(data),
         LONG,
     )?;
+    if !o.ok {
+        return Err(format!("the file was not sent: {}", o.why()));
+    }
     let o = adb.run(
-        &["-s", serial, "exec-out", &format!("sha256sum {tmp}")],
+        &[
+            "-s",
+            serial,
+            "exec-out",
+            &format!("sha256sum {}", sent.path),
+        ],
         None,
         SHORT,
     )?;
     if o.text().split_whitespace().next() == Some(sha256_hex(data).as_str()) {
-        Ok(tmp)
+        Ok(sent)
     } else {
-        drop_tmp(adb, serial, &tmp);
         Err("the file did not arrive whole on the device".into())
     }
 }
 
-pub fn drop_tmp(adb: &dyn Adb, serial: &str, tmp: &str) {
-    let _ = adb.run(
-        &["-s", serial, "exec-out", &format!("rm -f {tmp}")],
-        None,
-        SHORT,
-    );
-}
-
 /// Writes one file into the app's storage: sent and checked ([`send`]), then copied in as the app (`run-as`) and
-/// renamed over the old one, so a reader never sees half a file.
+/// renamed over the old one, so a reader never sees half a file. With `keep_old`, a file that is there and differs is
+/// kept beside it as `<name>.bak` (Peanuts reads only `<build ID>.txt`).
 pub fn write_file(
     adb: &dyn Adb,
     serial: &str,
@@ -545,6 +582,7 @@ pub fn write_file(
     dir: &str,
     name: &str,
     data: &[u8],
+    keep_old: bool,
 ) -> Result<(), String> {
     check_package(package)?;
     if !dir
@@ -554,12 +592,16 @@ pub fn write_file(
     {
         return Err(format!("{dir}/{name} is no path Mistel writes"));
     }
-    let tmp = send(adb, serial, data).map_err(|e| format!("{name} was not written: {e}"))?;
-    let script = format!("mkdir -p {dir} && cp {tmp} {dir}/{name}.mistel && mv {dir}/{name}.mistel {dir}/{name} && echo @@written");
+    let sent = send(adb, serial, data).map_err(|e| format!("{name} was not written: {e}"))?;
+    let tmp = &sent.path;
+    let keep = if keep_old {
+        format!("if [ -f {dir}/{name} ] && ! cmp -s {tmp} {dir}/{name}; then cp {dir}/{name} {dir}/{name}.bak; fi && ")
+    } else {
+        String::new()
+    };
+    let script = format!("mkdir -p {dir} && {keep}cp {tmp} {dir}/{name}.mistel && mv {dir}/{name}.mistel {dir}/{name} && echo @@written");
     let line = format!("run-as {package} sh -c {}", quote(&script));
-    let o = adb.run(&["-s", serial, "exec-out", &line], None, LONG);
-    drop_tmp(adb, serial, &tmp);
-    let o: Out = o?;
+    let o: Out = adb.run(&["-s", serial, "exec-out", &line], None, LONG)?;
     if o.ok && o.text().contains("@@written") {
         Ok(())
     } else {
@@ -584,16 +626,16 @@ pub struct PushTo<'a> {
     pub name: &'a str,
 }
 
-/// Puts Mistel's source into the game's cheats folder: each build's file, then `source.tsv`, which makes it a source. A
-/// source that is there already keeps when it was added (Peanuts merges the sources in that order) and whether the
-/// player switched it off.
+/// Puts Mistel's source into the game's cheats folder: each build's file (the one it replaces kept as `.bak`), then
+/// `source.tsv`, which makes it a source. A source that is there already keeps when it was added (Peanuts merges the
+/// sources in that order) and whether the player switched it off. Returns the `source.tsv` it wrote.
 pub fn push(
     adb: &dyn Adb,
     to: &PushTo,
     files: &[PushFile],
     state_before: Option<&str>,
     now_ms: i64,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let PushTo {
         serial,
         package,
@@ -615,6 +657,7 @@ pub fn push(
             &dir,
             &format!("{}.txt", f.build.to_uppercase()),
             f.text.replace("\r\n", "\n").as_bytes(),
+            true,
         )?;
     }
     let mut st = state_before.map(parse_state).unwrap_or_default();
@@ -623,14 +666,17 @@ pub fn push(
     st.entry("added".into())
         .or_insert_with(|| now_ms.to_string());
     st.entry("enabled".into()).or_insert_with(|| "1".into());
+    let text = write_state(&st);
     write_file(
         adb,
         serial,
         package,
         &dir,
         "source.tsv",
-        write_state(&st).as_bytes(),
-    )
+        text.as_bytes(),
+        false,
+    )?;
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -750,8 +796,15 @@ mod tests {
         assert!(check_package("dev.x; reboot").is_err());
         assert!(check_title("0100000000ABC000").is_ok());
         assert!(check_title("../../etc/passwd").is_err());
-        assert_eq!(source_id("Lumen Drift (v5)"), "mistel-Lumen-Drift--v5-");
-        assert_eq!(source_id("..hidden"), "mistel-hidden");
+        assert_eq!(
+            source_id("Lumen Drift (v5)", "lumen-drift.mncf"),
+            "mistel-Lumen-Drift--v5--be365f"
+        );
+        assert_eq!(
+            source_id("..hidden", "lumen-drift.mncf"),
+            "mistel-hidden-be365f"
+        );
+        assert_ne!(source_id("x", "one/x.mncf"), source_id("x", "two/x.mncf"));
     }
 
     const LISTING: &str = "@@now 1765000200\n\
@@ -815,14 +868,15 @@ mod tests {
         let call = &fake.calls.lock().unwrap()[0].0;
         assert!(call.starts_with("-s T1 exec-out run-as dev.nxnative.android.test.peanuts sh -c 'cd files/cheats/0100000000ABC000"));
         assert!(call.contains("sources/*/source.tsv 1122334455667788.txt;"));
+        // a developer build installed without its debuggable flag
         let refused = Fake::new(vec![(
             vec!["run-as"],
-            "run-as: package not debuggable: dev.nxnative.android.peanuts\n",
+            "run-as: package not debuggable: dev.nxnative.android.peanutsdev\n",
         )]);
         assert!(read_folder(
             &refused,
             "T1",
-            "dev.nxnative.android.peanuts",
+            "dev.nxnative.android.peanutsdev",
             "0100000000ABC000",
             &[]
         )
@@ -922,7 +976,12 @@ mod tests {
         }];
         assert!(push(
             &fake,
-            &to("p.q", "0100000000ABC000", "../evil", "n"),
+            &to(
+                "dev.nxnative.android.test.peanuts",
+                "0100000000ABC000",
+                "../evil",
+                "n"
+            ),
             &f,
             None,
             0
@@ -930,7 +989,12 @@ mod tests {
         .is_err());
         assert!(push(
             &fake,
-            &to("p.q", "0100000000ABC000", "mistel-x", "n"),
+            &to(
+                "dev.nxnative.android.test.peanuts",
+                "0100000000ABC000",
+                "mistel-x",
+                "n"
+            ),
             &[],
             None,
             0
@@ -942,7 +1006,12 @@ mod tests {
         }];
         assert!(push(
             &fake,
-            &to("p.q", "0100000000ABC000", "mistel-x", "n"),
+            &to(
+                "dev.nxnative.android.test.peanuts",
+                "0100000000ABC000",
+                "mistel-x",
+                "n"
+            ),
             &bad,
             None,
             0
@@ -958,7 +1027,12 @@ mod tests {
         ]);
         let e = push(
             &refused,
-            &to("p.q", "0100000000ABC000", "mistel-x", "n"),
+            &to(
+                "dev.nxnative.android.test.peanuts",
+                "0100000000ABC000",
+                "mistel-x",
+                "n",
+            ),
             &f,
             None,
             0,
@@ -973,7 +1047,12 @@ mod tests {
         ]);
         let e = push(
             &cut,
-            &to("p.q", "0100000000ABC000", "mistel-x", "n"),
+            &to(
+                "dev.nxnative.android.test.peanuts",
+                "0100000000ABC000",
+                "mistel-x",
+                "n",
+            ),
             &f,
             None,
             0,

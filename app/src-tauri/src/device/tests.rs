@@ -100,6 +100,17 @@ fn request() -> StateRequest {
     }
 }
 
+/// A journal folder of its own for each test (the tests run side by side).
+fn journal() -> save::Journal {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    save::Journal(
+        std::env::temp_dir().join(format!("mistel-device-test-{}-{n}", std::process::id())),
+    )
+}
+
+fn no_wait(_: Duration) {}
+
 fn made_102() -> Made {
     let l = loaded();
     make(&[&l.files[0]])
@@ -150,13 +161,13 @@ fn listing(ours: &str, ours_mtime: i64) -> String {
 ./{B102}.enabled|20|1765000150\n\
 ./sources/Community/source.tsv|50|1764000000\n\
 ./sources/Community/{B102}.txt|90|1764000000\n\
-./sources/mistel-lumen-drift/source.tsv|60|{ours_mtime}\n\
-./sources/mistel-lumen-drift/{B102}.txt|{}|{ours_mtime}\n\
+./sources/mistel-lumen-drift-be365f/source.tsv|60|{ours_mtime}\n\
+./sources/mistel-lumen-drift-be365f/{B102}.txt|{}|{ours_mtime}\n\
 @@file {B102}.enabled\nCoins never run out\n\n@@end\n\
 @@file sources/Community/source.tsv\nname\tCommunity\nadded\t1764000000000\nenabled\t1\n\n@@end\n\
-@@file sources/mistel-lumen-drift/source.tsv\nname\tlumen-drift.mncf\nfrom\tfile\nadded\t1765000000000\nenabled\t1\n\n@@end\n\
+@@file sources/mistel-lumen-drift-be365f/source.tsv\nname\tlumen-drift.mncf\nfrom\tfile\nadded\t1765000000000\nenabled\t1\n\n@@end\n\
 @@file {B102}.txt\n{merged}\n@@end\n\
-@@file sources/mistel-lumen-drift/{B102}.txt\n{ours}\n@@end\n",
+@@file sources/mistel-lumen-drift-be365f/{B102}.txt\n{ours}\n@@end\n",
         ours.len()
     )
 }
@@ -233,7 +244,7 @@ fn the_state_reads_the_device_as_peanuts_has_it() {
     // the listing named the merged file and Mistel's own files
     let lines = fake.lines();
     let last = lines.iter().rev().find(|l| l.contains("run-as")).unwrap();
-    assert!(last.contains(&format!("sources/mistel-lumen-drift/A1B2C3D4E5F60718.txt sources/mistel-lumen-drift/{B102}.txt {B102}.txt")));
+    assert!(last.contains(&format!("sources/mistel-lumen-drift-be365f/A1B2C3D4E5F60718.txt sources/mistel-lumen-drift-be365f/{B102}.txt {B102}.txt")));
 }
 
 #[test]
@@ -270,7 +281,7 @@ fn the_copy_is_known_before_the_game_ever_started() {
     // no pack, no start yet: the version is not known, Mistel's own copy still is
     let m = made_102();
     let listing = format!(
-        "@@now 1765000200\n./sources/mistel-lumen-drift/{B102}.txt|1|1764000000\n@@file sources/mistel-lumen-drift/{B102}.txt\n{}\n@@end\n",
+        "@@now 1765000200\n./sources/mistel-lumen-drift-be365f/{B102}.txt|1|1764000000\n@@file sources/mistel-lumen-drift-be365f/{B102}.txt\n{}\n@@end\n",
         m.text
     );
     let fake = Fake::new(vec![(vec!["status.json"], ""), (vec!["run-as"], &listing)]);
@@ -298,16 +309,16 @@ fn without_a_pack_the_last_start_names_the_build() {
 }
 
 #[test]
-fn a_release_build_shows_why() {
+fn a_build_that_is_not_debuggable_shows_why() {
     let fake = Fake::new(vec![
         (vec!["status.json"], ""),
         (
             vec!["run-as"],
-            "run-as: package not debuggable: dev.nxnative.android.peanuts\n",
+            "run-as: package not debuggable: dev.nxnative.android.peanutsdev\n",
         ),
     ]);
     let mut r = request();
-    r.target.package = "dev.nxnative.android.peanuts".into();
+    r.target.package = "dev.nxnative.android.peanutsdev".into();
     let s = state(&fake, &r, &loaded()).unwrap();
     assert!(s.problem.unwrap().contains("not debuggable"));
     assert!(s.build.is_none());
@@ -321,26 +332,28 @@ fn push_writes_and_reads_back() {
     let mut back = String::from("@@now 1765000200\n");
     for m in &made {
         back.push_str(&format!(
-            "./sources/mistel-lumen-drift/{}.txt|1|1765000200\n",
+            "./sources/mistel-lumen-drift-be365f/{}.txt|1|1765000200\n",
             m.build
         ));
     }
     for m in &made {
         back.push_str(&format!(
-            "@@file sources/mistel-lumen-drift/{}.txt\n{}\n@@end\n",
+            "@@file sources/mistel-lumen-drift-be365f/{}.txt\n{}\n@@end\n",
             m.build, m.text
         ));
     }
+    // source.tsv reads back as it was written last
+    back.push_str("./sources/mistel-lumen-drift-be365f/source.tsv|1|1765000200\n@@file sources/mistel-lumen-drift-be365f/source.tsv\n{last_input}\n@@end\n");
     let fake = Fake::device(vec![
-        (vec!["run-as", "mistel-lumen-drift/"], &back),
+        (vec!["run-as", "mistel-lumen-drift-be365f/"], &back),
         (vec!["run-as"], "@@now 1\n"),
     ]);
-    assert_eq!(push(&fake, &request(), &l).unwrap(), 2);
+    assert_eq!(push(&fake, &request(), &l, false).unwrap(), 2);
     let lines = fake.lines();
     assert_eq!(lines.iter().filter(|x| x.contains("exec-in")).count(), 3);
     assert!(lines
         .iter()
-        .any(|x| x.contains("sources/mistel-lumen-drift/A1B2C3D4E5F60718.txt.mistel")));
+        .any(|x| x.contains("sources/mistel-lumen-drift-be365f/A1B2C3D4E5F60718.txt.mistel")));
     let st = fake.inputs()[2].clone();
     assert!(
         st.starts_with("name\tlumen-drift.mncf\nfrom\tfile\nadded\t")
@@ -350,7 +363,7 @@ fn push_writes_and_reads_back() {
 
     // a file that did not arrive whole is an error
     let short = Fake::device(vec![(vec!["run-as"], "@@now 1\n")]);
-    assert!(push(&short, &request(), &l)
+    assert!(push(&short, &request(), &l, false)
         .unwrap_err()
         .contains("did not arrive whole"));
 }
@@ -536,7 +549,7 @@ fn save_device(env: &str) -> Fake {
 #[test]
 fn a_start_from_mistel_plays_on_a_copy_of_the_save() {
     let fake = save_device("");
-    let s = run_game(&fake, &target(), TITLE, true).unwrap();
+    let s = run_game(&fake, &target(), TITLE, true, &journal(), &no_wait).unwrap();
     assert!(s.ok);
     let copy = format!("{EXT}/saves-mistel/{TITLE}");
     assert_eq!(s.save_copy.as_deref(), Some(copy.as_str()));
@@ -557,30 +570,37 @@ fn a_start_from_mistel_plays_on_a_copy_of_the_save() {
 
 #[test]
 fn an_env_file_keeps_its_other_lines_and_comes_back() {
-    let fake = save_device("@@there\nDM_VK_PACE_LOG=2000\nDM_SAVE=/elsewhere\n");
-    let p = save::prepare(&fake, &target(), TITLE).unwrap();
-    assert_eq!(
-        p.env_before.as_deref(),
-        Some("DM_VK_PACE_LOG=2000\nDM_SAVE=/elsewhere\n")
-    );
+    let fake = save_device("@@there\nDM_VK_PACE_LOG=2000\n");
+    let j = journal();
+    let p = save::prepare(&fake, &target(), TITLE, &j).unwrap();
+    assert!(p.made);
+    assert_eq!(p.env_before.as_deref(), Some("DM_VK_PACE_LOG=2000\n"));
     assert_eq!(
         fake.inputs()[0],
         format!("DM_VK_PACE_LOG=2000\nDM_SAVE={EXT}/saves-mistel/{TITLE}\n")
     );
-    save::put_back(&fake, &target(), TITLE, p.env_before.as_deref()).unwrap();
+    // kept on this computer until it is put back
     assert_eq!(
-        fake.inputs().last().unwrap(),
-        "DM_VK_PACE_LOG=2000\nDM_SAVE=/elsewhere\n"
+        j.kept(&target(), TITLE),
+        Some(Some("DM_VK_PACE_LOG=2000\n".to_string()))
     );
+    save::put_back(&fake, &target(), TITLE, p.env_before.as_deref(), &j).unwrap();
+    assert_eq!(fake.inputs().last().unwrap(), "DM_VK_PACE_LOG=2000\n");
+    assert!(j.kept(&target(), TITLE).is_none());
 }
 
 #[test]
 fn no_start_without_the_copy() {
     // the copy fails: nothing is written and nothing starts
-    let fake = Fake::new(vec![(vec!["cp -r"], "cp: No space left on device\n")]);
-    assert!(run_game(&fake, &target(), TITLE, true)
-        .unwrap_err()
-        .contains("could not be copied"));
+    let fake = Fake::new(vec![
+        (vec!["@@there"], ""),
+        (vec!["cp -r"], "cp: No space left on device\n"),
+    ]);
+    assert!(
+        run_game(&fake, &target(), TITLE, true, &journal(), &no_wait)
+            .unwrap_err()
+            .contains("could not be copied")
+    );
     assert!(!fake
         .lines()
         .iter()
@@ -593,24 +613,32 @@ fn no_start_without_the_copy() {
         (vec!["sha256sum"], "{sha256}  x\n"),
         (vec!["&& mv "], ""),
         (vec!["rm -f "], ""),
+        (vec!["[ ! -e"], "@@ok\n"),
         (vec!["echo @@ok"], ""),
     ]);
-    assert!(run_game(&fake, &target(), TITLE, true)
-        .unwrap_err()
-        .contains("own save"));
+    assert!(
+        run_game(&fake, &target(), TITLE, true, &journal(), &no_wait)
+            .unwrap_err()
+            .contains("own save")
+    );
     assert!(!fake.lines().iter().any(|l| l.contains("am start")));
     // an env file that cannot be read is not overwritten
     let fake = Fake::new(vec![
         (vec!["cp -r"], "@@copied\n"),
         (vec!["@@there"], "@@there\n@@unreadable\n"),
     ]);
-    assert!(save::prepare(&fake, &target(), TITLE).is_err());
+    assert!(save::prepare(&fake, &target(), TITLE, &journal()).is_err());
     assert!(!fake.lines().iter().any(|l| l.contains("exec-in")));
     // another build than the test build starts on its own save, as Peanuts does
     let mut dev = target();
     dev.package = "dev.nxnative.android.peanutsdev".into();
     let fake = save_device("");
-    assert_eq!(run_game(&fake, &dev, TITLE, true).unwrap().save_copy, None);
+    assert_eq!(
+        run_game(&fake, &dev, TITLE, true, &journal(), &no_wait)
+            .unwrap()
+            .save_copy,
+        None
+    );
     assert!(!fake.lines().iter().any(|l| l.contains("cp -r")));
 }
 
@@ -628,6 +656,7 @@ fn probe_a_real_device() {
     };
     let program = adb::Program(PathBuf::from(env("ADB")));
     let out = PathBuf::from(env("OUT"));
+    let probe_journal = save::Journal(out.join("journal"));
     let mut report = String::new();
     let say = |r: &mut String, s: String| {
         println!("{s}");
@@ -652,7 +681,10 @@ fn probe_a_real_device() {
         package: env("PKG"),
         clock_skew: dev.clock_skew,
     };
-    say(&mut report, format!("hello: {:?}", hello(&program, &t)));
+    say(
+        &mut report,
+        format!("hello: {:?}", hello(&program, &t, &probe_journal)),
+    );
     let req = StateRequest {
         target: t.clone(),
         source: SourceRef {
@@ -686,7 +718,7 @@ fn probe_a_real_device() {
     show(&mut report, &before, "before");
     say(
         &mut report,
-        format!("push: {:?}", push(&program, &req, &loaded)),
+        format!("push: {:?}", push(&program, &req, &loaded, false)),
     );
     let after = state(&program, &req, &loaded).unwrap();
     show(&mut report, &after, "after push");
@@ -697,12 +729,16 @@ fn probe_a_real_device() {
         let stream = log::Stream::default();
         let keep = lines.clone();
         stream
-            .start(&program, &t.serial, 1, move |l| {
-                keep.lock().unwrap().push(l)
-            })
+            .start(
+                &program,
+                &t.serial,
+                1,
+                move |l| keep.lock().unwrap().push(l),
+                || {},
+            )
             .unwrap();
         let title = before.file.game_id.clone();
-        let started = run_game(&program, &t, &title, true);
+        let started = run_game(&program, &t, &title, true, &probe_journal, &sleep);
         say(&mut report, format!("start: {started:?}"));
         let ok = started.as_ref().is_ok_and(|s| s.ok);
         let mut running = None;
@@ -741,7 +777,10 @@ fn probe_a_real_device() {
         if ok {
             say(
                 &mut report,
-                format!("stop: {:?}", run_game(&program, &t, &title, false)),
+                format!(
+                    "stop: {:?}",
+                    run_game(&program, &t, &title, false, &probe_journal, &sleep)
+                ),
             );
             for _ in 0..20 {
                 std::thread::sleep(Duration::from_secs(2));
@@ -765,4 +804,307 @@ fn probe_a_real_device() {
     }
     std::fs::write(out.join("probe.txt"), &report).unwrap();
     assert!(pushed, "the pushed file did not read back the same");
+}
+
+// ---- Review findings (2026-12-06): each test failed on the code before its fix ----
+
+/// The device has Mistel's copy of 1.0.2, written after the file was last changed, with another text.
+fn newer_on_device() -> Fake {
+    let listing = format!(
+        "@@now 1765000200\n./sources/mistel-lumen-drift-be365f/{B102}.txt|20|1765500000\n@@file sources/mistel-lumen-drift-be365f/{B102}.txt\n[Other]\n04000000 0 1\n@@end\n"
+    );
+    Fake::device(vec![(vec!["status.json"], ""), (vec!["run-as"], &listing)])
+}
+
+#[test]
+fn review_the_release_build_gets_nothing() {
+    assert!(peanuts::check_package("dev.nxnative.android.peanuts").is_err());
+    assert!(peanuts::check_package("dev.nxnative.android.manual.peanuts").is_err());
+    assert!(peanuts::check_package(PKG).is_ok());
+    assert!(peanuts::check_package("dev.nxnative.android.peanutsdev").is_ok());
+    let fake = Fake::device(vec![
+        (vec!["status.json"], ""),
+        (vec!["run-as"], "@@none\n"),
+    ]);
+    let mut r = request();
+    r.target.package = "dev.nxnative.android.peanuts".into();
+    assert!(state(&fake, &r, &loaded()).is_err());
+    assert!(fake.lines().is_empty());
+}
+
+#[test]
+fn review_command_tokens_are_unique() {
+    let a: Vec<String> = (0..50).map(|_| token()).collect();
+    let mut b = a.clone();
+    b.dedup();
+    assert_eq!(a.len(), b.len());
+}
+
+#[test]
+fn review_two_files_of_the_same_name_are_two_sources() {
+    let a = load_bytes("one/lumen-drift.mncf", FILE.as_bytes(), false, None).unwrap();
+    let b = load_bytes("two/lumen-drift.mncf", FILE.as_bytes(), false, None).unwrap();
+    let dir = |l: &Loaded| {
+        let fake = Fake::device(vec![(vec!["run-as"], "@@now 1\n")]);
+        let _ = push(&fake, &request(), l, false);
+        let line = fake
+            .lines()
+            .iter()
+            .find(|x| x.contains("@@written"))
+            .cloned()
+            .unwrap_or_default();
+        // the source's folder: sources/<id>/
+        line.split("sources/")
+            .nth(1)
+            .and_then(|r| r.split(['/', ' ']).next())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let (da, db) = (dir(&a), dir(&b));
+    assert!(!da.is_empty() && !db.is_empty());
+    assert_ne!(da, db);
+}
+
+#[test]
+fn review_push_does_not_replace_a_newer_copy_unasked() {
+    let fake = newer_on_device();
+    let r = push(&fake, &request(), &loaded(), false);
+    assert!(r.unwrap_err().starts_with("newer:"));
+    assert!(!fake.lines().iter().any(|l| l.contains("exec-in")));
+}
+
+#[test]
+fn review_a_failed_send_says_why_and_leaves_no_temporary_file() {
+    let fake = Fake::new(vec![(vec!["run-as"], "@@now 1\n"), (vec!["rm -f "], "")])
+        .failing(vec!["exec-in"], "error: closed\n");
+    let e = push(&fake, &request(), &loaded(), false).unwrap_err();
+    assert!(e.contains("error: closed"), "{e}");
+    assert!(fake
+        .lines()
+        .iter()
+        .any(|l| l.contains("rm -f /data/local/tmp/mistel-")));
+    // adb itself fails: the temporary file is removed all the same
+    let broken = Fake::new(vec![(vec!["run-as"], "@@now 1\n"), (vec!["rm -f "], "")]);
+    assert!(push(&broken, &request(), &loaded(), false).is_err());
+    assert!(broken
+        .lines()
+        .iter()
+        .any(|l| l.contains("rm -f /data/local/tmp/mistel-")));
+}
+
+#[test]
+fn review_push_reads_back_its_source_tsv() {
+    // the build files arrive whole, source.tsv does not
+    let l = loaded();
+    let made = make(&[&l.files[0]]).unwrap();
+    let mut back = String::from("@@now 1765000200\n");
+    for m in &made {
+        back.push_str(&format!(
+            "./sources/mistel-lumen-drift-be365f/{}.txt|1|1765000200\n",
+            m.build
+        ));
+    }
+    for m in &made {
+        back.push_str(&format!(
+            "@@file sources/mistel-lumen-drift-be365f/{}.txt\n{}\n@@end\n",
+            m.build, m.text
+        ));
+    }
+    let fake = Fake::device(vec![
+        (vec!["run-as", "mistel-lumen-drift-be365f/"], &back),
+        (vec!["run-as"], "@@now 1\n"),
+    ]);
+    assert!(push(&fake, &request(), &l, false)
+        .unwrap_err()
+        .contains("source.tsv"));
+}
+
+#[test]
+fn review_adb_that_does_not_read_its_input_still_times_out() {
+    // a child that never reads stdin: writing 4 MB would block until it exits
+    #[cfg(windows)]
+    let (prog, args) = ("cmd", vec!["/c", "ping -n 30 127.0.0.1 >NUL"]);
+    #[cfg(not(windows))]
+    let (prog, args) = ("sleep", vec!["30"]);
+    let started = std::time::Instant::now();
+    let r = adb::Program(PathBuf::from(prog)).run(
+        &args,
+        Some(&vec![0u8; 4 << 20]),
+        Duration::from_secs(2),
+    );
+    assert!(r.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+const PENDING: &str = r#"{"written":1,"game":{"running":false},"last_result":{"id":"{id}","cmd":"play","ok":null,"pending":true}}"#;
+const RUNNING: &str = r#"{"written":1,"game":{"running":true,"title_id":"0100000000ABC000"},"last_result":{"id":"{id}","ok":true,"pending":false}}"#;
+
+/// A device for a start on a copy: the copy, no env file before, the env file written and checked.
+fn copy_device(extra: Vec<(Vec<&'static str>, &'static str)>) -> Fake {
+    let mut rules = vec![
+        (vec!["cp -r"], "@@copied\n"),
+        (vec!["@@there"], ""),
+        (vec!["grep -qx"], "@@ok\n"),
+        (vec!["am start"], "Starting: Intent { cmp=x }\n"),
+    ];
+    rules.extend(extra);
+    rules.push((vec!["[ ! -e"], "@@ok\n"));
+    Fake::device(rules)
+}
+
+#[test]
+fn review_a_start_that_times_out_keeps_the_copy_named_until_the_game_runs() {
+    // Peanuts takes the start but answers late: 150 reads pending (the command gives up after 121), then the game runs
+    let mut answers: Vec<String> = std::iter::repeat_n(PENDING.to_string(), 150).collect();
+    answers.push(RUNNING.to_string());
+    let fake = copy_device(vec![]).seq(vec!["status.json"], answers);
+    let j = journal();
+    let r = run_game(&fake, &target(), TITLE, true, &j, &no_wait);
+    assert!(r.unwrap_err().contains("did not answer"));
+    let lines = fake.lines();
+    let reads: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.contains("status.json"))
+        .map(|(i, _)| i)
+        .collect();
+    let gone = lines
+        .iter()
+        .position(|l| l.contains(&format!("rm -f {EXT}/env-{TITLE}.txt")))
+        .expect("put back");
+    // the env file goes only after the read that saw the game run
+    assert!(
+        reads.len() > 150 && gone > reads[150],
+        "{} reads, put back at {gone}",
+        reads.len()
+    );
+    assert!(j.kept(&target(), TITLE).is_none());
+}
+
+#[test]
+fn review_a_game_that_never_shows_keeps_the_copy_named_for_the_grace() {
+    let fake = copy_device(vec![]).seq(vec!["status.json"], vec![PENDING.to_string()]);
+    let r = run_game(&fake, &target(), TITLE, true, &journal(), &no_wait);
+    assert!(r.is_err());
+    let reads = fake
+        .lines()
+        .iter()
+        .filter(|l| l.contains("status.json"))
+        .count();
+    // the command's own wait, then the whole grace
+    assert!(reads > GRACE_POLLS + 100, "{reads}");
+}
+
+#[test]
+fn review_a_failed_put_back_is_said_kept_and_put_back_later() {
+    let fake = Fake::device(vec![
+        (vec!["cp -r"], "@@copied\n"),
+        (vec!["@@there"], ""),
+        (vec!["grep -qx"], "@@ok\n"),
+        (vec!["am start"], "Starting\n"),
+        (vec!["status.json"], RUNNING),
+        (vec!["[ ! -e"], ""),
+    ]);
+    let j = journal();
+    let s = run_game(&fake, &target(), TITLE, true, &j, &no_wait).unwrap();
+    assert!(s.ok);
+    assert!(
+        s.env_left
+            .as_deref()
+            .is_some_and(|e| e.contains("next start")),
+        "{:?}",
+        s.env_left
+    );
+    // the env file as it was is kept on this computer ...
+    assert_eq!(j.kept(&target(), TITLE), Some(None));
+    // ... and put back at the next chance
+    let later = Fake::device(vec![(vec!["[ ! -e"], "@@ok\n")]);
+    assert_eq!(save::recover(&later, &target(), TITLE, &j), Ok(true));
+    assert!(j.kept(&target(), TITLE).is_none());
+    // a start that fails after a failed put back says both
+    let both = Fake::device(vec![
+        (vec!["cp -r"], "@@copied\n"),
+        (vec!["@@there"], ""),
+        (vec!["grep -qx"], "@@ok\n"),
+        (vec!["[ ! -e"], ""),
+    ])
+    .failing(vec!["am start"], "error: device offline\n");
+    let e = run_game(&both, &target(), TITLE, true, &journal(), &no_wait).unwrap_err();
+    assert!(
+        e.contains("device offline") && e.contains("could not be put back"),
+        "{e}"
+    );
+}
+
+#[test]
+fn review_an_env_file_that_names_a_save_stays_as_it_is() {
+    let fake = Fake::device(vec![
+        (
+            vec!["@@there"],
+            "@@there\nDM_VK_PACE_LOG=2000\nDM_SAVE=/sdcard/elsewhere/0100000000ABC000\n",
+        ),
+        (vec!["am start"], "Starting\n"),
+        (vec!["status.json"], RUNNING),
+    ]);
+    let s = run_game(&fake, &target(), TITLE, true, &journal(), &no_wait).unwrap();
+    assert_eq!(
+        s.save_copy.as_deref(),
+        Some("/sdcard/elsewhere/0100000000ABC000")
+    );
+    let lines = fake.lines();
+    assert!(!lines
+        .iter()
+        .any(|l| l.contains("cp -r") || l.contains("exec-in") || l.contains("rm -f ")));
+}
+
+#[test]
+fn review_the_release_build_gets_no_command() {
+    let fake = Fake::device(vec![(vec!["am start"], "Starting\n")]);
+    let mut t = target();
+    t.package = "dev.nxnative.android.peanuts".into();
+    assert!(run_game(&fake, &t, TITLE, true, &journal(), &no_wait).is_err());
+    assert!(run_game(&fake, &t, TITLE, false, &journal(), &no_wait).is_err());
+    assert!(set_cheat(&fake, &t, TITLE, "Coins", true).is_err());
+    assert!(ask_stats(&fake, &t).is_err());
+    assert!(hello(&fake, &t, &journal()).is_err());
+    let mut r = request();
+    r.target = t;
+    assert!(push(&fake, &r, &loaded(), true).is_err());
+    assert!(fake.lines().is_empty(), "{:?}", fake.lines());
+}
+
+#[test]
+fn review_push_replaces_a_newer_copy_when_asked_and_keeps_it() {
+    let fake = newer_on_device();
+    let _ = push(&fake, &request(), &loaded(), true);
+    let write = fake
+        .lines()
+        .into_iter()
+        .find(|l| l.contains("@@written") && l.contains(B102))
+        .expect("written");
+    assert!(write.contains(&format!("cp files/cheats/{TITLE}/sources/mistel-lumen-drift-be365f/{B102}.txt files/cheats/{TITLE}/sources/mistel-lumen-drift-be365f/{B102}.txt.bak")), "{write}");
+}
+
+#[test]
+fn review_an_odd_byte_does_not_end_the_log() {
+    use std::cell::RefCell;
+    let mut bytes = b"12-06 14:02:11.123 I/nxnative( 4242): [dm] cheat \"Caf".to_vec();
+    bytes.extend([0xFF, 0xFE]);
+    bytes.extend(b"\": write 4 bytes\n12-06 14:02:12.000 W/nxnative( 4242): [dm] [RED] cheat \"Moon\": turning it off\n");
+    let got = RefCell::new(Vec::new());
+    let ended = RefCell::new(false);
+    log::pump(
+        std::io::Cursor::new(bytes),
+        |l| got.borrow_mut().push(l),
+        || *ended.borrow_mut() = true,
+    );
+    let got = got.into_inner();
+    assert_eq!(got.len(), 2);
+    assert!(got[0].text.contains("Caf\u{FFFD}"));
+    assert_eq!(got[1].cheat.as_deref(), Some("Moon"));
+    assert!(ended.into_inner());
 }

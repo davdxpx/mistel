@@ -10,7 +10,7 @@ const discovery: Discovery = {
   adb: { path: '/sdk/adb', looked: [], error: null },
   devices: [{
     serial: 'THOR0000TEST01', reach: 'ready', state: 'device', link: 'usb', maker: 'AYN', model: 'AYN Thor', android: '13',
-    peanuts: [{ package: 'dev.nxnative.android.test.peanuts', label: 'Peanuts Native test build', version: '0.1.11', debuggable: true }],
+    peanuts: [{ package: 'dev.nxnative.android.test.peanuts', label: 'Peanuts Native test build', version: '0.1.11', debuggable: true, usable: true }],
     clockSkew: 0, problem: null,
   }],
   found: [],
@@ -30,7 +30,7 @@ function test(running: boolean, on = false): TestState {
   };
 }
 
-const said = (over: Partial<Said> = {}): Said => ({ ok: true, error: null, message: null, missing: false, saveCopy: null, ...over });
+const said = (over: Partial<Said> = {}): Said => ({ ok: true, error: null, message: null, missing: false, saveCopy: null, envLeft: null, ...over });
 
 function backend(over: Partial<DeviceBackend> = {}): DeviceBackend {
   return {
@@ -138,6 +138,7 @@ describe('device store', () => {
   it('a release build gives no target', async () => {
     const release = structuredClone(discovery);
     release.devices[0].peanuts[0].debuggable = false;
+    release.devices[0].peanuts[0].usable = false;
     const s = new DeviceStore(backend({ discover: vi.fn(async () => release) }));
     s.source = { path: 'x.mncf', inPack: null };
     await s.discover();
@@ -164,5 +165,56 @@ describe('device store', () => {
     s.choose('THOR0000TEST01', 'dev.nxnative.android.test.peanuts');
     const again = new DeviceStore(backend());
     expect([again.adb, again.serial, again.pkg]).toEqual(['/opt/adb', 'THOR0000TEST01', 'dev.nxnative.android.test.peanuts']);
+  });
+});
+
+describe('review: no stale state', () => {
+  it('a slow answer for the file before is not shown for the file now', async () => {
+    let release: (t: TestState) => void = () => {};
+    const slow = new Promise<TestState>((r) => (release = r));
+    let calls = 0;
+    const api = backend({ state: vi.fn(() => (++calls === 1 ? slow : Promise.resolve({ ...test(false), file: { ...test(false).file, label: 'starfall.mncf', gameId: '0100000000DEF000' } }))) });
+    const s = new DeviceStore(api);
+    s.source = { path: 'games/lumen-drift.mncf', inPack: null };
+    await s.discover();
+    const first = s.refresh();
+    s.source = { path: 'games/starfall.mncf', inPack: null };
+    await s.refresh();
+    release(test(true));
+    await first;
+    expect(s.test?.file.label).toBe('starfall.mncf');
+  });
+
+  it('start takes the game of the file now, on the device now', async () => {
+    const api = backend({ state: vi.fn(async () => test(false)) });
+    const s = new DeviceStore(api);
+    s.source = { path: 'games/lumen-drift.mncf', inPack: null };
+    await s.discover();
+    await s.refresh();
+    // another file is chosen, its state not read yet: nothing starts on the old game
+    s.source = { path: 'games/starfall.mncf', inPack: null };
+    await s.startStop();
+    expect(api.game).not.toHaveBeenCalled();
+  });
+});
+
+describe('review: push and log', () => {
+  it('a newer copy on the device is not replaced unasked', async () => {
+    const api = backend({ push: vi.fn(async (_a, _t, _s, _g, replace: boolean) => { if (!replace) throw 'newer: the device has a newer copy'; return 2; }) });
+    const s = await ready(api);
+    expect(await s.push()).toBe('newer');
+    expect(await s.push(true)).toBe('done');
+    expect(api.push).toHaveBeenLastCalledWith(null, expect.anything(), s.source, null, true);
+  });
+
+  it("says so when the device's log ends", async () => {
+    let end: () => void = () => {};
+    const api = backend({ logStart: vi.fn(async (_a, _s, _each, ended: () => void) => { end = ended; return () => {}; }) });
+    const s = new DeviceStore(api);
+    const stop = s.followLog('THOR0000TEST01');
+    await Promise.resolve();
+    end();
+    expect(s.log.at(-1)?.text).toContain("log ended");
+    stop();
   });
 });

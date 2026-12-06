@@ -7,8 +7,10 @@ export interface Installed {
   package: string;
   label: string;
   version: string | null;
-  /** A test or developer build: Mistel can put files into it. */
+  /** Its package says it is debuggable. */
   debuggable: boolean;
+  /** The Peanuts Native test or developer build: the only builds Mistel sends anything to. */
+  usable: boolean;
 }
 
 export interface Device {
@@ -119,8 +121,10 @@ export interface Said {
   message: string | null;
   /** The command is not in this Peanuts build. */
   missing: boolean;
-  /** A start: the copy of the save the game plays on. */
+  /** A start: the save the game plays on. */
   saveCopy: string | null;
+  /** A start: the env file could not be put back yet, in words. */
+  envLeft: string | null;
 }
 
 export type LogKind = 'info' | 'ok' | 'warn' | 'plain';

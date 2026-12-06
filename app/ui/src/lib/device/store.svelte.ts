@@ -48,7 +48,17 @@ export class DeviceStore {
   /** The device and build the screen works with, as one word: effects that follow it start again only when it changes. */
   targetKey = $derived(this.gate && 'app' in this.gate ? `${this.gate.device.serial}|${this.gate.app.package}` : '');
   sourceKey = $derived(this.source ? `${this.source.path}|${this.source.inPack ?? ''}|${this.game ?? ''}` : '');
-  running = $derived(this.test !== null && runsHere(this.test));
+  running = $derived(this.current !== null && runsHere(this.current));
+  /** The device, build and file the state in `test` was read for. */
+  testKey = $state('');
+  /** What the state is read for now: an answer for another one is not shown. */
+  get stateKey(): string {
+    return `${this.targetKey}#${this.sourceKey}`;
+  }
+  /** The state shown belongs to the device and file chosen now. */
+  get current(): TestState | null {
+    return this.test && this.testKey === this.stateKey ? this.test : null;
+  }
 
   private said = new Set<string>();
 
@@ -116,8 +126,12 @@ export class DeviceStore {
     const t = this.target;
     const s = this.source;
     if (!t || !s) return;
+    const key = this.stateKey;
     try {
       const next = await this.api.state(this.adb, t, s, this.game);
+      // the device or the file changed while it was read: this answer is for the one before
+      if (key !== this.stateKey) return;
+      this.testKey = key;
       // a switch set from here shows until the device's file says the same
       for (const [key, on] of this.pending) {
         if (next.cheats.some((c) => c.key === key && c.on === on)) this.pending.delete(key);
@@ -125,7 +139,7 @@ export class DeviceStore {
       this.test = next;
       this.error = null;
     } catch (e) {
-      this.error = String(e);
+      if (key === this.stateKey) this.error = String(e);
     }
   }
 
@@ -140,7 +154,8 @@ export class DeviceStore {
     const tick = async () => {
       if (t && !this.said.has(this.targetKey)) {
         this.said.add(this.targetKey);
-        await this.api.hello(this.adb, t).catch(() => undefined);
+        const h = await this.api.hello(this.adb, t).catch(() => null);
+        if (h?.envLeft) toasts.show(h.envLeft, 'warn');
       }
       await this.refresh();
       if (alive) timer = setTimeout(tick, this.running ? EVERY.running : EVERY.idle);
@@ -161,7 +176,9 @@ export class DeviceStore {
     let stop: (() => void) | null = null;
     let alive = true;
     this.api
-      .logStart(this.adb, serial, (l) => this.take(l))
+      .logStart(this.adb, serial, (l) => this.take(l), () => {
+        if (alive) this.take({ time: '', text: "The device's log ended: open the screen again or connect the device again", kind: 'warn', cheat: null, off: false, fps: null, show: true });
+      })
       .then((s) => (alive ? (stop = s) : s()))
       .catch((e) => toasts.show(`The device's log cannot be read: ${e}`, 'warn'));
     return () => {
@@ -187,17 +204,24 @@ export class DeviceStore {
     return () => clearInterval(id);
   }
 
-  async push(): Promise<void> {
+  /**
+   * Pushes the source. A copy on the device that is newer than the file is replaced only with `replaceNewer`; without
+   * it the answer is 'newer', so the screen can ask first.
+   */
+  async push(replaceNewer = false): Promise<'done' | 'newer' | 'failed'> {
     const t = this.target;
-    if (!t || !this.source || this.busy) return;
+    if (!t || !this.source || this.busy) return 'failed';
     this.busy = 'push';
     try {
-      const n = await this.api.push(this.adb, t, this.source, this.game);
+      const n = await this.api.push(this.adb, t, this.source, this.game, replaceNewer);
       const later = this.running ? ' Peanuts reads it at the next start of the game.' : '';
       toasts.show(`Pushed: ${n} ${n === 1 ? 'version' : 'versions'} of the game.${later}`, 'ok');
       await this.refresh();
+      return 'done';
     } catch (e) {
+      if (String(e).startsWith('newer:')) return 'newer';
       toasts.show(`Not pushed: ${e}`, 'bad');
+      return 'failed';
     } finally {
       this.busy = null;
     }
@@ -205,7 +229,8 @@ export class DeviceStore {
 
   async startStop(): Promise<void> {
     const t = this.target;
-    const s = this.test;
+    // the game of the file and device chosen now, never one read for another
+    const s = this.current;
     if (!t || !s || this.busy) return;
     const start = !this.running;
     this.busy = start ? 'start' : 'stop';
@@ -213,6 +238,7 @@ export class DeviceStore {
       if (start) this.copyAt = null;
       const r = await this.api.game(this.adb, t, s.file.gameId, start);
       if (r.ok && r.saveCopy) this.copyAt = Date.now();
+      if (r.envLeft) toasts.show(r.envLeft, 'warn');
       if (r.ok) toasts.show(start ? (r.saveCopy ? 'The game starts on the device, on a copy of its save' : 'The game starts on the device') : 'The game was stopped', 'ok');
       else toasts.show(r.message ?? r.error ?? 'Peanuts refused', 'bad');
       await this.refresh();
@@ -225,7 +251,7 @@ export class DeviceStore {
 
   async flip(row: CheatRow, on: boolean): Promise<void> {
     const t = this.target;
-    const s = this.test;
+    const s = this.current;
     if (!t || !s || !row.key || this.busy) return;
     this.busy = 'cheat';
     try {

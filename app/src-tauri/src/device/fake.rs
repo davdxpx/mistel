@@ -1,5 +1,6 @@
 //! adb with made-up answers, for the tests.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -8,6 +9,8 @@ use super::adb::{Adb, Out};
 /// The first rule whose words all appear in a call answers it; a call no rule answers is an error.
 pub struct Fake {
     pub rules: Vec<(Vec<String>, Out)>,
+    /// Rules that answer in turn, the last answer again once they run out; asked before `rules`.
+    pub seqs: Vec<(Vec<String>, Vec<String>, AtomicUsize)>,
     pub calls: Mutex<Vec<(String, Option<Vec<u8>>)>>,
 }
 
@@ -27,8 +30,19 @@ impl Fake {
                     )
                 })
                 .collect(),
+            seqs: Vec::new(),
             calls: Mutex::new(Vec::new()),
         }
+    }
+
+    /// A rule that answers in turn: the first call gets the first answer, and so on; the last one stays.
+    pub fn seq(mut self, words: Vec<&str>, answers: Vec<String>) -> Fake {
+        self.seqs.push((
+            words.into_iter().map(String::from).collect(),
+            answers,
+            AtomicUsize::new(0),
+        ));
+        self
     }
 
     /// A device that takes every file Mistel sends: `exec-in` into the temporary folder, its SHA-256 there, the copy
@@ -105,17 +119,43 @@ impl Adb for Fake {
             .rev()
             .find_map(|(_, i)| i.as_ref().map(|b| mncf::signature::sha256_hex(b)))
             .unwrap_or_default();
+        // ... and the text last sent ({last_input}), as a file Mistel wrote reads back
+        let last = self
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|(_, i)| i.as_ref().map(|b| String::from_utf8_lossy(b).into_owned()))
+            .unwrap_or_default();
         self.calls
             .lock()
             .unwrap()
             .push((line.clone(), input.map(<[u8]>::to_vec)));
-        self.rules
+        let from_seq = self
+            .seqs
             .iter()
-            .find(|(w, _)| w.iter().all(|x| line.contains(x.as_str())))
-            .map(|(_, o)| Out {
+            .find(|(w, _, _)| w.iter().all(|x| line.contains(x.as_str())))
+            .map(|(_, a, n)| {
+                let i = n.fetch_add(1, Ordering::Relaxed).min(a.len() - 1);
+                Out {
+                    ok: true,
+                    stdout: a[i].as_bytes().to_vec(),
+                    stderr: String::new(),
+                }
+            });
+        let found = from_seq.as_ref().or_else(|| {
+            self.rules
+                .iter()
+                .find(|(w, _)| w.iter().all(|x| line.contains(x.as_str())))
+                .map(|(_, o)| o)
+        });
+        found
+            .map(|o| Out {
                 stdout: String::from_utf8_lossy(&o.stdout)
                     .replace("{id}", &id)
                     .replace("{sha256}", &sha)
+                    .replace("{last_input}", &last)
                     .into_bytes(),
                 ..o.clone()
             })
