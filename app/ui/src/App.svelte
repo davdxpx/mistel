@@ -4,6 +4,8 @@
   import Toasts from './components/Toasts.svelte';
   import Frame from './screens/Frame.svelte';
   import Convert from './screens/Convert.svelte';
+  import Library from './screens/Library.svelte';
+  import Packs from './screens/Packs.svelte';
   import Sidebar from './shell/Sidebar.svelte';
   import StatusBar from './shell/StatusBar.svelte';
   import TabStrip from './shell/TabStrip.svelte';
@@ -36,6 +38,10 @@
         {#if tab && view}
           {@const View = view}
           <View {tab} />
+        {:else if workspace.screen === 'library'}
+          <Library />
+        {:else if workspace.screen === 'packs'}
+          <Packs />
         {:else if workspace.screen === 'convert'}
           <Convert />
         {:else if workspace.screen === 'gallery' && import.meta.env.DEV}

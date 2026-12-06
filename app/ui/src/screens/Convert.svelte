@@ -14,7 +14,7 @@
   import type { Item } from '../convert/queue.svelte';
   import ResultView from '../convert/ResultView.svelte';
   import { openPaths } from '../editor/tab';
-  import { folders } from '$lib/folders.svelte';
+  import { library } from '$lib/library/store.svelte';
   import { FAST, MID, ease, ms } from '$lib/motion';
   import { inTauri } from '$lib/status.svelte';
   import { toasts } from '$lib/toasts.svelte';
@@ -37,7 +37,7 @@
 
   // The dumps are looked into again whenever the dump folders change.
   $effect(() => {
-    void folders.dumps.length;
+    void library.config.dumpFolders.length;
     void queue.refreshDumps();
   });
 
@@ -198,7 +198,7 @@
       {:else}
         <Select label="Game code to check against" options={[{ value: 'none', label: 'Drop or pick files first' }]} value="none" disabled />
       {/if}
-      {#if !folders.dumps.length || (need && /dump|game code/.test(need))}
+      {#if !library.config.dumpFolders.length || (need && /dump|game code/.test(need))}
         <span class="note">The game code comes from your dump folders: the code of each game version, from your own console.
           <button type="button" class="link" onclick={() => void addDumps()}>Add a dump folder</button></span>
       {/if}

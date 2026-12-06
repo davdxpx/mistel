@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "What the main window may do: its own title bar moves, sizes and closes it, and it opens files the player picks.",
+  "description": "What the main window may do: its own title bar moves, sizes and closes it, it opens files the player picks, and the library picks folders and files.",
   "windows": ["main"],
   "permissions": [
     "core:default",
@@ -11,6 +11,7 @@
     "core:window:allow-close",
     "core:window:allow-is-maximized",
     "dialog:allow-open",
-    "dialog:allow-message"
+    "dialog:allow-message",
+    "dialog:allow-save"
   ]
 }

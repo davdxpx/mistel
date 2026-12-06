@@ -1,17 +1,21 @@
 //! The Tauri shell of the Mistel app: the window and the commands the interface calls.
 //! The work itself (port, release, keys, check, library index) lives in the `mistel-core` crate.
 
+pub mod convert;
+pub mod editor;
+pub mod launch;
+pub mod library;
+pub mod update;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use library::{Config, Copied, CopyItem, PackDetails, RunProgress, Runs};
+use mistel_core::keystore::KeyInfo;
+use mistel_core::library::Index;
+use mistel_core::{Error, Result as CoreResult};
 use serde::Serialize;
-use tauri::State;
-
-pub mod editor;
-pub mod launch;
-pub mod update;
-
-pub mod convert;
+use tauri::{AppHandle, Emitter, Manager, State};
 
 /// What the status bar shows about the backend.
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -33,6 +37,81 @@ fn app_info() -> AppInfo {
         format: "mncf/1",
         os: std::env::consts::OS,
     }
+}
+
+fn config_dir(app: &AppHandle) -> CoreResult<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .map_err(|e| Error::Io(e.to_string()))
+}
+
+fn progress<'a>(app: &'a AppHandle, run: &'static str) -> impl Fn(usize, usize) + Send + Sync + 'a {
+    move |done, total| {
+        let _ = app.emit(
+            "run-progress",
+            RunProgress {
+                run: run.into(),
+                done,
+                total,
+            },
+        );
+    }
+}
+
+/// Runs blocking core work off the window's thread.
+async fn blocking_core<T: Send + 'static>(
+    f: impl FnOnce() -> CoreResult<T> + Send + 'static,
+) -> CoreResult<T> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::Io(e.to_string()))?
+}
+
+#[tauri::command]
+fn library_config(app: AppHandle) -> CoreResult<Config> {
+    library::load_config(&config_dir(&app)?)
+}
+
+#[tauri::command]
+fn set_library_config(app: AppHandle, config: Config) -> CoreResult<()> {
+    library::save_config(&config_dir(&app)?, &config)
+}
+
+#[tauri::command]
+fn own_keys(app: AppHandle) -> CoreResult<Vec<KeyInfo>> {
+    library::own_keys(&config_dir(&app)?)
+}
+
+/// Scans the library folders; `run-progress` events with run `scan` tell how far.
+#[tauri::command]
+async fn library_scan(app: AppHandle) -> CoreResult<Index> {
+    let config = library::load_config(&config_dir(&app)?)?;
+    blocking_core(move || library::scan(&app.state::<Runs>(), &config, &progress(&app, "scan")))
+        .await
+}
+
+#[tauri::command]
+async fn pack_read(app: AppHandle, path: PathBuf) -> CoreResult<PackDetails> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || library::read_pack(&path, &dir)).await
+}
+
+#[tauri::command]
+async fn copy_states(items: Vec<CopyItem>) -> CoreResult<Vec<String>> {
+    blocking_core(move || Ok(library::copy_states(&items))).await
+}
+
+/// Copies files; `run-progress` events with run `copy` tell how far.
+#[tauri::command]
+async fn copy_files(app: AppHandle, items: Vec<CopyItem>) -> CoreResult<Copied> {
+    blocking_core(move || library::copy_run(&app.state::<Runs>(), &items, &progress(&app, "copy")))
+        .await
+}
+
+/// Stops a run (`scan` or `copy`) between two files. False when it was not running.
+#[tauri::command]
+fn cancel_run(runs: State<'_, Runs>, run: String) -> bool {
+    runs.cancel(&run)
 }
 
 type Editor<'a> = State<'a, Arc<editor::EditorState>>;
@@ -107,6 +186,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(launch::second_start))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(Runs::default())
         .manage(Arc::new(editor::EditorState::default()))
         .manage(launch::Opened::new(started_with))
         .manage(Arc::new(convert::ConvertState::default()))
@@ -117,6 +197,14 @@ pub fn run() {
             mncf_edit,
             mncf_check,
             mncf_save,
+            library_config,
+            set_library_config,
+            own_keys,
+            library_scan,
+            pack_read,
+            copy_states,
+            copy_files,
+            cancel_run,
             opened_files,
             update_check,
             update_install,

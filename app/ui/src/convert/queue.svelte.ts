@@ -88,12 +88,12 @@ export class Queue {
   selected = $state<number | null>(null);
   #api: Backend;
   #store: KeyValueStore | null;
-  #folders: () => string[];
+  #folders: () => string[] | Promise<string[]>;
   #ids = 0;
   #jobs = 0;
   #stopping = false;
 
-  constructor(api: Backend, store: KeyValueStore | null, folders: () => string[]) {
+  constructor(api: Backend, store: KeyValueStore | null, folders: () => string[] | Promise<string[]>) {
     this.#api = api;
     this.#store = store;
     this.#folders = folders;
@@ -133,7 +133,7 @@ export class Queue {
 
   async refreshDumps(fresh = false): Promise<void> {
     try {
-      this.dumps = await this.#api.dumps(this.#folders(), fresh);
+      this.dumps = await this.#api.dumps(await this.#folders(), fresh);
     } catch {
       this.dumps = [];
     }

@@ -1,5 +1,5 @@
 import { commands } from '$lib/commands.svelte';
-import { addDumpFolder, folders } from '$lib/folders.svelte';
+import { addDumpFolder, dumpFolders } from '$lib/folders.svelte';
 import { inTauri } from '$lib/status.svelte';
 import { toasts } from '$lib/toasts.svelte';
 import { workspace } from '$lib/workspace.svelte';
@@ -7,9 +7,7 @@ import { tauriBackend } from './api';
 import { Queue } from './queue.svelte';
 
 /** The one import queue of the window. */
-export const queue = new Queue(tauriBackend, typeof localStorage === 'undefined' ? null : localStorage, () =>
-  $state.snapshot(folders.dumps),
-);
+export const queue = new Queue(tauriBackend, typeof localStorage === 'undefined' ? null : localStorage, dumpFolders);
 
 /** The file kinds the pickers offer: what the converter reads. */
 export const EXTENSIONS = ['txt', 'zip', 'ips', 'ips32', 'pchtxt', 'mncf', 'mncp'];
@@ -51,7 +49,7 @@ export async function pickFolder(title: string): Promise<string | null> {
 export async function addDumps(): Promise<void> {
   const dir = await pickFolder('Pick a dump folder');
   if (!dir) return;
-  addDumpFolder(dir);
+  await addDumpFolder(dir);
   await queue.refreshDumps(true);
 }
 

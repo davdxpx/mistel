@@ -10,8 +10,10 @@ Built with [Tauri 2](https://tauri.app): a Rust backend and the system's web vie
 | Tabs for every open thing: cheat files, packs, port runs; reorder, close, reopen, restored on the next start | Done |
 | The components of the design system, with motion, and the command palette | Done |
 | The editor: every open `.mncf` file in its own tab, the cheat tree, Form and Source views of the same file kept in step, run modes, buttons, tags, values (only the numbers an `fmov` can hold), places per build, and a live check with the listing of the game's code where a dump is there | Done |
+| Library: the games in the folders you choose, the fit of each cheat per game version, where the cheats run; scan with progress, only changed files read again | Done |
+| Packs: what each pack holds and whether it checks out, copying its cheats to the places they run | Done |
 | Import and convert: drop or pick cheat files, folders, ZIPs and packs; a queue that converts one after another to `.mncf`, checked against the game's code from the dump folders, and shows for every cheat what it became and why; back to Atmosphère with the same code | Done |
-| Library, Packs, Port, Release and sign, Test on a device, Muninn, Settings | Empty frames; each screen comes with its own area |
+| Port, Release and sign, Test on a device, Muninn, Settings | Empty frames; each screen comes with its own area |
 | Installers for Windows and Linux; `.mncf` and `.mncp` files open in Mistel by double click, always in the one open window; a release workflow; in-app updates, signed offline by the maintainer ([RELEASING.md](RELEASING.md)) | Done |
 
 ## Install
@@ -38,14 +40,14 @@ To remove Mistel: Windows Settings, Apps, Mistel, Uninstall; `sudo apt remove mi
 
 | Folder | What is in it |
 |---|---|
-| `ui/src/lib/` | The state of the app: the workspace (screen, tabs), the tab kinds, the commands and their shortcuts, the fuzzy search, toasts, motion |
+| `ui/src/lib/` | The state of the app: the workspace (screen, tabs), the tab kinds, the commands and their shortcuts, the fuzzy search, toasts, motion; `library/` the library both screens share |
 | `ui/src/components/` | The components of the design system: button, segment, row, table head, inspector section, fit grid, tag, field, select, check box, switch, toasts, command palette |
 | `ui/src/shell/` | The window around the screens: sidebar, title bar, tab strip, status bar |
 | `ui/src/editor/` | The editor tab: the open file's state (`doc.svelte.ts`), the tree, form, source and check views |
 | `ui/src/convert/` | Import and convert: the queue (`queue.svelte.ts`), the rules that plan it (`plan.ts`: game code, what a row still needs, which sources make one file) and the result view |
 | `ui/src/screens/` | One view per screen; `Gallery.svelte` shows every component in all its states (development builds only) |
 | `ui/src/styles/` | The design tokens and the fonts |
-| `src-tauri/` | The Tauri shell in Rust: the window and the commands the interface calls; `editor.rs` reads, changes, checks and saves cheat files through the format library; `convert.rs` reads what is dropped, converts it, saves it and writes it back to Atmosphère; `launch.rs` takes the files the system hands to Mistel; `update.rs` the in-app updates |
+| `src-tauri/` | The Tauri shell in Rust: the window and the commands the interface calls; `editor.rs` reads, changes, checks and saves cheat files through the format library; `library.rs` lists folders, scans them, shows pack details and copies cheats; `convert.rs` reads what is dropped, converts it, saves it and writes it back to Atmosphère; `launch.rs` takes the files the system hands to Mistel; `update.rs` the in-app updates |
 | `src-tauri/linux/` | The file types for Linux desktops, installed with the `.deb` and `.rpm` packages |
 | `src-tauri/windows/` | Hooks of the Windows setup.exe: the uninstaller also removes the `.mncf` and `.mncp` keys |
 | `scripts/` | The app's version (`version.py`), the update manifest of a release (`update_manifest.py`), the tag a release's notes start from (`notes-start.sh`), with their tests, and the install checks the release workflow runs on what it built (`install-check.ps1`, `install-check.sh`, which read the open tabs with `in_local_storage.py`) |
@@ -93,7 +95,7 @@ Every change runs these, as the `app` job of the CI does on Windows and Linux:
 
 ```bash
 npm run check        # svelte-check, warnings count as errors
-npm test             # the workspace (tabs), the fuzzy search, the editor's file state, opened files and the import queue
+npm test             # the workspace (tabs), the command keys, the fuzzy search, the editor's file state, opened files and the library's rows, tabs and filter, and the import queue
 npm run build
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings

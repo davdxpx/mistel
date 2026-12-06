@@ -31,7 +31,7 @@
     const { open } = await import('@tauri-apps/plugin-dialog');
     const dir = await open({ directory: true, title: 'Pick a dump folder' });
     if (typeof dir === 'string') {
-      addDumpFolder(dir);
+      await addDumpFolder(dir);
       doc.recheck();
     }
   }
