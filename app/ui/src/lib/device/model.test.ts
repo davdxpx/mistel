@@ -1,0 +1,178 @@
+import { describe, expect, it } from 'vitest';
+import { applyLog, deviceLine, gameHead, gate, isLoadLine, keep, pushLine, rowView, saveNote, type Live, type RowContext } from './model';
+import type { CheatRow, Device, Discovery, LogLine, TestState } from './types';
+
+// Made up: serials, models, versions, games, cheats.
+function device(over: Partial<Device> = {}): Device {
+  return {
+    serial: 'THOR0000TEST01', reach: 'ready', state: 'device', link: 'usb', maker: 'AYN', model: 'AYN Thor', android: '13',
+    peanuts: [{ package: 'dev.nxnative.android.test.peanuts', label: 'Peanuts Native test build', version: '0.1.11', debuggable: true }],
+    clockSkew: 0, problem: null, ...over,
+  };
+}
+
+function disc(devices: Device[], over: Partial<Discovery['adb']> = {}): Discovery {
+  return { adb: { path: '/sdk/adb', looked: [], error: null, ...over }, devices, found: [] };
+}
+
+describe('gate', () => {
+  it('says what is missing, one step at a time', () => {
+    expect(gate(null, null, null, true)).toBeNull();
+    expect(gate(disc([], { path: null, looked: ['/a/adb'] }), null, null, true)).toEqual({ kind: 'no-adb', looked: ['/a/adb'] });
+    expect(gate(disc([], { error: 'cannot bind' }), null, null, true)?.kind).toBe('adb-error');
+    expect(gate(disc([]), null, null, true)?.kind).toBe('no-device');
+    expect(gate(disc([device({ reach: 'unauthorized', peanuts: [] })]), null, null, true)?.kind).toBe('unauthorized');
+    expect(gate(disc([device({ reach: 'offline' })]), null, null, true)?.kind).toBe('offline');
+    expect(gate(disc([device({ reach: 'no-permissions' })]), null, null, true)?.kind).toBe('no-permissions');
+    expect(gate(disc([device({ problem: 'timeout' })]), null, null, true)?.kind).toBe('not-answering');
+    expect(gate(disc([device({ peanuts: [] })]), null, null, true)?.kind).toBe('no-peanuts');
+    expect(gate(disc([device()]), null, null, false)?.kind).toBe('no-source');
+    expect(gate(disc([device()]), null, null, true)?.kind).toBe('ready');
+  });
+
+  it('never offers a release build for files', () => {
+    const release = device({ peanuts: [{ package: 'dev.nxnative.android.peanuts', label: 'Peanuts Native', version: '0.1.11', debuggable: false }] });
+    const g = gate(disc([release]), null, null, true);
+    expect(g?.kind).toBe('release-only');
+  });
+
+  it('keeps the chosen device while it is listed, else takes a ready one', () => {
+    const a = device({ serial: 'A', reach: 'offline' });
+    const b = device({ serial: 'B' });
+    const g = gate(disc([a, b]), null, null, true);
+    expect(g && 'device' in g ? g.device.serial : null).toBe('B');
+    const chosen = gate(disc([a, b]), 'A', null, true);
+    expect(chosen?.kind).toBe('offline');
+  });
+});
+
+describe('header', () => {
+  it('names device, Android and build as the board does', () => {
+    const d = device();
+    expect(deviceLine(d, d.peanuts[0])).toBe('AYN Thor, Android 13, Peanuts Native test build');
+    expect(deviceLine(device({ link: 'network', model: null, android: null }), null)).toBe('THOR0000TEST01, over the network');
+  });
+});
+
+function row(over: Partial<CheatRow> = {}): CheatRow {
+  return {
+    file: 0, id: 'coins', name: 'Coins never run out', group: null, run: 'on', master: false, touchesSave: false, value: '9999',
+    fit: 'fits', reason: '', leftOut: null, key: 'Coins never run out', on: true, ...over,
+  };
+}
+
+function ctx(over: Partial<RowContext> = {}): RowContext {
+  return { running: true, control: 'unknown', live: new Map(), buildKnown: true, readable: true, ...over };
+}
+
+describe('rows', () => {
+  it('a cheat that is on in the running game can be switched', () => {
+    const v = rowView(row(), ctx());
+    expect(v).toMatchObject({ on: true, disabled: false, tone: 'ok', value: '9999', line: 'On.' });
+  });
+
+  it('stays off with the reason where it does not fit', () => {
+    const v = rowView(row({ fit: 'stays-off', reason: 'expect-mismatch', on: true }), ctx());
+    expect(v.on).toBe(false);
+    expect(v.disabled).toBe(true);
+    expect(v.value).toBe('off');
+    expect(v.line).toBe('Stays off: expect-mismatch, the code there changed');
+    expect(rowView(row({ leftOut: 'atmosphere:too-many' }), ctx()).line).toContain('127 cheats');
+  });
+
+  it('shows what the game turned off, from the log', () => {
+    const live = new Map<string, Live>([['Coins never run out', { text: 'cheat "Coins never run out": ..., turning it off', off: true }]]);
+    const v = rowView(row(), ctx({ live }));
+    expect(v.on).toBe(false);
+    expect(v.tone).toBe('bad');
+    expect(v.line.startsWith('Turned off by the game')).toBe(true);
+  });
+
+  it('says honestly when the switch cannot reach the game', () => {
+    expect(rowView(row(), ctx({ control: 'missing' })).why).toContain('in-game panel');
+    expect(rowView(row(), ctx({ running: false })).why).toBe('Start the game to switch cheats');
+    expect(rowView(row(), ctx({ running: false })).line).toBe('On at the last start.');
+    expect(rowView(row({ key: null }), ctx()).line).toContain('next start');
+    expect(rowView(row({ key: null }), ctx({ running: false })).line).toContain('push, then start');
+    expect(rowView(row({ master: true, value: null }), ctx())).toMatchObject({ disabled: true, value: 'on', tone: 'ok' });
+    expect(rowView(row({ on: null }), ctx()).line).toBe('Nothing tells yet whether it is on');
+    expect(rowView(row(), ctx({ buildKnown: false })).line).toContain('start the game once');
+    expect(rowView(row(), ctx({ buildKnown: false, readable: false })).line).toContain('cannot be read');
+  });
+
+  it('marks a run-once cheat that touches the save', () => {
+    const v = rowView(row({ run: 'once', touchesSave: true, value: null, on: false }), ctx());
+    expect(v.value).toBe('once');
+    expect(v.line).toBe('Off. Runs once when switched on. Touches the save.');
+  });
+});
+
+function state(over: Partial<TestState> = {}): TestState {
+  return {
+    file: { label: 'lumen-drift.mncf', isPack: false, version: '5', gameId: '0100000000ABC000', gameName: 'Lumen Drift', games: [], files: 1 },
+    statusKnown: true, appVersion: '0.1.11', game: { running: true, titleId: '0100000000ABC000', name: 'Lumen Drift', since: null, endedAs: null },
+    library: null, build: { id: '1122334455667788', version: '1.0.2', from: 'pack' }, fits: 58, total: 60, cheats: [], monitors: [],
+    push: { sourceId: 'mistel-lumen-drift', sourceName: 'lumen-drift.mncf', there: true, enabled: true, builds: [{ build: '1122334455667788', copy: 'same', written: 1765000000 }], others: [] },
+    problem: null, ...over,
+  };
+}
+
+describe('game head', () => {
+  it('reads as the board', () => {
+    expect(gameHead(state(), 59.8)).toEqual({ title: 'Lumen Drift 1.0.2', meta: 'lumen-drift.mncf v5, 58 of 60 cheats fit, 59.8 fps' });
+    expect(gameHead(state({ build: null }), null).meta).toBe('lumen-drift.mncf v5, the version on the device is not known yet');
+    const stopped = state({ game: { running: false, titleId: null, name: null, since: null, endedAs: null } });
+    expect(gameHead(stopped, 59.8).meta).not.toContain('fps');
+  });
+});
+
+describe('push line', () => {
+  it('compares the device copy with the file', () => {
+    expect(pushLine(state()).tone).toBe('ok');
+    expect(pushLine(state()).text).toMatch(/^On the device, the same as yours \(pushed \d\d:\d\d\)$/);
+    const older = state();
+    older.push.builds[0].copy = 'older';
+    expect(pushLine(older)).toMatchObject({ tone: 'warn' });
+    expect(pushLine(older).text).toContain('your file changed since');
+    const newer = state();
+    newer.push.builds[0].copy = 'newer';
+    expect(pushLine(newer).text).toContain('newer copy');
+    expect(pushLine(state({ push: { ...state().push, there: false } })).text).toBe('Not on the device yet');
+    expect(pushLine(state({ push: { ...state().push, enabled: false } })).text).toContain('switched off in Peanuts');
+    const other = state({ build: { id: 'FFFFFFFFFFFFFFFF', version: '2.0.0', from: 'pack' } });
+    expect(pushLine(other).text).toBe('On the device, but without a file for 2.0.0');
+  });
+});
+
+function line(over: Partial<LogLine>): LogLine {
+  return { time: '14:02:11', text: '', kind: 'plain', cheat: null, off: false, fps: null, show: true, ...over };
+}
+
+describe('log', () => {
+  it('keeps a turn-off until the file loads again', () => {
+    const live = new Map<string, Live>();
+    applyLog(live, line({ cheat: 'Run speed', text: 'turning it off', off: true, kind: 'warn' }));
+    applyLog(live, line({ cheat: 'Run speed', text: 'write 4 bytes', kind: 'ok' }));
+    expect(live.get('Run speed')?.off).toBe(true);
+    applyLog(live, line({ text: 'no cheat at all' }));
+    expect(live.size).toBe(1);
+    expect(isLoadLine(line({ kind: 'info', text: 'cheats: /x.txt: build 1122334455667788: 6 cheats' }))).toBe(true);
+    expect(isLoadLine(line({ kind: 'info', text: 'play m3 ok' }))).toBe(false);
+  });
+
+  it('keeps the newest lines only', () => {
+    let l: LogLine[] = [];
+    for (let i = 0; i < 5; i++) l = keep(l, line({ text: String(i) }), 3);
+    expect(l.map((x) => x.text)).toEqual(['2', '3', '4']);
+  });
+});
+
+describe('save note', () => {
+  it('names the copy the test build plays on, and the risk elsewhere', () => {
+    const test = 'dev.nxnative.android.test.peanuts';
+    expect(saveNote(test, null, 1)).toBe('One cheat touches the save. Each start from here plays on a fresh copy of the save; the save in Peanuts stays as it was.');
+    expect(saveNote(test, new Date(2026, 0, 1, 14, 2).getTime(), 1)).toBe('Taken at 14:02, before the game started: it plays on the copy, the save in Peanuts stays as it was.');
+    expect(saveNote('dev.nxnative.android.peanutsdev', null, 2)).toBe("2 cheats touch the save. This build plays on the game's own save, and Peanuts takes no backup: copy the save first.");
+    expect(saveNote(test, null, 0).startsWith('No cheat of this file touches the save.')).toBe(true);
+  });
+});

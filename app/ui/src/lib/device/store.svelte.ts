@@ -1,0 +1,266 @@
+import { SvelteMap } from 'svelte/reactivity';
+import { status } from '$lib/status.svelte';
+import { toasts } from '$lib/toasts.svelte';
+import { tauriDevice, type DeviceBackend } from './api';
+import { applyLog, deviceName, gate, isLoadLine, keep, runsHere, type Control, type Live } from './model';
+import type { CheatRow, Discovery, LogLine, SourceRef, Target, TestState } from './types';
+
+const KEY = 'mistel.device';
+
+function load(): { adb: string | null; serial: string | null; pkg: string | null } {
+  try {
+    const raw = JSON.parse(globalThis.localStorage?.getItem(KEY) ?? 'null');
+    const str = (v: unknown) => (typeof v === 'string' && v ? v : null);
+    if (raw) return { adb: str(raw.adb), serial: str(raw.serial), pkg: str(raw.pkg) };
+  } catch {
+    // a broken entry is the same as none
+  }
+  return { adb: null, serial: null, pkg: null };
+}
+
+/** How often the screen looks again: devices, the state while a game runs, the state otherwise, the frame rate. */
+export const EVERY = { devices: 4000, running: 2000, idle: 8000, fps: 10000 };
+
+/** The Test screen's state: the device, the source, what the device says, and the live log. */
+export class DeviceStore {
+  adb = $state<string | null>(null);
+  serial = $state<string | null>(null);
+  pkg = $state<string | null>(null);
+  source = $state<SourceRef | null>(null);
+  /** The game, where a pack holds several. */
+  game = $state<string | null>(null);
+  discovery = $state<Discovery | null>(null);
+  test = $state<TestState | null>(null);
+  error = $state<string | null>(null);
+  busy = $state<null | 'push' | 'start' | 'stop' | 'connect' | 'cheat'>(null);
+  log = $state<LogLine[]>([]);
+  live = new SvelteMap<string, Live>();
+  fps = $state<number | null>(null);
+  control = $state<Control>('unknown');
+  /** When the copy of the save the running game plays on was taken (ms), for a start from here. */
+  copyAt = $state<number | null>(null);
+  /** The form to connect a device over the network shows beside a connected one too. */
+  connectOpen = $state(false);
+  /** Switches set from here, until the device's state shows them. */
+  pending = new SvelteMap<string, boolean>();
+
+  gate = $derived(gate(this.discovery, this.serial, this.pkg, this.source !== null));
+  /** The device and build the screen works with, as one word: effects that follow it start again only when it changes. */
+  targetKey = $derived(this.gate && 'app' in this.gate ? `${this.gate.device.serial}|${this.gate.app.package}` : '');
+  sourceKey = $derived(this.source ? `${this.source.path}|${this.source.inPack ?? ''}|${this.game ?? ''}` : '');
+  running = $derived(this.test !== null && runsHere(this.test));
+
+  private said = new Set<string>();
+
+  constructor(private api: DeviceBackend = tauriDevice) {
+    const s = load();
+    this.adb = s.adb;
+    this.serial = s.serial;
+    this.pkg = s.pkg;
+  }
+
+  get target(): Target | null {
+    const g = this.gate;
+    if (!g || !('app' in g) || g.kind === 'release-only') return null;
+    return { serial: g.device.serial, package: g.app.package, clockSkew: g.device.clockSkew };
+  }
+
+  private save(): void {
+    try {
+      globalThis.localStorage?.setItem(KEY, JSON.stringify({ adb: this.adb, serial: this.serial, pkg: this.pkg }));
+    } catch {
+      // kept for this session only
+    }
+  }
+
+  choose(serial: string | null, pkg: string | null): void {
+    this.serial = serial;
+    this.pkg = pkg;
+    this.save();
+  }
+
+  chooseAdb(path: string | null): void {
+    this.adb = path;
+    this.save();
+    void this.discover();
+  }
+
+  async discover(): Promise<void> {
+    try {
+      const d = await this.api.discover(this.adb);
+      this.discovery = d;
+      const ready = d.devices.find((x) => x.reach === 'ready');
+      status.device = ready ? deviceName(ready) : null;
+    } catch (e) {
+      this.discovery = { adb: { path: this.adb, looked: [], error: String(e) }, devices: [], found: [] };
+    }
+  }
+
+  /** Looks for devices now and every few seconds, until the returned function is called. */
+  watchDevices(): () => void {
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = async () => {
+      await this.discover();
+      if (alive) timer = setTimeout(tick, EVERY.devices);
+    };
+    void tick();
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }
+
+  /** Reads the device's state for the source now. */
+  async refresh(): Promise<void> {
+    const t = this.target;
+    const s = this.source;
+    if (!t || !s) return;
+    try {
+      const next = await this.api.state(this.adb, t, s, this.game);
+      // a switch set from here shows until the device's file says the same
+      for (const [key, on] of this.pending) {
+        if (next.cheats.some((c) => c.key === key && c.on === on)) this.pending.delete(key);
+      }
+      this.test = next;
+      this.error = null;
+    } catch (e) {
+      this.error = String(e);
+    }
+  }
+
+  /** Wakes Peanuts' control door once per device and build, then reads the state often while the game runs. */
+  watchState(): () => void {
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const t = this.target;
+    // another device or file: the last one's state is not this one's
+    this.test = null;
+    this.error = null;
+    const tick = async () => {
+      if (t && !this.said.has(this.targetKey)) {
+        this.said.add(this.targetKey);
+        await this.api.hello(this.adb, t).catch(() => undefined);
+      }
+      await this.refresh();
+      if (alive) timer = setTimeout(tick, this.running ? EVERY.running : EVERY.idle);
+    };
+    void tick();
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }
+
+  /** Follows the device's log for the screen. */
+  followLog(serial: string): () => void {
+    this.log = [];
+    this.live.clear();
+    this.fps = null;
+    this.control = 'unknown';
+    let stop: (() => void) | null = null;
+    let alive = true;
+    this.api
+      .logStart(this.adb, serial, (l) => this.take(l))
+      .then((s) => (alive ? (stop = s) : s()))
+      .catch((e) => toasts.show(`The device's log cannot be read: ${e}`, 'warn'));
+    return () => {
+      alive = false;
+      stop?.();
+    };
+  }
+
+  take(l: LogLine): void {
+    if (l.fps !== null) this.fps = l.fps;
+    if (!l.show) return;
+    if (isLoadLine(l)) this.live.clear();
+    applyLog(this.live, l);
+    this.log = keep(this.log, l);
+  }
+
+  /** Asks the running game for its frame rate every few seconds. */
+  watchFps(): () => void {
+    const t = this.target;
+    if (!t) return () => {};
+    const id = setInterval(() => void this.api.stats(this.adb, t).catch(() => undefined), EVERY.fps);
+    void this.api.stats(this.adb, t).catch(() => undefined);
+    return () => clearInterval(id);
+  }
+
+  async push(): Promise<void> {
+    const t = this.target;
+    if (!t || !this.source || this.busy) return;
+    this.busy = 'push';
+    try {
+      const n = await this.api.push(this.adb, t, this.source, this.game);
+      const later = this.running ? ' Peanuts reads it at the next start of the game.' : '';
+      toasts.show(`Pushed: ${n} ${n === 1 ? 'version' : 'versions'} of the game.${later}`, 'ok');
+      await this.refresh();
+    } catch (e) {
+      toasts.show(`Not pushed: ${e}`, 'bad');
+    } finally {
+      this.busy = null;
+    }
+  }
+
+  async startStop(): Promise<void> {
+    const t = this.target;
+    const s = this.test;
+    if (!t || !s || this.busy) return;
+    const start = !this.running;
+    this.busy = start ? 'start' : 'stop';
+    try {
+      if (start) this.copyAt = null;
+      const r = await this.api.game(this.adb, t, s.file.gameId, start);
+      if (r.ok && r.saveCopy) this.copyAt = Date.now();
+      if (r.ok) toasts.show(start ? (r.saveCopy ? 'The game starts on the device, on a copy of its save' : 'The game starts on the device') : 'The game was stopped', 'ok');
+      else toasts.show(r.message ?? r.error ?? 'Peanuts refused', 'bad');
+      await this.refresh();
+    } catch (e) {
+      toasts.show(String(e), 'bad');
+    } finally {
+      this.busy = null;
+    }
+  }
+
+  async flip(row: CheatRow, on: boolean): Promise<void> {
+    const t = this.target;
+    const s = this.test;
+    if (!t || !s || !row.key || this.busy) return;
+    this.busy = 'cheat';
+    try {
+      const r = await this.api.cheat(this.adb, t, s.file.gameId, row.key, on);
+      if (r.missing) {
+        this.control = 'missing';
+        toasts.show('This Peanuts build cannot switch cheats from a computer yet: use the in-game panel', 'warn');
+      } else if (r.ok) {
+        this.control = 'ready';
+        this.pending.set(row.key, on);
+      } else {
+        toasts.show(r.message ?? r.error ?? 'Peanuts refused', 'bad');
+      }
+    } catch (e) {
+      toasts.show(String(e), 'bad');
+    } finally {
+      this.busy = null;
+    }
+  }
+
+  async connect(address: string, code?: string): Promise<boolean> {
+    if (this.busy) return false;
+    this.busy = 'connect';
+    try {
+      if (code) toasts.show(await this.api.pair(this.adb, address, code), 'ok');
+      else toasts.show(await this.api.connect(this.adb, address), 'ok');
+      await this.discover();
+      return true;
+    } catch (e) {
+      toasts.show(String(e), 'bad');
+      return false;
+    } finally {
+      this.busy = null;
+    }
+  }
+}
+
+export const device = new DeviceStore();

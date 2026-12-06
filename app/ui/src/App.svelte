@@ -7,6 +7,7 @@
   import StatusBar from './shell/StatusBar.svelte';
   import TabStrip from './shell/TabStrip.svelte';
   import TitleBar from './shell/TitleBar.svelte';
+  import Test from './screens/Test.svelte';
   import { commands, palette } from '$lib/commands.svelte';
   import { FAST, ms } from '$lib/motion';
   import { tabType } from '$lib/tabs/registry';
@@ -35,6 +36,8 @@
         {#if tab && view}
           {@const View = view}
           <View {tab} />
+        {:else if workspace.screen === 'test'}
+          <Test />
         {:else if workspace.screen === 'gallery' && import.meta.env.DEV}
           {#await import('./screens/Gallery.svelte') then m}<m.default />{/await}
         {:else}

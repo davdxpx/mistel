@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, Emitter, Manager, State};
 
+pub mod device;
 pub mod editor;
 
 /// What the status bar shows about the backend.
@@ -76,13 +77,158 @@ async fn mncf_save(path: PathBuf, text: String) -> Result<(), String> {
     blocking(move || editor::save(&path, &text)).await
 }
 
+// ---- Test on a device (device.rs): adb is called from here, never from the interface ----
+
+fn adb_program(adb: Option<PathBuf>) -> Result<device::adb::Program, String> {
+    device::find_adb(adb.as_deref())
+        .map(device::adb::Program)
+        .map_err(|looked| format!("adb was not found. Looked in: {}", looked.join(", ")))
+}
+
+/// Every device adb knows, with its Peanuts builds; where adb is not found, where it was looked for.
+#[tauri::command]
+async fn device_discover(
+    app: AppHandle,
+    adb: Option<PathBuf>,
+) -> Result<device::Discovery, String> {
+    blocking(move || {
+        Ok(match device::find_adb(adb.as_deref()) {
+            Ok(p) => device::discover(
+                &device::adb::Program(p.clone()),
+                &p,
+                &app.state::<device::Seen>(),
+            ),
+            Err(looked) => device::Discovery {
+                adb: device::AdbInfo {
+                    looked,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn device_connect(adb: Option<PathBuf>, address: String) -> Result<String, String> {
+    blocking(move || device::connect(&adb_program(adb)?, &address)).await
+}
+
+#[tauri::command]
+async fn device_pair(
+    adb: Option<PathBuf>,
+    address: String,
+    code: String,
+) -> Result<String, String> {
+    blocking(move || device::pair(&adb_program(adb)?, &address, &code)).await
+}
+
+/// What the Test screen shows for a cheat file or pack on a device.
+#[tauri::command]
+async fn device_state(
+    adb: Option<PathBuf>,
+    request: device::StateRequest,
+) -> Result<device::TestState, String> {
+    blocking(move || {
+        let loaded = device::load(&request.source)?;
+        device::state(&adb_program(adb)?, &request, &loaded)
+    })
+    .await
+}
+
+/// Puts the source into the game's cheats folder in Peanuts; the number of builds written.
+#[tauri::command]
+async fn device_push(adb: Option<PathBuf>, request: device::StateRequest) -> Result<usize, String> {
+    blocking(move || {
+        let loaded = device::load(&request.source)?;
+        device::push(&adb_program(adb)?, &request, &loaded)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn device_hello(
+    adb: Option<PathBuf>,
+    target: device::Target,
+) -> Result<device::Said, String> {
+    blocking(move || device::hello(&adb_program(adb)?, &target)).await
+}
+
+/// Starts (`start`) or ends the game on the device.
+#[tauri::command]
+async fn device_game(
+    adb: Option<PathBuf>,
+    target: device::Target,
+    title: String,
+    start: bool,
+) -> Result<device::Said, String> {
+    blocking(move || device::run_game(&adb_program(adb)?, &target, &title, start)).await
+}
+
+#[tauri::command]
+async fn device_cheat(
+    adb: Option<PathBuf>,
+    target: device::Target,
+    title: String,
+    key: String,
+    on: bool,
+) -> Result<device::Said, String> {
+    blocking(move || device::set_cheat(&adb_program(adb)?, &target, &title, &key, on)).await
+}
+
+#[tauri::command]
+async fn device_stats(
+    adb: Option<PathBuf>,
+    target: device::Target,
+) -> Result<device::Said, String> {
+    blocking(move || device::ask_stats(&adb_program(adb)?, &target)).await
+}
+
+/// Follows the device's log: `device-log` events, one a line about cheats.
+#[tauri::command]
+fn device_log_start(
+    app: AppHandle,
+    stream: State<'_, device::log::Stream>,
+    adb: Option<PathBuf>,
+    serial: String,
+) -> Result<(), String> {
+    let program = adb_program(adb)?;
+    stream.start(&program, &serial, 300, move |line| {
+        let _ = app.emit("device-log", line);
+    })
+}
+
+#[tauri::command]
+fn device_log_stop(stream: State<'_, device::log::Stream>) {
+    stream.stop();
+}
+
 /// Starts the app.
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(editor::EditorState::default()))
+        .manage(device::log::Stream::default())
+        .manage(device::Seen::default())
         .invoke_handler(tauri::generate_handler![
-            app_info, mncf_read, mncf_parse, mncf_edit, mncf_check, mncf_save
+            app_info,
+            mncf_read,
+            mncf_parse,
+            mncf_edit,
+            mncf_check,
+            mncf_save,
+            device_discover,
+            device_connect,
+            device_pair,
+            device_state,
+            device_push,
+            device_hello,
+            device_game,
+            device_cheat,
+            device_stats,
+            device_log_start,
+            device_log_stop
         ])
         .run(tauri::generate_context!())
         .expect("the Mistel window could not start");
