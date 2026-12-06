@@ -790,7 +790,7 @@ file_version = \"{v}\""
     fn one_run_of_a_kind_at_a_time_keeps_its_own_stop() {
         let runs = Runs::default();
         let first = runs.start("scan").unwrap();
-        assert_eq!(runs.start("scan").unwrap_err().kind(), "value");
+        assert_eq!(runs.start("scan").err().map(|e| e.kind()), Some("value"));
         assert!(runs.cancel("scan"));
         assert!(
             first.cancel.is_cancelled(),
