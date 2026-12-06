@@ -11,7 +11,7 @@ Built with [Tauri 2](https://tauri.app): a Rust backend and the system's web vie
 | The components of the design system, with motion, and the command palette | Done |
 | The editor: every open `.mncf` file in its own tab, the cheat tree, Form and Source views of the same file kept in step, run modes, buttons, tags, values (only the numbers an `fmov` can hold), places per build, and a live check with the listing of the game's code where a dump is there | Done |
 | Library, Packs, Import and convert, Port, Release and sign, Test on a device, Muninn, Settings | Empty frames; each screen comes with its own area |
-| Installers for Windows and Linux; `.mncf` and `.mncp` files open in Mistel by double click, always in the one open window; a release workflow; in-app updates, off until an update key exists ([RELEASING.md](RELEASING.md)) | Done |
+| Installers for Windows and Linux; `.mncf` and `.mncp` files open in Mistel by double click, always in the one open window; a release workflow; in-app updates, signed offline by the maintainer ([RELEASING.md](RELEASING.md)) | Done |
 
 ## Install
 
