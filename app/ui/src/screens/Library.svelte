@@ -167,7 +167,7 @@
       <div class="sect">
         <span class="h3">Where these cheats run</span>
         {#each where as w (w.path)}
-          <div class="place"><span class="two"><span class="wname">{w.name}</span><span class="meta mono">{w.path}</span></span><span class="st {w.cls}">{w.text}</span></div>
+          <div class="place"><span class="two"><span class="wname">{w.name}</span><span class="meta mono" title={w.path}>{w.path}</span></span><span class="st {w.cls}">{w.text}</span></div>
         {:else}
           <span class="note">No places yet. Add a device's cheats folder or an SD card under Folders.</span>
         {/each}
@@ -201,5 +201,6 @@
   .place { display: flex; align-items: center; gap: 10px; }
   .place .two { flex: 1; }
   .wname { font-weight: 500; }
+  .two .mono.meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .acts { border-bottom: 0; flex-direction: row; flex-wrap: wrap; gap: 8px; }
 </style>

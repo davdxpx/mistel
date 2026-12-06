@@ -180,7 +180,7 @@
         {#each library.config.targets as t (t.path)}
           <div class="target">
             <Checkbox bind:checked={() => !off[t.path], (v) => (off[t.path] = !v)} disabled={!!copying}>
-              <span class="two"><span class="tname">{t.name}</span><span class="meta mono">{t.path}</span></span>
+              <span class="two"><span class="tname">{t.name}</span><span class="meta mono" title={t.path}>{t.path}</span></span>
             </Checkbox>
             <span class="st {placeStates[t.path]?.cls ?? 'mute'}">{placeStates[t.path]?.text ?? ''}</span>
           </div>
@@ -225,8 +225,10 @@
   .signer { color: var(--ink2); }
   .more { padding: 12px 24px; }
   .none { padding: 12px 18px; margin: 0; }
-  .target { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: center; }
+  .target { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: center; }
+  .target > :global(.chk) { min-width: 0; }
   .tname { font-weight: 500; }
+  .two .mono.meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .copying { display: flex; align-items: center; gap: 10px; }
   .last { border-bottom: 0; }
   .btns { display: flex; gap: 8px; }
