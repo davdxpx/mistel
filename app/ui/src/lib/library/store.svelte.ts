@@ -123,7 +123,8 @@ class LibraryStore {
     const rs = rows(this.index, this.keys);
     status.badges.library = rs.filter((r) => r.state === 'new').length || undefined;
     const d = this.index.dumps;
-    status.dumps = d.length ? `${this.config.dumpFolders[0] ?? d[0].path}, ${d.reduce((n, x) => n + x.modules.length, 0)} modules` : null;
+    const mods = d.reduce((n, x) => n + x.modules.length, 0);
+    status.dumps = d.length ? `${this.config.dumpFolders[0] ?? d[0].path}, ${mods} module${mods === 1 ? '' : 's'}` : null;
     const key = this.keys.find((k) => k.state === 'active');
     if (key) status.signingKey = key.name;
   }
