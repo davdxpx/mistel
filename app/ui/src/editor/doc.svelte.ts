@@ -10,7 +10,7 @@ export interface DocOptions {
   /** Where unsaved text waits, so that it survives a closed window. */
   drafts?: { getItem(k: string): string | null; setItem(k: string, v: string): void; removeItem(k: string): void } | null;
   /** The dump folders the check reads code from. */
-  dumps?: () => string[];
+  dumps?: () => string[] | Promise<string[]>;
 }
 
 /** How long typing in the source waits before the form follows, and before the check runs, in ms. */
@@ -190,7 +190,7 @@ export class Doc {
     const seq = ++this.#checkSeq;
     const cheat = this.sel;
     try {
-      const c = await this.#api.check({ text: this.text, cheat, build: this.build, dumps: this.#opts.dumps?.() ?? [] });
+      const c = await this.#api.check({ text: this.text, cheat, build: this.build, dumps: (await this.#opts.dumps?.()) ?? [] });
       if (seq !== this.#checkSeq) return;
       this.check = c;
       this.checkedCheat = cheat;
