@@ -79,9 +79,12 @@ export class ReleaseStore {
   async open(path: string, own: KeyRow[], index: Index | null): Promise<boolean> {
     if (this.busy) return false;
     this.#reset();
+    const mine = this.#seq;
     this.busy = 'open';
     try {
       const o = await this.api.open(path);
+      // a new pack or another file came first while this one was read
+      if (mine !== this.#seq) return false;
       this.opened = o;
       this.url = o.url ?? '';
       this.name = o.name;
@@ -212,6 +215,7 @@ export class ReleaseStore {
    * the release goes on only on a yes. Returns what was written, or null.
    */
   async release(folder: string | null, replace: (path: string, version: string | null) => Promise<boolean>): Promise<Written | null> {
+    if (this.busy) return null;
     await this.refresh();
     if (!this.ready) return null;
     this.busy = 'write';
@@ -228,6 +232,7 @@ export class ReleaseStore {
       const more = w.packs.length ? `, and ${w.packs.map(([p, v]) => `${p.split(/[\\/]/).pop()} v${v}`).join(', ')}` : '';
       toasts.show(`Released v${w.version}${w.signedBy.length ? `, signed by ${w.signedBy.join(' and ')}` : ''}${more}`, 'ok');
       for (const e of w.packErrors) toasts.show(`Not in the pack: ${e}`, 'warn');
+      if (w.copyError) toasts.show(`Released over the file, but the copy was not written: ${w.copyError}`, 'warn');
       return w;
     } catch (e) {
       toasts.show(`Not released: ${message(e)}`, 'bad');

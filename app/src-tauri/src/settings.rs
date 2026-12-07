@@ -6,6 +6,7 @@
 //! and leaves the file as it was, so that no folder is lost and an older Mistel still finds its own.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use mistel_core::error::{io_error, write_atomic};
 use mistel_core::keystore::{KeyInfo, Keychain, Keys, SecretStore};
@@ -54,6 +55,15 @@ fn settings_file(dir: &Path) -> PathBuf {
 /// The settings; the first time, the folders of an older `library.json`. A file that does not read is an error, never
 /// taken as empty, so that a broken file is never written over with nothing.
 pub fn load(dir: &Path) -> Result<Settings> {
+    let _one = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    load_unlocked(dir)
+}
+
+/// One read-change-write of the settings file at a time, so that two windows of work never write over each other's
+/// folders (and a first start takes `library.json` over once).
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn load_unlocked(dir: &Path) -> Result<Settings> {
     let file = settings_file(dir);
     match std::fs::read(&file) {
         Ok(data) => {
@@ -98,11 +108,55 @@ pub fn library_config(dir: &Path) -> Result<Config> {
 
 /// The Library's folders put back into the settings, the rest of them kept.
 pub fn set_library_config(dir: &Path, c: &Config) -> Result<()> {
-    let mut s = load(dir)?;
-    s.folders = c.folders.clone();
-    s.dump_folders = c.dump_folders.clone();
-    s.targets = c.targets.clone();
-    save(dir, &s)
+    change(dir, |s| {
+        s.folders = c.folders.clone();
+        s.dump_folders = c.dump_folders.clone();
+        s.targets = c.targets.clone();
+    })
+    .map(|_| ())
+}
+
+/// Changes the settings in one read and write that nothing else comes between; returns them as written.
+pub fn change(dir: &Path, f: impl FnOnce(&mut Settings)) -> Result<Settings> {
+    let _one = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut s = load_unlocked(dir)?;
+    f(&mut s);
+    save(dir, &s)?;
+    Ok(s)
+}
+
+/// The settings the Settings screen changes; the folders change through the Library's commands.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Patch {
+    #[serde(default, with = "maybe")]
+    pub output_folder: Option<Option<PathBuf>>,
+    pub author: Option<String>,
+    pub ask_unknown_keys: Option<bool>,
+}
+
+/// A field that is left out (None) apart from one set to null (Some(None)).
+mod maybe {
+    use serde::{Deserialize, Deserializer};
+    pub fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        d: D,
+    ) -> Result<Option<Option<T>>, D::Error> {
+        Option::<T>::deserialize(d).map(Some)
+    }
+}
+
+pub fn patch(dir: &Path, p: &Patch) -> Result<Settings> {
+    change(dir, |s| {
+        if let Some(o) = &p.output_folder {
+            s.output_folder = o.clone();
+        }
+        if let Some(a) = &p.author {
+            s.author = a.trim().to_string();
+        }
+        if let Some(k) = p.ask_unknown_keys {
+            s.ask_unknown_keys = k;
+        }
+    })
 }
 
 // ---- keys ----
@@ -154,8 +208,9 @@ pub fn key_rows(keys: &Keys, keychain_ok: bool) -> Result<Vec<KeyRow>> {
     keys.list()?
         .into_iter()
         .map(|info| {
+            // one entry the keychain will not give (locked, denied, not a key) leaves the others listed
             let has_secret = if keychain_ok {
-                Some(keys.has_secret(&info.key_id)?)
+                keys.has_secret(&info.key_id).ok()
             } else {
                 None
             };
@@ -300,6 +355,63 @@ mod tests {
         };
         save(&e, &s).unwrap();
         assert_eq!(load(&e).unwrap(), s);
+    }
+
+    #[test]
+    fn a_patch_changes_only_what_it_names() {
+        let d = tmp("patch");
+        save(
+            &d,
+            &Settings {
+                folders: vec![PathBuf::from("cheats")],
+                output_folder: Some(PathBuf::from("released")),
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        let p: Patch = serde_json::from_str(r#"{"author":"  Mine "}"#).unwrap();
+        let s = patch(&d, &p).unwrap();
+        assert_eq!(s.author, "Mine");
+        assert_eq!(s.output_folder, Some(PathBuf::from("released")));
+        assert_eq!(s.folders, [PathBuf::from("cheats")]);
+        let p: Patch =
+            serde_json::from_str(r#"{"outputFolder":null,"askUnknownKeys":false}"#).unwrap();
+        let s = patch(&d, &p).unwrap();
+        assert_eq!((s.output_folder, s.ask_unknown_keys), (None, false));
+        assert_eq!(load(&d).unwrap().author, "Mine");
+    }
+
+    /// A keychain where one entry is broken: the others are listed all the same.
+    struct OneBad(MemoryStore, String);
+    impl SecretStore for OneBad {
+        fn put(&self, k: &str, s: &mistel_core::Seed) -> Result<()> {
+            self.0.put(k, s)
+        }
+        fn get(&self, k: &str) -> Result<Option<mistel_core::Seed>> {
+            if k == self.1 {
+                return Err(Error::Keychain("the keychain holds no ed25519 key".into()));
+            }
+            self.0.get(k)
+        }
+        fn delete(&self, k: &str) -> Result<()> {
+            self.0.delete(k)
+        }
+    }
+
+    #[test]
+    fn one_broken_keychain_entry_leaves_the_others_listed() {
+        let d = tmp("onebad");
+        let keys = Keys::new(&d, Box::new(MemoryStore::default()));
+        let a = keys.create("Mine").unwrap();
+        let b = keys.create("Mine 2027").unwrap();
+        let store = OneBad(MemoryStore::default(), a.key_id.clone());
+        let seed = mistel_core::keys::new_seed().unwrap();
+        store.0.put(&b.key_id, &seed).unwrap();
+        let rows = key_rows(&Keys::new(&d, Box::new(store)), true).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.has_secret).collect::<Vec<_>>(),
+            [None, Some(true)]
+        );
     }
 
     struct Broken;

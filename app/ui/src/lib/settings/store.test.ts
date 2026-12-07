@@ -11,7 +11,7 @@ function backend(over: Partial<SettingsBackend> = {}): SettingsBackend & { file:
   const b: SettingsBackend & { file: Settings } = {
     file: { ...DEFAULT_SETTINGS, folders: ['C:/Cheats'] } as Settings,
     read: vi.fn(async () => structuredClone(b.file)),
-    write: vi.fn(async (s: Settings) => void (b.file = structuredClone(s))),
+    patch: vi.fn(async (c) => (b.file = { ...structuredClone(b.file), ...c })),
     folders: vi.fn(async () => ({ config: '/config', data: '/data' })),
     keychain: vi.fn(async () => ({ ok: true, message: null })),
     keys: vi.fn(async () => [MINE]),
@@ -47,14 +47,29 @@ describe('settings store', () => {
     expect(status.signingKey).toBe('Mine');
   });
 
-  it('keeps folders the Library wrote while it changes its own settings', async () => {
+  it('changes only what it names and keeps folders the Library wrote meanwhile', async () => {
     const api = backend();
     const s = new SettingsStore(api);
     await s.load();
     api.file.dumpFolders = ['D:/Dumps']; // written by the Library meanwhile
     expect(await s.patch({ author: 'Mine' })).toBe(true);
+    expect(api.patch).toHaveBeenCalledWith({ author: 'Mine' });
     expect(api.file).toMatchObject({ author: 'Mine', folders: ['C:/Cheats'], dumpFolders: ['D:/Dumps'] });
     expect(s.settings.dumpFolders).toEqual(['D:/Dumps']);
+  });
+
+  it('a late answer about a key text is dropped', async () => {
+    let first: (t: { keys: never[]; revoked: string[] }) => void = () => {};
+    const api = backend({
+      trustPreview: vi.fn()
+        .mockImplementationOnce(() => new Promise((r) => (first = r)))
+        .mockImplementationOnce(async () => ({ keys: [], revoked: ['new'] })),
+    });
+    const s = new SettingsStore(api);
+    const old = s.previewTrust({ text: 'old' });
+    expect(await s.previewTrust({ text: 'new' })).toEqual({ keys: [], revoked: ['new'] });
+    first({ keys: [], revoked: ['old'] });
+    expect(await old).toBeUndefined();
   });
 
   it('says why a key step failed and reads the keys again', async () => {

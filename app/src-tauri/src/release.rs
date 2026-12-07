@@ -186,15 +186,22 @@ fn history_of(history: &Path, id: &str, pack: bool) -> Vec<Candidate> {
             })
         })
         .collect();
-    out.sort_by(|a, b| {
-        update::compare(
-            b.version.as_deref().unwrap_or("0"),
-            a.version.as_deref().unwrap_or("0"),
-        )
-        .unwrap_or(0)
-        .cmp(&0)
-    });
+    // newest first; a file whose version is no version (put there by hand) goes last
+    out.sort_by_key(|c| std::cmp::Reverse(version_key(c.version.as_deref())));
     out
+}
+
+/// A version as numbers to order by: a total order, also for words that are no version (they come first).
+fn version_key(v: Option<&str>) -> (bool, Vec<u128>) {
+    match v.filter(|v| update::is_version(v)) {
+        Some(v) => (
+            true,
+            v.split('.')
+                .map(|p| p.parse().unwrap_or(u128::MAX))
+                .collect(),
+        ),
+        None => (false, vec![]),
+    }
 }
 
 fn cheat_items(f: &MncfFile) -> Vec<Item> {
@@ -1387,6 +1394,8 @@ pub struct Written {
     pub packs: Vec<(PathBuf, String)>,
     /// Packs that could not take it, with why. The file's release stands.
     pub pack_errors: Vec<String>,
+    /// Why the copy into the folder was not written, where it was not. The release over the file stands.
+    pub copy_error: Option<String>,
 }
 
 /// What a write did: it wrote, or it found a file where the copy would go and asks first.
@@ -1477,11 +1486,18 @@ fn write_checked(
         std::fs::create_dir_all(dir).map_err(|e| io_error(dir, &e))?;
     }
     write_atomic(path, data)?;
-    check().inspect_err(|_| {
-        let _ = match &before {
+    check().map_err(|e| {
+        let back = match &before {
             Some(b) => write_atomic(path, b),
             None => std::fs::remove_file(path).map_err(|e| io_error(path, &e)),
         };
+        match back {
+            Ok(()) => e,
+            Err(b) => Error::Io(format!(
+                "{e}; and the old bytes could not be put back ({b}): check {} by hand",
+                path.display()
+            )),
+        }
     })
 }
 
@@ -1531,16 +1547,33 @@ fn update_pack(
         .ok_or_else(|| Error::Value("a file without an id cannot be found in a pack".into()))?;
     let pack = read_pack(&read_limited(pack_path, mncf::pack::MAX_TOTAL)?, None)?;
     let mut found = false;
-    let files: Vec<(String, Vec<u8>)> = pack
-        .files
-        .iter()
-        .map(|f| {
-            let bytes = f.data.clone().unwrap_or_default();
-            let same = mncf::load(&bytes, None).is_ok_and(|m| m.id.as_deref() == Some(id));
-            found |= same;
-            (f.path.clone(), if same { data.to_vec() } else { bytes })
-        })
-        .collect();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for f in &pack.files {
+        let bytes = f.data.clone().unwrap_or_default();
+        let there = mncf::load(&bytes, None)
+            .ok()
+            .filter(|m| m.id.as_deref() == Some(id));
+        if let Some(m) = &there {
+            // never back to an older version of the file than the pack holds
+            if !update::above(file.file_version.as_deref(), m.file_version.as_deref()) {
+                return Err(Error::Value(format!(
+                    "{} holds {} of {} already, not older than this one",
+                    pack_path.display(),
+                    v(m.file_version.as_deref()),
+                    id
+                )));
+            }
+            found = true;
+        }
+        files.push((
+            f.path.clone(),
+            if there.is_some() {
+                data.to_vec()
+            } else {
+                bytes
+            },
+        ));
+    }
     if !found {
         return Err(Error::Value(format!(
             "{} holds no version of {}",
@@ -1657,11 +1690,19 @@ pub fn write(
     }
     let check = |p: &Path| verify(p, &data, &version, &kids, cx.trust, d.pack);
     let mut lines = write_checked(&main, &data, || check(&main))?;
+    // the release over the file stands once it is written: a copy that fails is said, and the rest goes on
+    let mut copy_error = None;
     let copy = match copy.filter(|c| *c != main) {
-        Some(c) => {
-            lines.extend(write_checked(&c, &data, || check(&c))?);
-            Some(c)
-        }
+        Some(c) => match write_checked(&c, &data, || check(&c)) {
+            Ok(l) => {
+                lines.extend(l);
+                Some(c)
+            }
+            Err(e) => {
+                copy_error = Some(format!("{}: {}", c.display(), e));
+                None
+            }
+        },
         None => None,
     };
     // the history: what the next release takes as the version players have
@@ -1704,6 +1745,7 @@ pub fn write(
         lines,
         packs,
         pack_errors,
+        copy_error,
     }))
 }
 

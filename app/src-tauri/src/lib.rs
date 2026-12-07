@@ -352,9 +352,10 @@ fn settings_read(app: AppHandle) -> CoreResult<settings::Settings> {
     settings::load(&config_dir(&app)?)
 }
 
+/// Changes the settings the Settings screen sets, in one read and write; returns them as written.
 #[tauri::command]
-fn settings_write(app: AppHandle, settings: settings::Settings) -> CoreResult<()> {
-    settings::save(&config_dir(&app)?, &settings)
+fn settings_patch(app: AppHandle, patch: settings::Patch) -> CoreResult<settings::Settings> {
+    settings::patch(&config_dir(&app)?, &patch)
 }
 
 /// Where Mistel keeps its settings and its own data, for the About section.
@@ -647,7 +648,7 @@ pub fn run() {
             convert::convert_save,
             convert::convert_back,
             settings_read,
-            settings_write,
+            settings_patch,
             app_folders,
             keychain_state,
             keys_list,

@@ -142,7 +142,9 @@
   }
 
   async function trustPreview() {
-    trustSeen = trustText.trim() || trustFile ? await s.previewTrust({ text: trustText.trim() || undefined, path: trustText.trim() ? undefined : (trustFile ?? undefined), name: trustName.trim() || undefined }) : null;
+    if (!trustText.trim() && !trustFile) return void (trustSeen = null);
+    const r = await s.previewTrust({ text: trustText.trim() || undefined, path: trustText.trim() ? undefined : (trustFile ?? undefined), name: trustName.trim() || undefined });
+    if (r !== undefined) trustSeen = r;
   }
 
   async function trustPick() {

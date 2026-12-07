@@ -59,7 +59,7 @@
   async function open(path: string) {
     await settingsStore.load();
     if (await release.open(path, settingsStore.keys, library.index)) return;
-    toasts.show(`Cannot release ${baseName(path)}: ${release.error}`, 'bad');
+    if (release.error) toasts.show(`Cannot release ${baseName(path)}: ${release.error}`, 'bad');
   }
 
   async function pickFile() {
@@ -144,20 +144,28 @@
   }
 
   /** Signs and writes: over the file, or for a new pack into the folder for releases; `toFolder` also into a folder. */
+  let going = false;
+
   async function go(toFolder: boolean) {
-    if (!release.ready) return;
-    if (!(await editorReady())) return;
-    let folder: string | null = null;
-    if (toFolder || release.creating) {
-      const f = await folderFor(toFolder);
-      if (f === undefined) return;
-      folder = f;
+    // one release at a time, also while its questions are open
+    if (!release.ready || going) return;
+    going = true;
+    try {
+      if (!(await editorReady())) return;
+      let folder: string | null = null;
+      if (toFolder || release.creating) {
+        const f = await folderFor(toFolder);
+        if (f === undefined) return;
+        folder = f;
+      }
+      const w = await release.release(folder, askReplace);
+      if (!w) return;
+      reloadPath(w.path);
+      void library.scan();
+      await release.reopen(w, settingsStore.keys, library.index);
+    } finally {
+      going = false;
     }
-    const w = await release.release(folder, askReplace);
-    if (!w) return;
-    reloadPath(w.path);
-    void library.scan();
-    await release.reopen(w, settingsStore.keys, library.index);
   }
 
   $effect(() => {

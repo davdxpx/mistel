@@ -891,3 +891,114 @@ fn the_signature_of_what_goes_to_a_device() {
     );
     assert_eq!(signature(&pack, Some(&t)).unwrap(), "verified");
 }
+
+#[test]
+fn review_a_copy_that_fails_leaves_the_release_standing_and_said() {
+    let mut w = World::new("copyfail");
+    let mine = w.key("Mine");
+    let src = w.t.put(
+        "lumen.mncf",
+        file(
+            "id = \"example.org/lumen\"\n",
+            &[("money", "Money", AT_OFFSET)],
+        ),
+    );
+    // a file where the folder would be: the copy cannot be made
+    let blocked = w.t.put("blocked", "a file, not a folder");
+    let Outcome::Written(out) = w
+        .write(&draft(&src, &[&mine]), Some(&blocked), false)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(out.copy.is_none());
+    assert!(out
+        .copy_error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("blocked"));
+    assert_eq!(
+        mncf::load(&std::fs::read(&src).unwrap(), None)
+            .unwrap()
+            .file_version
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        open(&src, None, &w.history()).unwrap().history.len(),
+        1,
+        "the history has it"
+    );
+}
+
+#[test]
+fn review_a_pack_never_goes_back_to_an_older_copy() {
+    let mut w = World::new("packnewer");
+    let mine = w.key("Mine");
+    let v9 = file(
+        "id = \"example.org/lumen\"\nfile_version = \"9\"\n",
+        &[("money", "Money", AT_OFFSET)],
+    );
+    let pack = pack_of(
+        &w,
+        "packs/fav.mncp",
+        "Fav",
+        &[("lumen.mncf", v9)],
+        "2",
+        &[&mine],
+    );
+    let before = std::fs::read(&pack).unwrap();
+    let src = w.t.put(
+        "lumen.mncf",
+        file(
+            "id = \"example.org/lumen\"\nfile_version = \"5\"\n",
+            &[("money", "Money", AT_OFFSET)],
+        ),
+    );
+    let mut d = draft(&src, &[&mine]);
+    d.packs = vec![pack.clone()];
+    let out = w.written(&d, None);
+    assert_eq!(out.version, "6");
+    assert!(
+        out.pack_errors[0].contains("holds v9 of example.org/lumen already"),
+        "{:?}",
+        out.pack_errors
+    );
+    assert_eq!(
+        std::fs::read(&pack).unwrap(),
+        before,
+        "the pack is as it was"
+    );
+}
+
+#[test]
+fn review_a_history_file_without_a_version_sorts_last() {
+    let mut w = World::new("histsort");
+    let mine = w.key("Mine");
+    let src = w.t.put(
+        "lumen.mncf",
+        file(
+            "id = \"example.org/lumen\"\n",
+            &[("money", "Money", AT_OFFSET)],
+        ),
+    );
+    w.written(&draft(&src, &[&mine]), None);
+    let dir = history_folder(&w.history(), "example.org/lumen");
+    for (n, v) in [("a", "abc"), ("b", "10"), ("c", "x.y"), ("d", "2")] {
+        std::fs::write(
+            dir.join(format!("{n}.mncf")),
+            file(
+                &format!("id = \"example.org/lumen\"\nfile_version = \"{v}\"\n"),
+                &[("money", "Money", AT_OFFSET)],
+            ),
+        )
+        .unwrap();
+    }
+    let o = open(&src, None, &w.history()).unwrap();
+    let order: Vec<_> = o
+        .history
+        .iter()
+        .map(|c| c.version.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(&order[..3], ["10", "2", "1"]);
+}

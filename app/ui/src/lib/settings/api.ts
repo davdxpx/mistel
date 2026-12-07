@@ -16,6 +16,8 @@ export interface Settings {
 
 export const DEFAULT_SETTINGS: Settings = { folders: [], dumpFolders: [], targets: [], outputFolder: null, author: '', askUnknownKeys: true };
 
+export type SettingsPatch = Partial<Pick<Settings, 'outputFolder' | 'author' | 'askUnknownKeys'>>;
+
 /** A key with whether this computer's keychain holds its secret; null where the keychain does not answer. */
 export interface KeyRow extends KeyInfo {
   hasSecret: boolean | null;
@@ -51,7 +53,8 @@ export interface KeySource {
 
 export interface SettingsBackend {
   read(): Promise<Settings>;
-  write(s: Settings): Promise<void>;
+  /** Changes these settings in one read and write on the Rust side; the folders change through the Library. */
+  patch(change: SettingsPatch): Promise<Settings>;
   folders(): Promise<AppFolders>;
   keychain(): Promise<KeychainState>;
   keys(): Promise<KeyRow[]>;
@@ -80,7 +83,7 @@ const src = (s: KeySource) => ({ text: s.text ?? null, path: s.path ?? null, nam
 
 export const tauriSettings: SettingsBackend = {
   read: () => invoke('settings_read'),
-  write: (settings) => invoke('settings_write', { settings }),
+  patch: (patch) => invoke('settings_patch', { patch }),
   folders: () => invoke('app_folders'),
   keychain: () => invoke('keychain_state'),
   keys: () => invoke('keys_list'),

@@ -19,7 +19,7 @@ const preview = (over: Partial<Preview> = {}): Preview => ({
   notes: [], keyNote: { text: 'Signed with both', state: 'ok' }, id: 'example.org/lumen', url: null, fileName: 'lumen-drift.mncf', ...over,
 });
 
-const written: Outcome = { outcome: 'written', path: '/cheats/lumen-drift.mncf', copy: null, version: '5', signedBy: ['Mine', 'Mine 2027'], lines: [], packs: [], packErrors: [] };
+const written: Outcome = { outcome: 'written', path: '/cheats/lumen-drift.mncf', copy: null, version: '5', signedBy: ['Mine', 'Mine 2027'], lines: [], packs: [], packErrors: [], copyError: null };
 
 type Api = { open: Mock<ReleaseBackend['open']>; preview: Mock<ReleaseBackend['preview']>; write: Mock<ReleaseBackend['write']> };
 
@@ -107,6 +107,31 @@ describe('release store', () => {
     expect(r.result?.signedBy).toEqual(['Mine', 'Mine 2027']);
     expect(await r.release('/out', ask)).toBeNull();
     expect(api.write).toHaveBeenCalledTimes(3);
+  });
+
+  it('one release at a time', async () => {
+    let done: (o: Outcome) => void = () => {};
+    const api = backend({ write: vi.fn(() => new Promise<Outcome>((res) => (done = res))) });
+    const r = new ReleaseStore(api);
+    await r.open(OPENED.path, [MINE, NEW], null);
+    const first = r.release(null, async () => true);
+    await vi.waitFor(() => expect(api.write).toHaveBeenCalledTimes(1));
+    expect(await r.release(null, async () => true)).toBeNull();
+    done(written);
+    expect((await first)?.version).toBe('5');
+    expect(api.write).toHaveBeenCalledTimes(1);
+  });
+
+  it('a new pack started while a file is read wins', async () => {
+    let read: (o: Opened) => void = () => {};
+    const api = backend({ open: vi.fn(() => new Promise<Opened>((res) => (read = res))) });
+    const r = new ReleaseStore(api);
+    const opening = r.open(OPENED.path, [MINE, NEW], null);
+    r.startPack([], [MINE, NEW], '');
+    read(structuredClone(OPENED));
+    expect(await opening).toBe(false);
+    expect(r.creating).toBe(true);
+    expect(r.opened).toBeNull();
   });
 
   it('a new pack starts with its files and the newest key', async () => {

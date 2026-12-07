@@ -3,7 +3,7 @@ import type { CoreError, KeyInfo } from '../library/types';
 import { inTauri, status } from '../status.svelte';
 import { toasts } from '../toasts.svelte';
 import { workspace } from '../workspace.svelte';
-import { DEFAULT_SETTINGS, tauriSettings, type AppFolders, type KeychainState, type KeyRow, type KeySource, type Settings, type SettingsBackend, type Trusted, type TrustedKey } from './api';
+import { DEFAULT_SETTINGS, tauriSettings, type AppFolders, type KeychainState, type KeyRow, type KeySource, type Settings, type SettingsBackend, type SettingsPatch, type Trusted, type TrustedKey } from './api';
 import type { SectionId } from './model';
 
 const message = (e: unknown): string => (e as CoreError)?.message ?? String(e);
@@ -66,12 +66,10 @@ export class SettingsStore {
     status.signingKey = key?.name ?? null;
   }
 
-  /** Changes some settings; the rest is read fresh first, so that the Library's folders written meanwhile stay. */
-  async patch(change: Partial<Settings>): Promise<boolean> {
+  /** Changes some settings; the Rust side reads, changes and writes in one step, so folders written meanwhile stay. */
+  async patch(change: SettingsPatch): Promise<boolean> {
     try {
-      const now = { ...(await this.api.read()), ...change };
-      await this.api.write(now);
-      this.settings = now;
+      this.settings = await this.api.patch(change);
       return true;
     } catch (e) {
       toasts.show(`Not saved: ${message(e)}`, 'bad');
@@ -81,7 +79,13 @@ export class SettingsStore {
 
   /** The Library's folders, through the Library, so that it scans again. */
   async setFolders(change: Partial<Pick<Settings, 'folders' | 'dumpFolders' | 'targets'>>): Promise<void> {
-    await library.loadConfig().catch(() => undefined);
+    try {
+      // the lists as they are now, never an empty start that would write over them
+      await library.loadConfig();
+    } catch (e) {
+      toasts.show(`Not saved: ${message(e)}`, 'bad');
+      return;
+    }
     const c = { ...$state.snapshot(library.config), ...change };
     await library.setConfig(c);
     this.settings = { ...this.settings, ...c };
@@ -142,12 +146,13 @@ export class SettingsStore {
   }
 
   /** What a pasted text or a picked file gives, before it is added; an error in words where it gives nothing. */
-  async previewTrust(src: KeySource): Promise<Trusted | string> {
-    try {
-      return await this.api.trustPreview(src);
-    } catch (e) {
-      return message(e);
-    }
+  #previewSeq = 0;
+
+  async previewTrust(src: KeySource): Promise<Trusted | string | undefined> {
+    const seq = ++this.#previewSeq;
+    const r = await this.api.trustPreview(src).catch((e) => message(e));
+    // an answer for text the box no longer holds is dropped
+    return seq === this.#previewSeq ? r : undefined;
   }
 
   async addTrust(src: KeySource): Promise<TrustedKey[] | null> {

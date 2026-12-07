@@ -188,9 +188,7 @@ impl Keys {
         if let Some(dir) = self.file.parent() {
             std::fs::create_dir_all(dir).map_err(|e| io_error(dir, &e))?;
         }
-        let tmp = self.file.with_extension("toml.new");
-        std::fs::write(&tmp, text).map_err(|e| io_error(&tmp, &e))?;
-        std::fs::rename(&tmp, &self.file).map_err(|e| io_error(&self.file, &e))
+        crate::error::write_atomic(&self.file, text.as_bytes())
     }
 
     fn find(keys: &[KeyInfo], kid: &str) -> Result<usize> {
@@ -454,7 +452,9 @@ pub fn open_backup(text: &str, passphrase: &str) -> Result<(String, Seed)> {
         return Err(bad("an unknown format"));
     }
     let (m, t) = (n("m_cost")?, n("t_cost")?);
-    if !(8..=4 * 1024 * 1024).contains(&m) || !(1..=64).contains(&t) {
+    // a backup from anywhere is opened only within costs this computer can pay: 256 MiB and 10 passes at most, far
+    // above the 64 MiB and 3 passes of the app's own backups
+    if !(8..=256 * 1024).contains(&m) || !(1..=10).contains(&t) {
         return Err(bad("costs out of range"));
     }
     let nonce = b("nonce")?;
@@ -587,6 +587,8 @@ mod tests {
             text.replace(secret, &flipped),
             text.replace(&a.key_id, "0123456789abcdef"),
             text.replace("m_cost = 65536", "m_cost = 999999999"),
+            text.replace("m_cost = 65536", "m_cost = 4194304"),
+            text.replace("t_cost = 3", "t_cost = 64"),
             text.replace("format = \"mistel-key-backup/1\"", "format = \"other/1\""),
             "not toml [".to_string(),
             String::new(),

@@ -118,6 +118,8 @@ export interface Written {
   lines: string[];
   packs: [string, string][];
   packErrors: string[];
+  /** Why the copy into the folder was not written; the release over the file stands. */
+  copyError: string | null;
 }
 
 export type Outcome = ({ outcome: 'written' } & Written) | { outcome: 'exists'; path: string; version: string | null };
