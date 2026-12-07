@@ -247,18 +247,16 @@ mod tests {
     #[test]
     fn an_older_library_json_moves_in_and_stays() {
         let d = tmp("migrate");
-        let old = r#"{"folders":["C:\\Cheats","/home/a/cheats (2)"],"dumpFolders":["D:\\Dumps\\ünïcode"],
-            "targets":[{"name":"SD card","path":"E:\\atmosphere"}]}"#;
+        // made-up folders with a drive, odd characters and a separator of each kind
+        let old = r#"{"folders":["X:\\Cheats","cheats (2) #x"],"dumpFolders":["Dumps/ünïcode"],
+            "targets":[{"name":"SD card","path":"Y:\\atmosphere"}]}"#;
         std::fs::write(d.join("library.json"), old).unwrap();
         let s = load(&d).unwrap();
         assert_eq!(
             s.folders,
-            [
-                PathBuf::from("C:\\Cheats"),
-                PathBuf::from("/home/a/cheats (2)")
-            ]
+            [PathBuf::from("X:\\Cheats"), PathBuf::from("cheats (2) #x")]
         );
-        assert_eq!(s.dump_folders, [PathBuf::from("D:\\Dumps\\ünïcode")]);
+        assert_eq!(s.dump_folders, [PathBuf::from("Dumps/ünïcode")]);
         assert_eq!(s.targets[0].name, "SD card");
         assert!(s.ask_unknown_keys);
         assert!(d.join("settings.json").exists());
