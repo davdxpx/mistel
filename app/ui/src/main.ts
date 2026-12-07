@@ -6,6 +6,7 @@ import { registerEditorCommands } from './editor/tab';
 import { registerConvertCommands } from './convert/commands.svelte';
 import { look } from '$lib/look.svelte';
 import { registerReleaseCommands } from '$lib/release/commands';
+import { registerPortCommands } from './port/tab';
 import { openHandedFiles } from '$lib/opened';
 import { registerShellCommands } from '$lib/shellCommands';
 import { inTauri, status } from '$lib/status.svelte';
@@ -19,6 +20,7 @@ registerEditorCommands();
 registerConvertCommands();
 registerReleaseCommands();
 look.start();
+registerPortCommands();
 workspace.restore();
 
 if (inTauri) {

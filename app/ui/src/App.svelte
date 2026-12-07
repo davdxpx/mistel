@@ -6,6 +6,7 @@
   import Convert from './screens/Convert.svelte';
   import Library from './screens/Library.svelte';
   import Packs from './screens/Packs.svelte';
+  import Port from './screens/Port.svelte';
   import Release from './screens/Release.svelte';
   import Settings from './screens/Settings.svelte';
   import Sidebar from './shell/Sidebar.svelte';
@@ -49,6 +50,8 @@
           <Packs />
         {:else if workspace.screen === 'convert'}
           <Convert />
+        {:else if workspace.screen === 'port'}
+          <Port />
         {:else if workspace.screen === 'release'}
           <Release />
         {:else if workspace.screen === 'settings'}
