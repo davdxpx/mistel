@@ -111,7 +111,8 @@
   }
 
   function release(): void {
-    handoff.release = { path: tab.data.file };
+    // the pack, with the ported file written beside it to go into its next version
+    handoff.release = { path: tab.data.file, takeIn: run.written?.path ?? null };
     workspace.go('release');
   }
 </script>

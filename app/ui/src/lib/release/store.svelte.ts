@@ -85,8 +85,11 @@ export class ReleaseStore {
     this.packsTouched = false;
   }
 
-  /** Opens a cheat file or a pack for its next version. */
-  async open(path: string, own: KeyRow[], index: Index | null): Promise<boolean> {
+  /**
+   * Opens a cheat file or a pack for its next version. For a pack, `takeIn` is a file that goes into it: in place of
+   * the pack's file of the same name, or added where it has none.
+   */
+  async open(path: string, own: KeyRow[], index: Index | null, takeIn: string | null = null): Promise<boolean> {
     if (this.busy) return false;
     this.#reset();
     const mine = this.#seq;
@@ -105,6 +108,7 @@ export class ReleaseStore {
       if (o.pack) this.previous = { path: o.path, inPack: null };
       this.keys = defaultKeys(own, this.choices.find((c) => this.#is(c.source))?.keyIds ?? null);
       void this.#checkPacks(o, index, own);
+      if (o.pack && takeIn) this.#takeInFile(takeIn);
       await this.refresh();
       return true;
     } catch (e) {
@@ -170,8 +174,15 @@ export class ReleaseStore {
     this.changed(0);
   }
 
+  #takeInFile(file: string): void {
+    const name = file.split(/[\\/]/).pop() ?? file;
+    const row = this.files.find((f) => (f.path.split('/').pop() ?? f.path).toLowerCase() === name.toLowerCase());
+    if (row) this.takeIn(row.path, { path: file, inPack: null }, null);
+    else this.addFiles([file]);
+  }
+
   /** Puts a newer copy from the library in place of a pack's file. */
-  takeIn(path: string, from: Source, version: string): void {
+  takeIn(path: string, from: Source, version: string | null): void {
     const f = this.files.find((x) => x.path === path);
     if (!f) return;
     f.from = from;

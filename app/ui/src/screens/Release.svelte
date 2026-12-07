@@ -57,9 +57,9 @@
     return import('@tauri-apps/plugin-dialog');
   }
 
-  async function open(path: string) {
+  async function open(path: string, takeIn: string | null = null) {
     await settingsStore.load();
-    if (await release.open(path, settingsStore.keys, library.index)) return;
+    if (await release.open(path, settingsStore.keys, library.index, takeIn)) return;
     if (release.error) toasts.show(`Cannot release ${baseName(path)}: ${release.error}`, 'bad');
   }
 
@@ -186,7 +186,7 @@
     const h = handoff.release;
     if (!h) return;
     handoff.release = null;
-    untrack(() => void (h.path ? open(h.path) : newPack(false)));
+    untrack(() => void (h.path ? open(h.path, h.takeIn ?? null) : newPack(false)));
   });
 
   onMount(() => {

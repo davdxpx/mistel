@@ -176,3 +176,25 @@ describe('packs that hold the file', () => {
     expect(r.packs).toEqual(['/packs/good.mncp']);
   });
 });
+
+describe('a file from Port', () => {
+  it('goes into the pack in place of its old copy, or is added', async () => {
+    const pack: Opened = {
+      ...OPENED, pack: true, path: '/packs/fav.mncp', fileName: 'fav.mncp', cheats: [],
+      files: [
+        { path: 'games/lumen-drift.mncf', source: { path: '/packs/fav.mncp', inPack: 'games/lumen-drift.mncf' }, name: 'Lumen', id: 'example.org/lumen', version: '4', gameId: null, status: 'ok' },
+        { path: 'atlas.mncf', source: { path: '/packs/fav.mncp', inPack: 'atlas.mncf' }, name: 'Atlas', id: 'example.org/atlas', version: '1', gameId: null, status: 'ok' },
+      ],
+    };
+    const api = backend({ open: vi.fn(async () => structuredClone(pack)) });
+    const r = new ReleaseStore(api);
+    await r.open('/packs/fav.mncp', [MINE, NEW], null, 'C:\\packs\\Lumen-Drift.mncf');
+    expect(r.files.map((f) => [f.path, f.from.path, f.from.inPack ?? null])).toEqual([
+      ['games/lumen-drift.mncf', 'C:\\packs\\Lumen-Drift.mncf', null],
+      ['atlas.mncf', '/packs/fav.mncp', 'atlas.mncf'],
+    ]);
+    const other = new ReleaseStore(backend({ open: vi.fn(async () => structuredClone(pack)) }));
+    await other.open('/packs/fav.mncp', [MINE, NEW], null, '/packs/new-one.mncf');
+    expect(other.files.map((f) => f.path)).toEqual(['games/lumen-drift.mncf', 'atlas.mncf', 'new-one.mncf']);
+  });
+});

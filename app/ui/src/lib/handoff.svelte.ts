@@ -4,6 +4,7 @@
  */
 export const handoff = $state({
   port: null as { gameId: string; file: string; inPack: string | null; to: string } | null,
-  release: null as { path: string } | null,
+  /** A file or pack to release; with `takeIn`, a file (Port's result beside a pack) that goes into the pack. */
+  release: null as { path: string; takeIn?: string | null } | null,
   test: null as { file: string; inPack: string | null } | null,
 });
