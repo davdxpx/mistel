@@ -128,6 +128,18 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> Result<()> {
     staged
 }
 
+/// For the app: `{ "kind": ..., "code": ..., "message": ... }`.
+impl Serialize for Error {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = s.serialize_struct("Error", 3)?;
+        st.serialize_field("kind", self.kind())?;
+        st.serialize_field("code", &if let Error::Mncf(e) = self { Some(e.code.as_str()) } else { None })?;
+        st.serialize_field("message", &self.to_string())?;
+        st.end()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,17 +166,5 @@ mod tests {
             assert_eq!(std::fs::read(&p).unwrap(), b"three");
         }
         std::fs::remove_dir_all(&d).unwrap();
-    }
-}
-
-/// For the app: `{ "kind": ..., "code": ..., "message": ... }`.
-impl Serialize for Error {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut st = s.serialize_struct("Error", 3)?;
-        st.serialize_field("kind", self.kind())?;
-        st.serialize_field("code", &if let Error::Mncf(e) = self { Some(e.code.as_str()) } else { None })?;
-        st.serialize_field("message", &self.to_string())?;
-        st.end()
     }
 }
