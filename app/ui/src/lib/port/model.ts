@@ -371,7 +371,7 @@ export function tabKey(path: string, inPack: string | null, to: string): string 
 }
 
 export function tabTitle(path: string, inPack: string | null, to: string): string {
-  return `${leaf(inPack ?? path)}, port to ${to}`;
+  return `${inPack ? `${leaf(inPack)} in ${leaf(path)}` : leaf(path)}, port to ${to}`;
 }
 
 /** A name for the ported file beside the old one, for Save as. */

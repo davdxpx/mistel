@@ -103,7 +103,7 @@ describe('the Port setup', () => {
     };
     const s = new Setup(backend({}, { 'E:/mine.mncf': facts }), index);
     await s.addFile('E:/mine.mncf');
-    expect(s.file?.label).toBe('mine.mncf');
+    expect(s.file?.label).toBe('mine.mncf, outside the library');
     expect(s.files).toHaveLength(2);
     expect(s.toVersion?.label).toBe('1.1.0');
     await expect(s.addFile('E:/gone.mncf')).rejects.toMatchObject({ kind: 'io' });

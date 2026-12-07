@@ -109,7 +109,7 @@ export class Setup {
       key: choiceKey(path, null),
       path,
       inPack: null,
-      label: facts.file,
+      label: `${facts.file}, outside the library`,
       gameId: facts.gameId,
       gameName: facts.gameName,
       builds: facts.builds,
@@ -146,7 +146,8 @@ export class Setup {
     if (!this.files.some((f) => f.key === key)) {
       const facts = await this.#api.file({ path, inPack });
       const label = inPack ? `${inPack.split('/').pop()} in ${path.split(/[\\/]/).pop()}` : facts.file;
-      this.picked.push({ key, path, inPack, label, gameId: facts.gameId, gameName: facts.gameName, builds: facts.builds });
+      const shown = `${label}, outside the library`;
+      this.picked.push({ key, path, inPack, label: shown, gameId: facts.gameId, gameName: facts.gameName, builds: facts.builds });
     }
     this.choose(key, to, from);
   }

@@ -167,7 +167,7 @@ describe('words of a row and the inspector', () => {
     expect(tabKey('C:/games/lumen drift.mncf', null, '1.1.0')).toBe('C:/games/lumen drift.mncf to 1.1.0');
     expect(tabKey('C:/packs/set.mncp', 'games/one.mncf', '1.1.0')).toBe('C:/packs/set.mncp|games/one.mncf to 1.1.0');
     expect(tabTitle('C:\\games\\lumen.mncf', null, '1.1.0')).toBe('lumen.mncf, port to 1.1.0');
-    expect(tabTitle('C:/packs/set.mncp', 'games/one.mncf', '1.1.0')).toBe('one.mncf, port to 1.1.0');
+    expect(tabTitle('C:/packs/set.mncp', 'games/one.mncf', '1.1.0')).toBe('one.mncf in set.mncp, port to 1.1.0');
     expect(savedName('lumen-drift.mncf', '1.1.0')).toBe('lumen-drift-1.1.0.mncf');
     expect(savedName('Lumen.MNCF', 'v2 / beta?')).toBe('Lumen-v2-beta-.mncf');
   });

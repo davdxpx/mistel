@@ -129,7 +129,7 @@
   {:else if run.phase === 'written' && run.written}
     {@const w = run.written}
     <Button onclick={again}>Port again</Button>
-    {#if inPack}<Button onclick={release}>Open Release with {leaf(tab.data.file)}</Button>{/if}
+    {#if inPack}<Button title="Release with {leaf(tab.data.file)}" onclick={release}>Open Release</Button>{/if}
     <Button variant="pri" onclick={() => openAt(w.path, run.sel)}>Open in the editor</Button>
   {:else if run.phase === 'failed' || run.phase === 'stopped' || problems.length}
     <Button onclick={() => workspace.go('port')}>Change the setup</Button>
@@ -165,7 +165,7 @@
     {@const w = run.written}
     <div class="strip" in:fade={{ duration: ms(FAST) }}>
       <State fit={w.fit === w.total ? 'ok' : 'warn'}>Wrote {leaf(w.path)}, checked after writing: {w.fit} of {w.total} cheats fit {shownVersion(w.version)}</State>
-      {#if inPack}<span class="note">The pack is as it was. Release makes a new version of it with this file.</span>{/if}
+      {#if inPack}<span class="note">{leaf(tab.data.file)} is as it was. Release makes a new version of the pack with this file.</span>{/if}
     </div>
   {:else if run.writeError}
     <div class="strip"><State fit="bad">{run.writeError}</State></div>

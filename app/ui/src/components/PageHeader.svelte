@@ -6,12 +6,14 @@
 </script>
 
 <div class="phead">
-  <h1>{title}</h1>
+  <h1 class:keep={mono}>{title}</h1>
   {#if sub}<span class="sub" class:mono class:small={mono}>{sub}</span>{/if}
-  {#if children}<div class="acts push">{@render children()}</div>{/if}
+  {#if children}<div class="acts push" class:keep={mono}>{@render children()}</div>{/if}
 </div>
 
 <style>
   .acts { display: flex; align-items: center; gap: 8px; }
   .small { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* a long mono line gives way, the title and the actions keep their width */
+  .keep { flex-shrink: 0; white-space: nowrap; }
 </style>

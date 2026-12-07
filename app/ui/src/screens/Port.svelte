@@ -142,6 +142,7 @@
         <Select label="Cheat file" options={fileOptions} bind:value={() => setup.fileKey ?? '', (k) => setup.choose(k || null)} />
         <Button onclick={pickFile}>Pick a file</Button>
       </div>
+      {#if file}<span class="meta mono path">{file.inPack ? `${file.inPack} in ${file.path}` : file.path}</span>{/if}
       {#if scanning}<span class="meta">Looking through the library folders for files and dumps</span>{/if}
       {#if file}
         <div class="sides">
