@@ -849,15 +849,15 @@ fn an_invalid_cheat_shows_no_place_and_a_long_patch_a_short_listing() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
-/// A port of the made-up file in a pack, done, with the pack's path.
-fn pack_port(d: &Path) -> (Finished, PathBuf, Vec<u8>) {
+/// A port of the made-up file in a pack named `name`, done, with the pack's path.
+fn pack_port(d: &Path, name: &str) -> (Finished, PathBuf, Vec<u8>) {
     let m = mistel_core::pack::Manifest {
         name: "Made-up pack".into(),
         ..Default::default()
     };
     let pack = mistel_core::pack::make_pack(&[("port.mncf".into(), file().into_bytes())], &m, &[])
         .unwrap();
-    let pack_path = d.join("set.mncp");
+    let pack_path = d.join(name);
     std::fs::write(&pack_path, &pack).unwrap();
     let src = Source {
         path: pack_path.clone(),
@@ -875,31 +875,38 @@ fn pack_port(d: &Path) -> (Finished, PathBuf, Vec<u8>) {
     (fin, pack_path, pack)
 }
 
-#[test]
-fn no_name_trick_writes_over_a_pack() {
-    let d = setup("tricks");
-    let (fin, pack_path, pack) = pack_port(&d);
-    std::fs::write(d.join("set.bin"), &pack).unwrap();
-    let to = |p: PathBuf| WriteRequest {
+fn replace_at(p: PathBuf) -> WriteRequest {
+    WriteRequest {
         run: "t1".into(),
         take: vec![true; 5],
         to: p,
         replace: true,
-    };
-    let s = pack_path.to_string_lossy().into_owned();
-    let tricks = [
-        PathBuf::from(format!("{s}.")), // Windows drops a trailing dot: the pack
-        PathBuf::from(format!("{s} ")), // and a trailing space
-        PathBuf::from(format!("{s}:$DATA")), // its data stream
-        d.join("out.mncf:hidden"),      // a stream of another file
-        d.join("set.bin"),              // a pack under another name
-        d.join("sub").join("..").join("set.mncp"), // a way round to it
-        PathBuf::from(format!(r"\\?\{s}")), // a device path to it
-        d.join("SET.MNCP"),             // its name in other letters
-    ];
-    for t in tricks {
-        let e = write(&fin, &to(t.clone())).expect_err(&format!("{} was written", t.display()));
+    }
+}
+
+#[test]
+fn no_name_trick_writes_over_a_pack() {
+    let d = setup("tricks");
+    let (fin, pack_path, pack) = pack_port(&d, "set.mncp");
+    std::fs::write(d.join("set.bin"), &pack).unwrap();
+    let refused = |t: PathBuf, why: &str| {
+        let e =
+            write(&fin, &replace_at(t.clone())).expect_err(&format!("{} was written", t.display()));
         assert_eq!(e.kind(), "value", "{t:?}: {e}");
+        assert!(e.to_string().contains(why), "{t:?}: {e}");
+    };
+    // each rule on its own, with a name that no other rule refuses
+    refused(d.join("set.bin"), "a ZIP file"); // a pack under another name
+    refused(d.join("sub").join("..").join("out.mncf"), "`..`"); // a way out of the folder
+    refused(d.join("SET.MNCP"), "never writes into a pack"); // the pack's kind of name, in other letters
+    if cfg!(windows) {
+        let s = pack_path.to_string_lossy().into_owned();
+        refused(PathBuf::from(format!("{s}.")), "a dot or a space"); // Windows drops a trailing dot: the pack
+        refused(PathBuf::from(format!("{s} ")), "a dot or a space"); // and a trailing space
+        refused(PathBuf::from(format!("{s}:$DATA")), "stream"); // the pack's data stream
+        refused(d.join("out.mncf:hidden"), "stream"); // a stream of another file
+        let fresh = d.join("fresh.mncf").to_string_lossy().into_owned();
+        refused(PathBuf::from(format!(r"\\?\{fresh}")), "device path"); // a device path
     }
     assert_eq!(
         std::fs::read(&pack_path).unwrap(),
@@ -907,17 +914,62 @@ fn no_name_trick_writes_over_a_pack() {
         "the pack is as it was"
     );
     assert_eq!(std::fs::read(d.join("set.bin")).unwrap(), pack);
-    // the same path in other letters and slashes is the pack itself on Windows
-    if cfg!(windows) {
-        let other = PathBuf::from(s.to_uppercase().replace('\\', "/"));
-        let e = write(&fin, &to(other)).unwrap_err();
-        assert!(e.to_string().contains("pack"), "{e}");
-    }
+    assert!(!d.join("fresh.mncf").exists() && !d.join("out.mncf").exists());
     assert!(
-        write(&fin, &to(d.join("port.mncf"))).is_ok(),
+        write(&fin, &replace_at(d.join("port.mncf"))).is_ok(),
         "beside the pack is fine"
     );
     std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn the_pack_the_file_is_in_is_refused_by_its_real_path() {
+    let d = setup("same pack");
+    // a pack under a name that is no pack's: only the comparison with the source finds it
+    let (fin, pack_path, pack) = pack_port(&d, "set.pak");
+    let s = pack_path.to_string_lossy().into_owned();
+    let other = if cfg!(windows) {
+        // the same file in other letters and slashes
+        PathBuf::from(s.to_uppercase().replace('\\', "/"))
+    } else {
+        // the same file through a link
+        let link = d.join("link.pak");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&pack_path, &link).unwrap();
+        link
+    };
+    let e = write(&fin, &replace_at(other)).unwrap_err();
+    assert!(e.to_string().contains("the pack the file is in"), "{e}");
+    assert_eq!(std::fs::read(&pack_path).unwrap(), pack);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[cfg(not(windows))]
+#[test]
+fn names_that_are_plain_on_linux_are_written() {
+    let d = setup("linux names");
+    let (_, fin) = run(&request(&d, "new"), &quiet, &Cancel::new()).unwrap();
+    // a GVFS share and a file name with a colon, a trailing dot and a trailing space are all plain names here
+    let share = d.join("smb-share:server=nas,share=games");
+    std::fs::create_dir_all(&share).unwrap();
+    for name in ["Lumen: Drift.mncf", "lumen drift.", "lumen drift "] {
+        let w = write(&fin, &replace_at(share.join(name))).unwrap();
+        assert_eq!(w.fit, 4, "{name}");
+        assert!(share.join(name).is_file(), "{name}");
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// An NSO header's four sizes: code (0x18), read-only data (0x28), data (0x38), zeroed memory (0x3C).
+fn claim(at: usize, size: u32, compressed: bool) -> Vec<u8> {
+    let mut nso = new_main();
+    nso[at..at + 4].copy_from_slice(&size.to_le_bytes());
+    if compressed {
+        // the code segment compressed into 16 bytes: a reader unpacks it to the size the header claims
+        nso[0x0C] |= 1;
+        nso[0x60..0x64].copy_from_slice(&16u32.to_le_bytes());
+    }
+    nso
 }
 
 #[test]
@@ -931,12 +983,19 @@ fn a_main_too_large_or_unpacking_too_far_is_refused_before_it_is_read() {
         .unwrap();
     let e = read_main(&big).unwrap_err();
     assert!(e.to_string().contains("larger than"), "{e}");
-    // a small NSO whose header claims an image far larger than any game's main
-    let mut claim = new_main();
-    claim[0x3C..0x40].copy_from_slice(&0x3000_0000u32.to_le_bytes());
-    std::fs::write(d.join("claim"), &claim).unwrap();
-    let e = read_main(&d.join("claim")).unwrap_err();
-    assert!(e.to_string().contains("more than a main module"), "{e}");
+    // small NSOs whose header claims more than any game's main: zeroed memory, code, read-only data
+    for (name, at, compressed) in [
+        ("bss", 0x3C, false),
+        ("code", 0x18, true),
+        ("rodata", 0x28, false),
+    ] {
+        std::fs::write(d.join(name), claim(at, 0x3FFF_FFFF, compressed)).unwrap();
+        let e = read_main(&d.join(name)).unwrap_err();
+        assert!(
+            e.to_string().contains("more than a main module"),
+            "{name}: {e}"
+        );
+    }
     std::fs::remove_dir_all(&d).unwrap();
 }
 

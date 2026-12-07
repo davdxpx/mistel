@@ -55,10 +55,20 @@ export class PortRun {
   #api: Backend;
   #saved: (d: Decisions) => void;
   #seq = 0;
+  /** The attempt of the run going on, from a counter all runs of the window share. */
+  #attempt = 0;
+  #next: () => number;
   /** A write is being asked for or made: a second Ctrl S waits for it. */
   #writing = false;
 
-  constructor(run: string, api: Backend, decisions: Decisions = {}, saved: (d: Decisions) => void = () => {}) {
+  constructor(
+    run: string,
+    api: Backend,
+    decisions: Decisions = {},
+    saved: (d: Decisions) => void = () => {},
+    next: () => number = counter(),
+  ) {
+    this.#next = next;
     this.run = run;
     this.#api = api;
     this.decisions = { ...decisions };
@@ -90,7 +100,8 @@ export class PortRun {
     this.inputs = inputs;
     Object.assign(this, { phase: 'running', progress: null, error: null, writeError: null, written: null });
     try {
-      const v = await this.#api.run({ run: this.run, ...inputs, attempt: seq });
+      this.#attempt = this.#next();
+      const v = await this.#api.run({ run: this.run, ...inputs, attempt: this.#attempt });
       if (seq !== this.#seq) return;
       // decisions for cheats the file no longer has are dropped
       const ids = new Set(v.cheats.map((c) => c.id));
@@ -121,7 +132,7 @@ export class PortRun {
 
   hear(p: PortProgress): void {
     // a late event of a run that was stopped belongs to that run, not to the one after it
-    if (p.run !== this.run || p.attempt !== this.#seq) return;
+    if (p.run !== this.run || p.attempt !== this.#attempt) return;
     if (this.phase === 'running' || this.phase === 'stopping') this.progress = p;
   }
 
@@ -225,7 +236,15 @@ export class PortRun {
 }
 
 /** The ports of the window, by tab key, and the one listener of their progress. */
+/** A count from 1, one more each call. */
+function counter(): () => number {
+  let n = 0;
+  return () => ++n;
+}
+
 export class Ports {
+  /** One count of runs for every tab, so that a tab opened again never takes the number of a run before it. */
+  #attempts = counter();
   #runs = new Map<string, PortRun>();
   #api: Backend;
   #listening: Promise<unknown> | null = null;
@@ -242,7 +261,7 @@ export class Ports {
   of(run: string, decisions: Decisions = {}, saved?: (d: Decisions) => void): PortRun {
     let r = this.#runs.get(run);
     if (!r) {
-      r = new PortRun(run, this.#api, decisions, saved);
+      r = new PortRun(run, this.#api, decisions, saved, this.#attempts);
       this.#runs.set(run, r);
     }
     this.#listening ??= this.#api.listen((p) => this.#runs.get(p.run)?.hear(p)).catch(() => (this.#listening = null));

@@ -123,6 +123,24 @@ describe('a port run', () => {
     expect(r.progress?.attempt).toBe(2);
   });
 
+  it("a tab opened again for the same port ignores the stopped run's late events", async () => {
+    const f = fake();
+    const ports = new Ports(f.api);
+    const first = ports.of('t');
+    const running = first.start(INPUTS);
+    await first.stop();
+    await running;
+    await ports.drop('t');
+    const again = ports.of('t');
+    void again.start(INPUTS);
+    const [old, now] = [f.runs[0].attempt, f.runs[1].attempt];
+    expect(now).not.toBe(old);
+    again.hear({ run: 't', attempt: old, stage: 'places', done: 3, total: 4 });
+    expect(again.progress).toBeNull();
+    again.hear({ run: 't', attempt: now, stage: 'read', done: 1, total: 2 });
+    expect(again.progress?.attempt).toBe(now);
+  });
+
   it('a run that fails says why', async () => {
     const f = fake();
     const r = new PortRun('t', f.api);

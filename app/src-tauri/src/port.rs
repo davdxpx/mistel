@@ -21,9 +21,11 @@ use mncf::{Choices, MncfFile, Table, Value};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
-/// The largest main module file a port reads. The main of a Switch game is tens of megabytes; a port holds two.
+/// The largest main module file a port reads; a port holds two. The largest real main on hand when this was set is a
+/// 10 MiB file that unpacks to 19.4 MiB (a racing game's update), so a game's main is far below both limits.
 pub const MAX_MAIN: u64 = 256 << 20;
-/// The largest image an NSO main may unpack to, read from its header before anything is unpacked.
+/// The most an NSO main may unpack to, read from its header before anything is unpacked: every segment, its zeroed
+/// memory, and the image they make.
 pub const MAX_UNPACKED: u64 = 512 << 20;
 
 /// A cheat file on its own, or one file in a pack.
@@ -216,8 +218,17 @@ fn unpacked_size(data: &[u8]) -> Option<u64> {
     }
     let u32_at =
         |at: usize| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as u64;
-    // the data segment's place in memory and size, then the size of the zeroed memory after it
-    Some(u32_at(0x34) + u32_at(0x38) + u32_at(0x3C))
+    // code, read-only data and data: (place in memory, size); then the zeroed memory after the data
+    let segments = [
+        (u32_at(0x14), u32_at(0x18)),
+        (u32_at(0x24), u32_at(0x28)),
+        (u32_at(0x34), u32_at(0x38)),
+    ];
+    let bss = u32_at(0x3C);
+    // each segment is unpacked on its own before the image is made: both have to fit
+    let unpacked: u64 = segments.iter().map(|s| s.1).sum::<u64>() + bss;
+    let image = segments.iter().map(|s| s.0 + s.1).max().unwrap_or(0) + bss;
+    Some(unpacked.max(image))
 }
 
 /// Reads and unpacks a main module of at most `limit` bytes that unpacks to at most `unpacked` bytes.
@@ -935,36 +946,21 @@ fn is_zip(head: &[u8]) -> bool {
 /// or that climb out of their folder.
 fn check_target(fin: &Finished, to: &Path) -> Result<()> {
     let refuse = |why: &str| Err(Error::Value(format!("{}: {}", to.display(), why)));
-    let text = to.to_string_lossy();
-    let device = [r"\\?\", r"\\.\", "//?/", "//./"];
-    if device.iter().any(|d| text.starts_with(d)) {
-        return refuse("a device path is not a place Mistel writes to");
+    if to.components().any(|c| c == Component::ParentDir) {
+        return refuse("a path with `..` is not a place Mistel writes to");
     }
-    let mut parts = to.components().peekable();
-    // a drive or share and the root first, on Windows; a `:` anywhere after them names a stream
-    while matches!(
-        parts.peek(),
-        Some(Component::Prefix(_) | Component::RootDir)
-    ) {
-        parts.next();
-    }
-    for part in parts {
-        match part {
-            Component::Normal(n) if n.to_string_lossy().contains(':') => {
-                return refuse("a name with a `:` is not a plain file name");
-            }
-            Component::ParentDir => {
-                return refuse("a path with `..` is not a place Mistel writes to")
-            }
-            _ => {}
+    // Windows reads these names as other files; on Linux they are plain names (a GVFS share, "Lumen: Drift.mncf")
+    if cfg!(windows) {
+        if let Err(why) = windows_names(to) {
+            return refuse(why);
         }
     }
     let name = to
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if name.is_empty() || name.ends_with(['.', ' ']) {
-        return refuse("a file name that ends in a dot or a space is another file on Windows");
+    if name.is_empty() {
+        return refuse("this names no file");
     }
     if is_pack(to) {
         return refuse("Mistel never writes into a pack: save the ported file beside it");
@@ -972,17 +968,47 @@ fn check_target(fin: &Finished, to: &Path) -> Result<()> {
     if to.is_dir() {
         return refuse("this is a folder");
     }
+    if fin.source.in_pack.is_some() {
+        let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y);
+        if same(to, &fin.source.path) {
+            return refuse("this is the pack the file is in: Mistel never writes into a pack");
+        }
+    }
     if let Ok(mut f) = std::fs::File::open(to) {
         let mut head = [0u8; 4];
         let n = f.read(&mut head).map_err(|e| io_error(to, &e))?;
         if is_zip(&head[..n]) {
             return refuse("this is a pack (a ZIP file): Mistel never writes into a pack");
         }
-        if fin.source.in_pack.is_some() {
-            let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y);
-            if same(to, &fin.source.path) {
-                return refuse("this is the pack the file is in: Mistel never writes into a pack");
-            }
+    }
+    Ok(())
+}
+
+/// The names Windows reads as another file than they say: a device path, a stream after `:` (past the drive), and a
+/// name ending in a dot or a space, which Windows drops. Checked on Windows only.
+fn windows_names(to: &Path) -> std::result::Result<(), &'static str> {
+    let text = to.to_string_lossy();
+    if [r"\\?\", r"\\.\", "//?/", "//./"]
+        .iter()
+        .any(|d| text.starts_with(d))
+    {
+        return Err("a device path is not a place Mistel writes to");
+    }
+    let mut parts = to.components().peekable();
+    while matches!(
+        parts.peek(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    ) {
+        parts.next();
+    }
+    for part in parts {
+        let Component::Normal(n) = part else { continue };
+        let n = n.to_string_lossy();
+        if n.contains(':') {
+            return Err("a name with a `:` is a stream of another file on Windows");
+        }
+        if n.ends_with(['.', ' ']) {
+            return Err("a name that ends in a dot or a space is another file on Windows");
         }
     }
     Ok(())
