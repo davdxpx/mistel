@@ -1,6 +1,7 @@
 import { commands } from './commands.svelte';
 import { inTauri } from './status.svelte';
 import { toasts } from './toasts.svelte';
+import { lastUpdate } from './updateState.svelte';
 
 /** What `update_check` found (app/src-tauri/src/update.rs). */
 export type UpdateState =
@@ -13,7 +14,7 @@ async function call<T>(cmd: string): Promise<T> {
   return invoke<T>(cmd);
 }
 
-async function install(version: string): Promise<void> {
+export async function install(version: string): Promise<void> {
   toasts.show(`Getting Mistel ${version}; it starts again when it is in`, 'info');
   try {
     await call('update_install');
@@ -25,12 +26,15 @@ async function install(version: string): Promise<void> {
 /** Looks for a newer Mistel. Quiet: only say something when there is one (the check at start). */
 export async function checkForUpdates(quiet: boolean): Promise<void> {
   let found: UpdateState;
+  lastUpdate.looking = true;
   try {
     found = await call<UpdateState>('update_check');
   } catch (e) {
+    Object.assign(lastUpdate, { found: null, at: Date.now(), error: String(e), looking: false });
     if (!quiet) toasts.show(`Could not look for updates: ${e}`, 'bad');
     return;
   }
+  Object.assign(lastUpdate, { found, at: Date.now(), error: null, looking: false });
   if (found.state === 'available') {
     const { version } = found;
     toasts.show(`Mistel ${version} is out`, 'info', { label: 'Update', run: () => void install(version) });

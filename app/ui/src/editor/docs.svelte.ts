@@ -32,3 +32,8 @@ export function activeDoc(): Doc | undefined {
 export function forget(tabId: string): void {
   docs.delete(tabId);
 }
+
+/** Reads a file again in every tab that has it open and nothing unsaved: after a release wrote it. */
+export function reloadPath(path: string): void {
+  for (const d of docs.values()) if (d.path === path) void d.reload();
+}

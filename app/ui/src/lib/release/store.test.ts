@@ -1,0 +1,126 @@
+import { describe, expect, it, vi, type Mock } from 'vitest';
+import type { KeyRow } from '../settings/api';
+import type { Draft, Opened, Outcome, Preview, ReleaseBackend } from './api';
+import { ReleaseStore } from './store.svelte';
+
+// Made up: Lumen Drift's file, released v4 by Mine, which hands over to Mine 2027.
+const MINE: KeyRow = { name: 'Mine', key_id: '7f3a00000000c21e', public: 'AAAA', created: '2025-03-14', state: 'handing-over', next: 'b9040000000011d0', hasSecret: true };
+const NEW: KeyRow = { name: 'Mine 2027', key_id: 'b9040000000011d0', public: 'BBBB', created: '2026-11-30', state: 'active', next: null, hasSecret: true };
+
+const OPENED: Opened = {
+  pack: false, path: '/cheats/lumen-drift.mncf', fileName: 'lumen-drift.mncf', name: 'Lumen drift cheats', version: '4',
+  id: 'example.org/lumen', url: 'https://example.org/cheats/lumen-drift.mncf', signature: 'invalid', keyIds: [MINE.key_id],
+  signers: [], gameId: '0100000000ABC000', gameName: 'Lumen Drift', authors: ['Mine'], about: null, cheats: [], files: [],
+  unchanged: false, history: [{ source: { path: '/data/lumen-v4.mncf' }, version: '4', date: null, keyIds: [MINE.key_id] }],
+};
+
+const preview = (over: Partial<Preview> = {}): Preview => ({
+  version: '5', previousVersion: '4', previousKeyIds: [MINE.key_id], changes: [], hints: [], kept: [], checks: [], problems: 0,
+  notes: [], keyNote: { text: 'Signed with both', state: 'ok' }, id: 'example.org/lumen', url: null, fileName: 'lumen-drift.mncf', ...over,
+});
+
+const written: Outcome = { outcome: 'written', path: '/cheats/lumen-drift.mncf', copy: null, version: '5', signedBy: ['Mine', 'Mine 2027'], lines: [], packs: [], packErrors: [] };
+
+type Api = { open: Mock<ReleaseBackend['open']>; preview: Mock<ReleaseBackend['preview']>; write: Mock<ReleaseBackend['write']> };
+
+function backend(over: Partial<Api> = {}): Api {
+  return {
+    open: vi.fn(async () => structuredClone(OPENED)),
+    preview: vi.fn(async (_: Draft) => preview()),
+    write: vi.fn(async (_d: Draft, _f: string | null, _r: boolean): Promise<Outcome> => written),
+    ...over,
+  };
+}
+
+describe('release store', () => {
+  it('opens a file with the version players have and the keys a runtime wants', async () => {
+    const api = backend();
+    const r = new ReleaseStore(api);
+    expect(await r.open(OPENED.path, [MINE, NEW], null)).toBe(true);
+    expect(r.previous?.path).toBe('/data/lumen-v4.mncf');
+    expect(r.keys).toEqual([MINE.key_id, NEW.key_id]);
+    expect(r.url).toBe(OPENED.url);
+    const d = api.preview.mock.calls.at(-1)![0];
+    expect(d).toMatchObject({ path: OPENED.path, pack: false, previous: { path: '/data/lumen-v4.mncf' }, keys: [MINE.key_id, NEW.key_id] });
+    expect(r.ready).toBe(true);
+  });
+
+  it('a newer preview wins over an older one still on its way', async () => {
+    let first: (p: Preview) => void = () => {};
+    const api = backend({
+      preview: vi.fn()
+        .mockImplementationOnce(async () => preview())
+        .mockImplementationOnce(() => new Promise<Preview>((res) => (first = res)))
+        .mockImplementationOnce(async () => preview({ version: '6' })),
+    });
+    const r = new ReleaseStore(api);
+    await r.open(OPENED.path, [MINE, NEW], null);
+    const slow = r.refresh();
+    await r.refresh();
+    first(preview({ version: 'stale' }));
+    await slow;
+    expect(r.preview?.version).toBe('6');
+  });
+
+  it('marks, keys and the version players have go into the draft', async () => {
+    const api = backend();
+    const r = new ReleaseStore(api);
+    await r.open(OPENED.path, [MINE, NEW], null);
+    r.markRenamed('max-item', 'max-items');
+    r.markRenamed('max-item', 'max-items-2');
+    r.markFixed('jump', true);
+    r.flipKey(MINE.key_id, false);
+    r.text = 'Moon jump works again.';
+    await r.refresh();
+    expect(r.draft).toMatchObject({ renamed: [['max-item', 'max-items-2']], fixed: ['jump'], keys: [NEW.key_id], text: 'Moon jump works again.' });
+    // another version players have: the marks were for the old one, and the keys the player chose stay
+    r.setPrevious(null, [MINE, NEW]);
+    expect(r.draft).toMatchObject({ previous: null, renamed: [], fixed: [], keys: [NEW.key_id] });
+  });
+
+  it('problems or an error keep it from being written', async () => {
+    const api = backend({ preview: vi.fn(async () => preview({ problems: 1 })) });
+    const r = new ReleaseStore(api);
+    await r.open(OPENED.path, [MINE, NEW], null);
+    expect(r.ready).toBe(false);
+    expect(await r.release(null, async () => true)).toBeNull();
+    expect(api.write).not.toHaveBeenCalled();
+    const broken = new ReleaseStore(backend({ preview: vi.fn(async () => Promise.reject({ kind: 'release', code: null, message: 'not a version' })) }));
+    await broken.open(OPENED.path, [MINE, NEW], null);
+    expect(broken.error).toBe('not a version');
+    expect(broken.ready).toBe(false);
+  });
+
+  it('asks before it replaces a file and writes only on a yes', async () => {
+    const api = backend({
+      write: vi.fn()
+        .mockResolvedValueOnce({ outcome: 'exists', path: '/out/lumen-drift.mncf', version: '4' })
+        .mockResolvedValueOnce(written)
+        .mockResolvedValueOnce({ outcome: 'exists', path: '/out/lumen-drift.mncf', version: '5' }),
+    });
+    const r = new ReleaseStore(api);
+    await r.open(OPENED.path, [MINE, NEW], null);
+    const ask = vi.fn(async (_path: string, version: string | null) => version === '4');
+    expect((await r.release('/out', ask))?.version).toBe('5');
+    expect(ask).toHaveBeenCalledWith('/out/lumen-drift.mncf', '4');
+    expect(api.write.mock.calls.map((c) => [c[1], c[2]])).toEqual([['/out', false], ['/out', true]]);
+    expect(r.result?.signedBy).toEqual(['Mine', 'Mine 2027']);
+    expect(await r.release('/out', ask)).toBeNull();
+    expect(api.write).toHaveBeenCalledTimes(3);
+  });
+
+  it('a new pack starts with its files and the newest key', async () => {
+    const api = backend({ preview: vi.fn(async () => preview({ version: '1', previousVersion: null, fileName: 'Favourites.mncp' })) });
+    const r = new ReleaseStore(api);
+    r.startPack(['C:\\cheats\\lumen.mncf', '/other/lumen.mncf', 'C:\\cheats\\lumen.mncf'], [MINE, NEW], 'Mine');
+    expect(r.files.map((f) => f.path)).toEqual(['lumen.mncf', 'lumen-2.mncf']);
+    r.name = 'Favourites';
+    r.authors = 'Mine, , riverbank ';
+    await r.refresh();
+    expect(r.draft).toMatchObject({ path: null, pack: true, name: 'Favourites', authors: ['Mine', 'riverbank'], keys: [MINE.key_id, NEW.key_id] });
+    r.removeFile('lumen.mncf');
+    expect(r.draft.files).toEqual([{ path: 'lumen-2.mncf', from: { path: '/other/lumen.mncf', inPack: null } }]);
+    r.close();
+    expect(r.active).toBe(false);
+  });
+});

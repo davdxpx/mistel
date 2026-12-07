@@ -104,8 +104,8 @@
         : 'Every file in this pack is the newest you have.';
       return { title: 'Release a new version', text: take, button: `Release ${nextVersion(details.fileVersion)}` };
     }
-    if (row?.note) return { title: `${row.note.replace(' ready', '')} is in your folders`, text: 'A newer version of this pack is in your library folders.', button: 'See it on Release' };
-    if (details.updateUrl) return { title: 'Updates', text: `This pack takes its updates from ${details.updateUrl}. Mistel checks it when you ask on the Release screen; the download is yours to start.`, button: 'Check for an update' };
+    if (row?.note) return { title: `${row.note.replace(' ready', '')} is in your folders`, text: 'A newer version of this pack is in your library folders: pick it in the list on the left.', button: null };
+    if (details.updateUrl) return { title: 'Updates', text: `This pack takes its updates from ${details.updateUrl}. Runtimes look there for their players; Mistel downloads nothing. A new version you get comes as a new file.`, button: null };
     return { title: 'No update address', text: 'The author gave this pack no update address; a new version comes as a new file.', button: null };
   });
 
@@ -142,7 +142,7 @@
       {#each extra as path (path)}{@render packButton({ file: baseName(path), what: 'Not in your folders', note: '', pack: { path } })}{/each}
     {/if}
     {#if !list.length && !extra.length}
-      <p class="note none">{library.error ?? (library.config.folders.length ? 'No packs in your library folders.' : 'Add your cheat folders on the Library screen.')}</p>
+      <p class="note none">{library.error ?? (library.config.folders.length ? 'No packs in your library folders.' : 'Add your cheat folders in Settings, Folders.')}</p>
     {/if}
   </nav>
   <section class="contents">
@@ -186,7 +186,7 @@
             <span class="st {placeStates[t.path]?.cls ?? 'mute'}">{placeStates[t.path]?.text ?? ''}</span>
           </div>
         {:else}
-          <span class="note">No places yet. Add a device's cheats folder or an SD card under Folders on the Library screen.</span>
+          <span class="note">No places yet. Add a device's cheats folder or an SD card in Settings, Runtimes and export.</span>
         {/each}
         {#if copying}
           <div class="copying"><span class="note">Copying {copying.done} of {copying.total}</span><Button onclick={() => library.cancel('copy')}>Stop</Button></div>

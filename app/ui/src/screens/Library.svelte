@@ -15,11 +15,11 @@
   import Segment from '../components/Segment.svelte';
   import State from '../components/State.svelte';
   import TableHead from '../components/TableHead.svelte';
-  import Folders from './library/Folders.svelte';
   import { commands } from '$lib/commands.svelte';
   import { handoff } from '$lib/handoff.svelte';
   import { baseName, filterRows, finding, fileName, grid, keepSelection, placeState, rows, sameNames, tabCounts, type RowState } from '$lib/library/model';
   import { library } from '$lib/library/store.svelte';
+  import { openSettings } from '$lib/settings/store.svelte';
   import type { Copied } from '$lib/library/types';
   import type { Fit } from '../components/FitCell.svelte';
   import { toasts } from '$lib/toasts.svelte';
@@ -29,8 +29,6 @@
 
   const COLS = '30px 1.6fr .9fr .8fr 1.1fr 1.3fr';
   const CELL: Record<RowState, Fit> = { port: 'warn', new: 'ok', off: 'bad', none: 'off', ok: 'ok' };
-
-  let showFolders = $state(false);
 
   const all = $derived(library.index ? rows(library.index, library.keys) : []);
   const counts = $derived(tabCounts(all));
@@ -70,7 +68,7 @@
   async function addFiles() {
     const into = library.config.folders[0];
     if (!into) {
-      showFolders = true;
+      openSettings('folders');
       toasts.show('Add a folder for your cheat files first', 'info');
       return;
     }
@@ -101,6 +99,12 @@
     if (r) await library.scan();
   }
 
+  async function addFolder() {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const picked = await open({ directory: true, multiple: false, title: 'Cheat files' });
+    if (typeof picked === 'string') await library.setConfig({ ...$state.snapshot(library.config), folders: [...library.config.folders, picked] });
+  }
+
   function port() {
     if (!cur) return;
     handoff.port = { gameId: cur.gameId, file: cur.file.path, inPack: cur.file.in_pack, to: cur.version };
@@ -125,7 +129,7 @@
     return commands.add(
       { id: 'library.add', label: 'Add cheat files', keys: 'Ctrl O', when: () => workspace.screen === 'library' && !workspace.active, run: addFiles },
       { id: 'library.scan', label: 'Scan the library again', when: () => !library.progress.scan, run: () => library.scan() },
-      { id: 'library.folders', label: 'Library folders', run: () => { workspace.go('library'); showFolders = true; } },
+      { id: 'library.folders', label: 'Library folders', run: () => openSettings('folders') },
     );
   });
 </script>
@@ -133,10 +137,17 @@
 <PageHeader title="Library" {sub}>
   {#if scan}<Button onclick={() => library.cancel('scan')}>Stop</Button>{/if}
   <Field placeholder="Filter by game or cheat" aria-label="Filter by game or cheat" style="width:280px" bind:value={kept.words} />
-  <Button aria-expanded={showFolders} onclick={() => (showFolders = !showFolders)}>Folders</Button>
+  <Button onclick={() => openSettings('folders')}>Folders</Button>
   <Button variant="pri" keys="Ctrl O" onclick={addFiles}>Add cheat files</Button>
 </PageHeader>
-{#if showFolders || empty}<Folders />{/if}
+{#if empty}
+  <div class="first">
+    <span class="h3">Where are your cheat files?</span>
+    <span class="note">Settings keeps the folders the Library scans, the dumps of your games and the places the cheats run.</span>
+    <Button onclick={addFolder}>Add a cheat folder</Button>
+    <Button onclick={() => openSettings('folders')}>All folders in Settings</Button>
+  </div>
+{/if}
 <div class="bar">
   <Segment label="Which games" bind:value={kept.tab} options={[
     { value: 'all', label: 'All', count: counts.all },
@@ -190,7 +201,7 @@
         {#each where as w (w.path)}
           <div class="place"><span class="two"><span class="wname">{w.name}</span><span class="meta mono" title={w.path}>{w.path}</span></span><span class="st {w.cls}">{w.text}</span></div>
         {:else}
-          <span class="note">No places yet. Add a device's cheats folder or an SD card under Folders.</span>
+          <span class="note">No places yet. Add a device's cheats folder or an SD card in Settings, Runtimes and export.</span>
         {/each}
       </div>
       <div class="sect acts">
@@ -224,4 +235,6 @@
   .wname { font-weight: 500; }
   .two .mono.meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .acts { border-bottom: 0; flex-direction: row; flex-wrap: wrap; gap: 8px; }
+  .first { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 16px 24px; border-bottom: 1px solid var(--rule); background: var(--wash); }
+  .first .note { flex: 1; min-width: 240px; }
 </style>

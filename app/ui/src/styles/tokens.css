@@ -38,6 +38,16 @@
   :root { --t-fast: 0ms; --t-mid: 0ms; }
   *, *::before, *::after { animation-duration: 0ms !important; transition-duration: 0ms !important; }
 }
+/* Settings, Look. Less motion: as the system's reduced motion. More contrast: the quiet inks and rules take the
+   stronger ones of the same set. Compact: shorter rows and tighter sections, for more on one screen. */
+:root[data-motion='reduced'] { --t-fast: 0ms; --t-mid: 0ms; }
+:root[data-motion='reduced'] *, :root[data-motion='reduced'] *::before, :root[data-motion='reduced'] *::after { animation-duration: 0ms !important; transition-duration: 0ms !important; }
+:root[data-theme='contrast'] { --ink3: #4a5043; --ink2: #171a12; --rule: #cdd1c3; --rule2: #687060; --cell-off: #b9beaf; }
+:root[data-density='compact'] .row { min-height: 34px !important; }
+:root[data-density='compact'] .phead { padding: 12px 24px 10px; }
+:root[data-density='compact'] .sect { padding: 11px 20px; gap: 7px; }
+:root[data-density='compact'] .thead { height: 30px; }
+:root[data-density='compact'] .btn, :root[data-density='compact'] input.fld, :root[data-density='compact'] select.fld { height: 28px; }
 * { box-sizing: border-box; min-width: 0; }
 html, body { margin: 0; height: 100%; overflow: hidden; background: var(--paper); }
 body { font: 14px/1.45 var(--sans); color: var(--ink); -webkit-font-smoothing: antialiased; user-select: none; cursor: default; }

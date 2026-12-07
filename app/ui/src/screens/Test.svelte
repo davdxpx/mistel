@@ -14,6 +14,7 @@
   import { deviceLine, gameHead, logColour, playsOnCopy, pushLine, rowView, saveNote, startBlock } from '$lib/device/model';
   import { device } from '$lib/device/store.svelte';
   import type { CheatRow } from '$lib/device/types';
+  import { settingsStore } from '$lib/settings/store.svelte';
 
   /** Files chosen here this session, besides the cheat files open in the editor. */
   let chosen = $state<string[]>([]);
@@ -121,10 +122,19 @@
 
   /** Pushes; a newer copy on the device is replaced only once the player says so (it stays beside as .bak). */
   async function pushOrAsk(): Promise<void> {
+    // Settings, Signing keys: ask before cheats of a key that is neither the player's nor trusted go to a device
+    if (device.source && !(await settingsStore.mayPush(device.source.path, askUnknownKey))) return;
     const newer = test?.push.builds.some((b) => b.copy === 'newer') ?? false;
     if (newer && !(await askReplace())) return;
     const r = await device.push(newer);
     if (r === 'newer' && (await askReplace())) await device.push(true);
+  }
+
+  async function askUnknownKey(text: string): Promise<boolean> {
+    if (!inTauri) return confirm(text);
+    const { message } = await import('@tauri-apps/plugin-dialog');
+    const r = await message(text, { title: 'A key you do not know', kind: 'warning', buttons: { ok: 'Send anyway', cancel: 'Cancel' } });
+    return r === 'Send anyway' || r === 'Ok' || r === 'Yes';
   }
 
   async function askReplace(): Promise<boolean> {

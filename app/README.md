@@ -14,7 +14,9 @@ Built with [Tauri 2](https://tauri.app): a Rust backend and the system's web vie
 | Library: the games in the folders you choose, the fit of each cheat per game version, where the cheats run; scan with progress, only changed files read again | Done |
 | Packs: what each pack holds and whether it checks out, copying its cheats to the places they run | Done |
 | Import and convert: drop or pick cheat files, folders, ZIPs and packs; a queue that converts one after another to `.mncf`, checked against the game's code from the dump folders, and shows for every cheat what it became and why; back to Atmosphère with the same code | Done |
-| Port, Release and sign, Muninn, Settings | Empty frames; each screen comes with its own area |
+| Release and sign: a new version of a cheat file or a pack, with what changed since the version players have, the checks a runtime makes, signed with your keys from the keychain, written whole and read back; new packs; packs that hold the file updated with it | Done |
+| Settings: signing keys in the OS keychain (new, import, hand-over, backup and restore, revoke), the authors you trust, folders, devices, places the cheats run, updates, the look | Done |
+| Port, Muninn | Empty frames; each screen comes with its own area |
 | Installers for Windows and Linux; `.mncf` and `.mncp` files open in Mistel by double click, always in the one open window; a release workflow; in-app updates, signed offline by the maintainer ([RELEASING.md](RELEASING.md)) | Done |
 
 ## Install
@@ -46,10 +48,11 @@ To remove Mistel: Windows Settings, Apps, Mistel, Uninstall; `sudo apt remove mi
 | `ui/src/shell/` | The window around the screens: sidebar, title bar, tab strip, status bar |
 | `ui/src/lib/device/` | The Test screen's state: devices, the device's answers, the switches and the live log |
 | `ui/src/editor/` | The editor tab: the open file's state (`doc.svelte.ts`), the tree, form, source and check views |
+| `ui/src/lib/release/`, `ui/src/lib/settings/` | The Release screen's state (`store.svelte.ts`) and what it works out from the library (`model.ts`: the versions players may have, the packs that hold a file); the Settings screen's state and its rules (key states, the hand-over, the keys a release takes by default); `look.svelte.ts` the look |
 | `ui/src/convert/` | Import and convert: the queue (`queue.svelte.ts`), the rules that plan it (`plan.ts`: game code, what a row still needs, which sources make one file) and the result view |
 | `ui/src/screens/` | One view per screen; `Gallery.svelte` shows every component in all its states (development builds only) |
 | `ui/src/styles/` | The design tokens and the fonts |
-| `src-tauri/` | The Tauri shell in Rust: the window and the commands the interface calls; `editor.rs` reads, changes, checks and saves cheat files through the format library; `library.rs` lists folders, scans them, shows pack details and copies cheats; `convert.rs` reads what is dropped, converts it, saves it and writes it back to Atmosphère; `launch.rs` takes the files the system hands to Mistel; `update.rs` the in-app updates; `device/` talks to devices over adb |
+| `src-tauri/` | The Tauri shell in Rust: the window and the commands the interface calls; `editor.rs` reads, changes, checks and saves cheat files through the format library; `library.rs` lists folders, scans them, shows pack details and copies cheats; `convert.rs` reads what is dropped, converts it, saves it and writes it back to Atmosphère; `release.rs` makes, checks, signs and writes new versions; `settings.rs` the settings file, the keys and the authors you trust; `launch.rs` takes the files the system hands to Mistel; `update.rs` the in-app updates; `device/` talks to devices over adb |
 | `src-tauri/linux/` | The file types for Linux desktops, installed with the `.deb` and `.rpm` packages |
 | `src-tauri/windows/` | Hooks of the Windows setup.exe: the uninstaller also removes the `.mncf` and `.mncp` keys |
 | `scripts/` | The app's version (`version.py`), the update manifest of a release (`update_manifest.py`), the tag a release's notes start from (`notes-start.sh`), with their tests, and the install checks the release workflow runs on what it built (`install-check.ps1`, `install-check.sh`, which read the open tabs with `in_local_storage.py`) |
@@ -97,7 +100,7 @@ Every change runs these, as the `app` job of the CI does on Windows and Linux:
 
 ```bash
 npm run check        # svelte-check, warnings count as errors
-npm test             # the workspace (tabs), the command keys, the fuzzy search, the editor's file state, opened files and the library's rows, tabs and filter, and the import queue
+npm test             # the workspace (tabs), the command keys, the fuzzy search, the editor's file state, opened files and the library's rows, tabs and filter, the import queue, the release and settings state, and the look
 npm run build
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
@@ -148,6 +151,26 @@ Each row converts in turn through the format library. With a dump of the build i
 | Ctrl Enter | Convert the waiting rows |
 | Esc | Stop after the file that converts |
 | Delete | Take the selected row out of the queue |
+
+## Release and sign
+
+The Release screen makes the next version of a cheat file or a pack (spec, section 17), with `mistel-core`'s release and pack code. It opens what Packs hands over (a pack, or a new pack), what the palette's "Release a cheat file", "Release a new version of a pack" and "New pack" pick, or a file of the library.
+
+- **The version players have.** A new version is compared with the version players have now: one Mistel released before (each release is kept in the app's data folder, `released/`), another copy of the same `id` in the library folders, also inside a pack, the file itself where it was not changed since it was signed, or a file you pick. The newest is taken by default. A pack's version players have is the pack itself.
+- **What changed.** Cheats added and removed by their ids, game versions added and removed, a removed and an added cheat with the same name offered as one renamed (so that what players set follows it), cheats marked as working again, and the words players read. For a pack the same by file path, and a file whose copy changed. A pack's files can be taken out, added, and replaced by a newer copy from the library.
+- **Checks before release**, as a runtime makes them: the file is valid `mncf/1` and its cheats have no problems; every pattern is found once and every `expect` matches in each game version that has a dump in the dump folders (a version without a dump is named, not checked); runtimes take the version as newer; it is signed by a key of the version players have; the same id and game. Problems block the release; what is only worth knowing is shown beside them.
+- **Keys.** The keys that signed the version players have are picked, with the key each hands over to; for a first version, your newest key. The screen says what the keys mean for runtimes: as before, a hand-over to a new key, or a version runtimes will refuse. Signing stays optional: an unsigned version is used like any other.
+- **Writing.** Ctrl Enter signs and writes the new version over the file it was made from, so that the file keeps its change entries; "Save to a folder" also writes a copy into a folder (the folder for releases in Settings first). A new pack goes into the folder for releases or one you pick. A file in a folder is replaced only after you say so. Each file is written through a staged file and a rename, read back, and checked again: the bytes, the version and every key's signature; where that fails, the old bytes are put back. Unsaved changes of the file in the editor are saved first, after asking, and the editor reads the new version afterwards.
+- **Also update a pack.** Packs of yours in the library folders that hold a copy of the file get the new version in it, as their own next version, signed with the same keys.
+
+## Settings
+
+Settings keep `settings.json` in the app's config folder: the cheat folders, dump folders, places the cheats run, the folder for releases, your name as an author, and the device question. The Library's folders were in `library.json` before; the first start takes them over and leaves that file as it was. A settings file that does not read is said, never written over.
+
+- **Signing keys.** The secret of each key is in the OS keychain (Windows Credential Manager, the Secret Service on Linux) under the service `mistel`; `keys.toml` beside the settings holds only what anyone may know. New key, import of a secret key file of `mistel keygen`, the public key copied or saved, an encrypted backup with a passphrase of at least 8 characters (Argon2id and XChaCha20-Poly1305) and its restore, a hand-over to a new key with the files still to sign with both, finishing the hand-over, and revoking (after a question that says what follows). No secret is shown, logged or written in plain form. Where no keychain answers (a Linux desktop without the Secret Service), the screen says what to start, and the keys are listed but sign nothing.
+- **Authors you trust.** Their public keys, from a `.pub` file, a trust list (`mncf-keys/1`) or a key pasted as text, each shown with its key id before it is added, kept in `trusted.toml`, itself a trust list of the spec. A file or pack signed by one of them is verified with their name (Packs, Release); one signed by a key nobody trusts still works, without that mark. With "Ask before cheats from an unknown key go to a device", the Test screen asks before such a file goes to a device.
+- **Look.** Light or light with more contrast, comfortable or compact rows, motion as the system says or less, and the text size; applied at once and kept for the next start.
+- **Updates.** The version and what the look for a newer one found; the look happens once at every start, and on "Look now".
 
 ## Test on a device
 
