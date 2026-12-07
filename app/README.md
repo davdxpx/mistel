@@ -10,10 +10,11 @@ Built with [Tauri 2](https://tauri.app): a Rust backend and the system's web vie
 | Tabs for every open thing: cheat files, packs, port runs; reorder, close, reopen, restored on the next start | Done |
 | The components of the design system, with motion, and the command palette | Done |
 | The editor: every open `.mncf` file in its own tab, the cheat tree, Form and Source views of the same file kept in step, run modes, buttons, tags, values (only the numbers an `fmov` can hold), places per build, and a live check with the listing of the game's code where a dump is there | Done |
+| Test on a device: devices over adb (USB and network), the open file or a pack pushed to Peanuts Native, start and stop of the game, each cheat's state, the live log | Done |
 | Library: the games in the folders you choose, the fit of each cheat per game version, where the cheats run; scan with progress, only changed files read again | Done |
 | Packs: what each pack holds and whether it checks out, copying its cheats to the places they run | Done |
 | Import and convert: drop or pick cheat files, folders, ZIPs and packs; a queue that converts one after another to `.mncf`, checked against the game's code from the dump folders, and shows for every cheat what it became and why; back to Atmosphère with the same code | Done |
-| Port, Release and sign, Test on a device, Muninn, Settings | Empty frames; each screen comes with its own area |
+| Port, Release and sign, Muninn, Settings | Empty frames; each screen comes with its own area |
 | Installers for Windows and Linux; `.mncf` and `.mncp` files open in Mistel by double click, always in the one open window; a release workflow; in-app updates, signed offline by the maintainer ([RELEASING.md](RELEASING.md)) | Done |
 
 ## Install
@@ -43,11 +44,12 @@ To remove Mistel: Windows Settings, Apps, Mistel, Uninstall; `sudo apt remove mi
 | `ui/src/lib/` | The state of the app: the workspace (screen, tabs), the tab kinds, the commands and their shortcuts, the fuzzy search, toasts, motion; `library/` the library both screens share |
 | `ui/src/components/` | The components of the design system: button, segment, row, table head, inspector section, fit grid, tag, field, select, check box, switch, toasts, command palette |
 | `ui/src/shell/` | The window around the screens: sidebar, title bar, tab strip, status bar |
+| `ui/src/lib/device/` | The Test screen's state: devices, the device's answers, the switches and the live log |
 | `ui/src/editor/` | The editor tab: the open file's state (`doc.svelte.ts`), the tree, form, source and check views |
 | `ui/src/convert/` | Import and convert: the queue (`queue.svelte.ts`), the rules that plan it (`plan.ts`: game code, what a row still needs, which sources make one file) and the result view |
 | `ui/src/screens/` | One view per screen; `Gallery.svelte` shows every component in all its states (development builds only) |
 | `ui/src/styles/` | The design tokens and the fonts |
-| `src-tauri/` | The Tauri shell in Rust: the window and the commands the interface calls; `editor.rs` reads, changes, checks and saves cheat files through the format library; `library.rs` lists folders, scans them, shows pack details and copies cheats; `convert.rs` reads what is dropped, converts it, saves it and writes it back to Atmosphère; `launch.rs` takes the files the system hands to Mistel; `update.rs` the in-app updates |
+| `src-tauri/` | The Tauri shell in Rust: the window and the commands the interface calls; `editor.rs` reads, changes, checks and saves cheat files through the format library; `library.rs` lists folders, scans them, shows pack details and copies cheats; `convert.rs` reads what is dropped, converts it, saves it and writes it back to Atmosphère; `launch.rs` takes the files the system hands to Mistel; `update.rs` the in-app updates; `device/` talks to devices over adb |
 | `src-tauri/linux/` | The file types for Linux desktops, installed with the `.deb` and `.rpm` packages |
 | `src-tauri/windows/` | Hooks of the Windows setup.exe: the uninstaller also removes the `.mncf` and `.mncp` keys |
 | `scripts/` | The app's version (`version.py`), the update manifest of a release (`update_manifest.py`), the tag a release's notes start from (`notes-start.sh`), with their tests, and the install checks the release workflow runs on what it built (`install-check.ps1`, `install-check.sh`, which read the open tabs with `in_local_storage.py`) |
@@ -146,6 +148,32 @@ Each row converts in turn through the format library. With a dump of the build i
 | Ctrl Enter | Convert the waiting rows |
 | Esc | Stop after the file that converts |
 | Delete | Take the selected row out of the queue |
+
+## Test on a device
+
+The Test screen puts cheats into [Peanuts Native](https://github.com/igawa6/peanuts-native) on an Android device and shows what the game does with them. adb is called from the Rust side only (`src-tauri/src/device/`), never from the interface; on Windows without a console window.
+
+- **adb.** The program the player chose, else `MISTEL_ADB`, `ANDROID_HOME` or `ANDROID_SDK_ROOT` (`platform-tools/`), `PATH`, and the SDK's usual folder. Where none is found, the screen lists where it looked.
+- **Devices.** `adb devices -l` every few seconds: ready, unauthorized (the device's screen asks), offline, no USB permissions on Linux. A ready device is asked for its model, Android version, clock and the Peanuts builds installed (`pm`, `dumpsys package`: version and whether it is debuggable). Over the network: `adb connect host:port`, `adb pair` with the six-digit code, and the devices `adb mdns services` finds.
+- **Which build.** Only the Peanuts Native test build (`dev.nxnative.android.test.peanuts`) and developer build (`dev.nxnative.android.peanutsdev`), when they are debuggable: Android lets a computer write into an app's folders through `run-as` only there. Every command, `run-as` and push is refused for any other package, the release build (`dev.nxnative.android.peanuts`) above all; other builds are named and left alone.
+- **Push.** The open cheat file becomes one Atmosphère cheat file per version of the game (`core`: the file's own meaning; a pack's files are merged into one per version), written as a source of its own beside the player's imports: `files/cheats/<title ID>/sources/mistel-<name>-<six digits of the SHA-256 of the file's path>/<build ID>.txt` (two files of the same name are two sources) and `source.tsv` (name, `from` file, when it was added, on). A push again keeps when it was added and whether the player switched it off in Peanuts. Each file goes into the device's temporary folder with `adb exec-in`, is checked there by SHA-256, and is then copied into place as the app (`adb shell` with input loses the end of it on Windows), and is read back after writing. The screen compares the copy on the device with the file: the same, older (the file changed since) or newer (pushed since), with the device's clock taken into account. A newer copy is replaced only after the player says so; a file a push replaces stays beside the new one as `<build ID>.txt.bak`, which Peanuts does not read. Peanuts merges the sources into the file the game reads at each start; a cheat whose name another source has gets the source's name after it (`Coins (lumen-drift.mncf)`), and the screen follows that name.
+- **The game's version** comes from the pack's `pack.tsv` (`build` row `main=`), else from the file the last start wrote. Each cheat is checked against it as the Library does.
+- **On a copy of the save.** The test and developer builds play a game on the save that `DM_SAVE` names in their `files/env-<title ID>.txt` (Peanuts counts both as test apps; the last `DM_SAVE` line wins, and an empty one names no folder). A start from Mistel copies the game's save to `files/saves-mistel/<title ID>` and names the copy there in exactly one `DM_SAVE` line (the file's other lines kept, an empty `DM_SAVE` line replaced). While a game runs, no new copy is made and nothing starts. Before that it keeps the env file as it was on this computer (the app's data folder, `device/`). The file is put back only once the game is seen running, Peanuts refused the start, or three minutes passed, also when the start command itself timed out; what could not be put back is said, stays kept, and is put back at the next start or when the screen opens. An env file that names a save already is left as it is, and the game plays on that save. If the copy or the file cannot be made, nothing starts. The copy keeps what the test played until the next start from Mistel; the save in Peanuts is not touched.
+- **Start and stop** go through Peanuts' control door (`peanuts/docs/CONTROL.md`): `am start -n <package>/dev.peanuts.ctl.Command -e cmd play -e title_id <title ID>`, and `-e cmd game -e do stop -e confirm true`. The answers and whether a game runs come from `/sdcard/Android/data/<package>/files/ctl/status.json`; the screen sends `-e cmd status` once per device, since Peanuts writes the file only after a command in its process.
+- **Switches** show `<build ID>.enabled` of the game's cheats folder: the cheats that are on, as the last start wrote it and the in-game panel changes it. A master code is always on.
+- **The live log** is `adb logcat -v time -s nxnative:I peanuts-ctl:I`: the cheat engine's lines (`cheats:`, `cheat "<name>"`, refusals marked `[RED]`) and the control door's answers. A cheat the engine turns off shows as turned off with the engine's words. Bytes that are no UTF-8 do not end the log; when adb's log ends (the device went away), the screen says so, and only for the log it follows now (each start carries its own mark, and a log the screen stopped says nothing more). While the game runs, the screen asks for one `stats` line every ten seconds (`-e cmd game -e do ctl -e line stats`) for the frame rate.
+
+Checked on an AYN Thor with Android 13 and the Peanuts Native test build: the device and its builds, push and read back, the copy of the save and the env file put back around a start (which Peanuts refused for a game its Home could not play), the answer to the cheat switch, and the live log of the control door. A game running with the pushed cheats (the engine's lines, `.enabled`, the frame rate) was checked against a made-up device on Windows and Linux.
+
+What Peanuts Native does not offer a computer yet, and how the screen shows it:
+
+| Board part | Peanuts Native | The screen |
+|---|---|---|
+| Switching a cheat while the game runs | Only its in-game panel (`nxhost_cheat_set`); the control door has no command for it | Sends `-e cmd game -e do cheat -e key <name> -e value on\|off`. A Peanuts build without the command answers `bad_args` (`not cheat`): the switches then show the game's state and say to use the in-game panel |
+| Each cheat's state and reason while it runs | In the game's process only (`nxhost_cheat_status`) | The engine's log lines: what it wrote, what it turned off and why |
+| Monitor values | The engine runs the file's writes and patches, not its reads | The monitors' labels with no value, and a line saying why |
+| Crash guard | None on Android (the Mac host has one) | Says so |
+| Save backup before a cheat that touches the save | None; the test and developer builds play on the save `DM_SAVE` names | A start from Mistel plays on a copy (above) |
 
 ## Fonts
 
