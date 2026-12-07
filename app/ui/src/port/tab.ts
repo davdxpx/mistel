@@ -47,6 +47,13 @@ export function inputsOf(tab: PortTab): Inputs | null {
 export function startPort(inputs: Inputs, to: string): PortTab {
   const { path, inPack } = inputs.source;
   const key = tabKey(path, inPack, to);
+  const open = tabOf(key);
+  // a port of the same file and version that runs keeps its mains; it can be stopped first
+  if (open && ports.has(key) && runOf(open).busy) {
+    workspace.activate(open.id);
+    toasts.show('This port is running: stop it first to run it with other mains', 'warn');
+    return open;
+  }
   const data = { file: path, inPack, to, from: inputs.from, old: inputs.old, new: inputs.new, version: inputs.version };
   const tab = workspace.open('port', key, tabTitle(path, inPack, to), { ...data, decisions: {} });
   Object.assign(tab.data, data);

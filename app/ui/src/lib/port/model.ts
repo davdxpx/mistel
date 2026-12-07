@@ -112,10 +112,10 @@ export function shorten(v: PortView): PortView {
   return { ...v, old: { ...v.old, version: shownVersion(v.old.version) }, new: { ...v.new, version: shownVersion(v.new.version) } };
 }
 
-/** The line under the title: the file and the two mains. */
-export function subLine(v: PortView): string {
+/** The line under the title: the file (and the pack it is in) and the two mains. */
+export function subLine(v: PortView, pack: string | null = null): string {
   const side = (s: Side) => `main of ${s.version} (${short(s.buildId)})`;
-  return `${v.file}, from ${side(v.old)} to ${side(v.new)}`;
+  return `${v.file}${pack ? ` in ${leaf(pack)}` : ''}, from ${side(v.old)} to ${side(v.new)}`;
 }
 
 /** What the main button does: add the new build, update it, or save the file beside its pack. */

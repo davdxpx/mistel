@@ -113,6 +113,7 @@ describe('decisions', () => {
 describe('words of a row and the inspector', () => {
   it('names both mains in the line under the title', () => {
     expect(subLine(view())).toBe('lumen-drift.mncf, from main of 1.0.2 (01234567) to main of 1.1.0 (FEDCBA98)');
+    expect(subLine(view(), 'C:\\packs\\lumen-set.mncp')).toMatch(/^lumen-drift.mncf in lumen-set.mncp, from/);
     expect(writeWords(view(), false)).toBe('Add 1.1.0 to the file');
     expect(writeWords({ ...view(), added: false }, false)).toBe('Update 1.1.0 in the file');
     expect(writeWords(view(), true)).toBe('Save the ported file');

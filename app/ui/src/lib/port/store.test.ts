@@ -211,6 +211,19 @@ describe('writing', () => {
     expect(await r.write(asking())).not.toBeNull();
   });
 
+  it('a second Ctrl S while the first write asks does not write twice', async () => {
+    const f = fake();
+    const r = new PortRun('t', f.api);
+    await done(f, r);
+    let answer: (a: 'replace') => void = () => {};
+    const slow = asking({ replace: () => new Promise((res) => (answer = res)) });
+    const first = r.write(slow);
+    expect(await r.write(asking())).toBeNull();
+    answer('replace');
+    await first;
+    expect(f.writes).toHaveLength(1);
+  });
+
   it('fix takes what the port found, also for a cheat that needs a hand', async () => {
     const f = fake();
     const r = new PortRun('t', f.api);

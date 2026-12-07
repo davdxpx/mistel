@@ -378,6 +378,19 @@ fn bytes_at(image: &[u8], at: i128, n: i128) -> &[u8] {
     &image[a as usize..b.max(a) as usize]
 }
 
+/// The most bytes of a place a view lists and shows: a patch of a megabyte stays a short listing.
+const LISTED: i128 = 64;
+
+/// Bytes as text, with "..." where the place has more than `LISTED`.
+fn bytes_text(b: &[u8], length: i128) -> String {
+    let text = hex_bytes(b);
+    if length > LISTED {
+        format!("{text} ...")
+    } else {
+        text
+    }
+}
+
 /// Lines of the code at [lo, hi), aligned to instructions, with the instructions in [mark_lo, mark_hi) marked.
 fn listing(image: &[u8], lo: i128, hi: i128, mark_lo: i128, mark_hi: i128) -> Vec<Line> {
     let lo = lo.max(0) & !3;
@@ -459,14 +472,18 @@ fn locations(cheat: &Table) -> Vec<Option<Loc>> {
                 }),
                 _ => None,
             });
+            // as the port does: a place for every `at` of a value, also one that is no table
             if kind == "when" {
                 if let Some(Value::Table(v)) = op.get("value") {
-                    if let Some(Value::Table(t)) = v.get("at") {
-                        out.push(Some(Loc {
-                            table: t.clone(),
-                            expect: None,
-                            bytes: None,
-                        }));
+                    if v.contains_key("at") {
+                        out.push(match v.get("at") {
+                            Some(Value::Table(t)) => Some(Loc {
+                                table: t.clone(),
+                                expect: None,
+                                bytes: None,
+                            }),
+                            _ => None,
+                        });
                     }
                 }
             }
@@ -525,13 +542,13 @@ fn place_view(p: &Place, loc: Option<&Loc>, old: &CodeModule, new: &CodeModule) 
         section: section.clone(),
         expect: loc.and_then(|l| l.expect.as_deref()).map(hex_bytes),
         old_bytes: o
-            .map(|o| bytes_at(&old.image, o, length))
+            .map(|o| bytes_at(&old.image, o, length.min(LISTED)))
             .filter(|b| !b.is_empty())
-            .map(hex_bytes),
+            .map(|b| bytes_text(b, length)),
         new_bytes: n
-            .map(|n| bytes_at(&new.image, n, length))
+            .map(|n| bytes_at(&new.image, n, length.min(LISTED)))
             .filter(|b| !b.is_empty())
-            .map(hex_bytes),
+            .map(|b| bytes_text(b, length)),
         listed: String::new(),
         old_listing: vec![],
         new_listing: vec![],
@@ -542,8 +559,10 @@ fn place_view(p: &Place, loc: Option<&Loc>, old: &CodeModule, new: &CodeModule) 
         v.new_listing = uses_listing(&new.image, vn, len);
     } else if matches!(section.as_deref(), Some("code" | "rodata")) {
         // two instructions before the place and two after it, in both builds
-        let list =
-            |m: &CodeModule, at: i128| listing(&m.image, at - 8, at + length + 8, at, at + length);
+        let list = |m: &CodeModule, at: i128| {
+            let shown = length.min(LISTED);
+            listing(&m.image, at - 8, at + shown + 8, at, at + shown)
+        };
         v.listed = "place".into();
         v.old_listing = o.map_or(vec![], |o| list(old, o));
         v.new_listing = n.map_or(vec![], |n| list(new, n));
@@ -669,6 +688,8 @@ pub fn run(
         .iter()
         .enumerate()
         .map(|(i, c)| {
+            // listing the places reads both mains again: a stop ends it here too
+            check_cancel(cancel)?;
             let locs = tables_old.get(i).map(|t| locations(t)).unwrap_or_default();
             let changes = match (tables_old.get(i), tables_new.get(i)) {
                 (Some(a), Some(b)) => {
@@ -676,7 +697,7 @@ pub fn run(
                 }
                 _ => false,
             };
-            CheatView {
+            Ok(CheatView {
                 index: i,
                 id: c.id.clone(),
                 name: c.name.clone(),
@@ -693,11 +714,18 @@ pub fn run(
                     .places
                     .iter()
                     .enumerate()
-                    .map(|(k, pl)| place_view(pl, locs.get(k).and_then(Option::as_ref), &old, &new))
+                    .map(|(k, pl)| {
+                        // a cheat that breaks the spec has one place of its own, no operation's
+                        let loc = locs
+                            .get(k)
+                            .and_then(Option::as_ref)
+                            .filter(|_| pl.op != "cheat");
+                        place_view(pl, loc, &old, &new)
+                    })
                     .collect(),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
     progress("check", 1, 1);
     let side = |file: &MncfFile, key: &str, id: String| Side {
         key: key.to_string(),
@@ -960,7 +988,8 @@ impl PortState {
     /// A new run of this name; refused while one runs, and the result of the one before is dropped.
     fn start(&self, run: &str) -> Result<Running<'_>> {
         let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
-        if matches!(runs.get(run), Some(Slot::Running(_))) {
+        // a run that was stopped or forgotten ends on its own; a new one may start beside it
+        if matches!(runs.get(run), Some(Slot::Running(c)) if !c.is_cancelled()) {
             return Err(Error::Value("This port is running already".into()));
         }
         let cancel = Arc::new(Cancel::new());
@@ -972,9 +1001,15 @@ impl PortState {
         })
     }
 
-    fn finish(&self, running: &Running<'_>, fin: Finished) {
+    /// Keeps a result for writing, unless its run was stopped or forgotten meanwhile: then it is dropped.
+    fn finish(&self, running: &Running<'_>, fin: Finished) -> bool {
         let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mine = matches!(runs.get(&running.run), Some(Slot::Running(c)) if Arc::ptr_eq(c, &running.cancel));
+        if !mine || running.cancel.is_cancelled() {
+            return false;
+        }
         runs.insert(running.run.clone(), Slot::Done(Arc::new(fin)));
+        true
     }
 
     /// Stops a port going on; false when none of that name runs.
@@ -1022,7 +1057,9 @@ impl PortState {
     pub fn run(&self, req: &RunRequest, progress: &Stages<'_>) -> Result<PortView> {
         let running = self.start(&req.run)?;
         let (view, fin) = run(req, progress, &running.cancel)?;
-        self.finish(&running, fin);
+        if !self.finish(&running, fin) {
+            return Err(Error::Cancelled);
+        }
         Ok(view)
     }
 

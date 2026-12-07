@@ -96,8 +96,11 @@
     const dir = await d?.open({ directory: true, title: 'Pick a dump folder' });
     if (typeof dir !== 'string') return;
     await addDumpFolder(dir);
-    // the scan knows the new dumps now: the versions pick again, keeping the file and the version to port to
-    if (setup.fileKey) setup.choose(setup.fileKey, setup.toWord || null, from?.inFile ?? null);
+    // the scan knows the new dumps now: the versions pick again, keeping the file, both versions and the name given
+    if (!setup.fileKey) return;
+    const [to, name] = [setup.to, setup.version];
+    setup.choose(setup.fileKey, to, from?.inFile ?? null);
+    if (to && setup.to === to && name.trim()) setup.version = name;
   }
 
   function run(): void {

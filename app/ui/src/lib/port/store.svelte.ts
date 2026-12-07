@@ -55,6 +55,8 @@ export class PortRun {
   #api: Backend;
   #saved: (d: Decisions) => void;
   #seq = 0;
+  /** A write is being asked for or made: a second Ctrl S waits for it. */
+  #writing = false;
 
   constructor(run: string, api: Backend, decisions: Decisions = {}, saved: (d: Decisions) => void = () => {}) {
     this.run = run;
@@ -155,7 +157,8 @@ export class PortRun {
   /** Writes the result with the decisions, after the player said where. Returns what was written, or null. */
   async write(ask: Ask): Promise<Written | null> {
     const v = this.view;
-    if (!v || this.phase !== 'done') return null;
+    if (!v || this.phase !== 'done' || this.#writing) return null;
+    this.#writing = true;
     this.writeError = null;
     try {
       const t = await this.#api.target(this.run);
@@ -188,6 +191,8 @@ export class PortRun {
       if (this.phase === 'writing') this.phase = 'done';
       this.writeError = message(e);
       return null;
+    } finally {
+      this.#writing = false;
     }
   }
 

@@ -766,3 +766,84 @@ fn types_serialize_for_the_window() {
     assert_eq!(e["kind"], "cancelled");
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+#[test]
+fn a_port_forgotten_while_it_lists_keeps_no_result() {
+    let d = setup("forgotten");
+    let state = PortState::default();
+    let st = &state;
+    // the tab closes after the port found every place, while the view is made
+    let forget = |stage: &'static str, done: usize, _: usize| {
+        if stage == "check" && done == 1 {
+            st.forget("t1");
+        }
+    };
+    assert_eq!(
+        state.run(&request(&d, "new"), &forget).unwrap_err(),
+        Error::Cancelled
+    );
+    assert!(
+        state
+            .target("t1")
+            .unwrap_err()
+            .to_string()
+            .contains("run it again"),
+        "nothing stays in memory"
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_forgotten_run_makes_room_for_the_next_of_its_name() {
+    let state = PortState::default();
+    let old = state.start("t1").unwrap();
+    state.forget("t1");
+    let new = state
+        .start("t1")
+        .expect("the tab opened again while the old run ends");
+    drop(old);
+    assert!(
+        state.stop("t1"),
+        "the old run's end leaves the new one alone"
+    );
+    assert!(new.cancel.is_cancelled());
+}
+
+/// The made-up file with a cheat that breaks the spec and a patch far longer than a listing shows.
+fn odd_file() -> String {
+    let code = bytes(&old_code());
+    format!(
+        "{}\n[[cheat]]\nid = \"broken\"\nname = \"Broken\"\n\n  [[cheat.patch]]\n  at = {{ module = \"main\", offsets = {{ \"1.0.0\" = 0x400 }} }}\n  bytes = \"1F 20 03 D5\"\n\n\
+         [[cheat]]\nid = \"long\"\nname = \"Long patch\"\n\n  [[cheat.patch]]\n  at = {{ module = \"main\", offsets = {{ \"1.0.0\" = 0x400 }} }}\n  expect = \"{}\"\n  bytes = \"{}\"\n",
+        file(),
+        hexs(&code[0x400..0x400 + 400]),
+        hexs(&[0x1F, 0x20, 0x03, 0xD5].repeat(100)),
+    )
+}
+
+#[test]
+fn an_invalid_cheat_shows_no_place_and_a_long_patch_a_short_listing() {
+    let d = setup("odd");
+    std::fs::write(source(&d).path, odd_file()).unwrap();
+    let (v, _) = run(&request(&d, "new"), &quiet, &Cancel::new()).unwrap();
+    let broken = v.cheats.iter().find(|c| c.id == "broken").unwrap();
+    assert_eq!(broken.outcome, "invalid");
+    let p = &broken.places[0];
+    assert_eq!(
+        (p.op.as_str(), p.old.as_deref(), p.listed.as_str()),
+        ("cheat", None, "")
+    );
+    assert!(
+        p.old_listing.is_empty() && p.expect.is_none(),
+        "no other operation's place"
+    );
+    let long = &v.cheats.iter().find(|c| c.id == "long").unwrap().places[0];
+    assert!(
+        long.old_listing.len() <= 20,
+        "{} lines",
+        long.old_listing.len()
+    );
+    assert!(long.old_bytes.as_deref().unwrap().ends_with(" ..."));
+    assert_eq!(long.old_bytes.as_deref().unwrap().len(), 64 * 3 - 1 + 4);
+    std::fs::remove_dir_all(&d).unwrap();
+}

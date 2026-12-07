@@ -118,7 +118,7 @@
 
 {#snippet listing(lines: Line[], bad: boolean)}<div class="code">{#each lines as l, i (i)}<span class="ln" class:mark={l.mark} class:bad={l.mark && bad} title="{l.addr}  {l.bytes}  {l.text}">{asm(l)}</span>{/each}</div>{/snippet}
 
-<PageHeader title="Port to {v?.new.version ?? shownVersion(tab.data.to)}" sub={v ? subLine(v) : leaf(tab.data.inPack ?? tab.data.file)} mono>
+<PageHeader title="Port to {v?.new.version ?? shownVersion(tab.data.to)}" sub={v ? subLine(v, inPack ? tab.data.file : null) : leaf(tab.data.inPack ?? tab.data.file)} mono>
   {#if live}
     <Button keys="Escape" disabled={run.phase === 'stopping'} onclick={() => void run.stop()}>{run.phase === 'stopping' ? 'Stopping' : 'Stop'}</Button>
   {:else if v && run.phase === 'done'}
@@ -299,6 +299,8 @@
   .filters { display: flex; align-items: center; gap: 12px; padding: 12px 24px; border-bottom: 1px solid var(--rule); flex-wrap: wrap; }
   .split { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 440px; }
   .list { overflow: auto; min-height: 0; }
+  .list :global(.thead) { position: sticky; top: 0; z-index: 1; }
+  .list :global(.row) { scroll-margin-top: 34px; }
   .name { font-size: 14px; font-weight: 500; color: var(--ink); }
   .cut { overflow: hidden; text-overflow: ellipsis; }
   .off2 { font-size: 13px; color: var(--ink2); }
