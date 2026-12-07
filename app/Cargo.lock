@@ -2484,6 +2484,7 @@ dependencies = [
  "tauri-plugin-updater",
  "yaxpeax-arch",
  "yaxpeax-arm",
+ "zeroize",
 ]
 
 [[package]]

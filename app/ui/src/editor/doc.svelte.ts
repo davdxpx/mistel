@@ -42,7 +42,7 @@ export class Doc {
   /** The cheat the check was made for. */
   checkedCheat = $state<number | null>(null);
   savedAt = $state<number | null>(null);
-  readonly ready: Promise<void>;
+  ready: Promise<void>;
 
   #api: Backend;
   #opts: DocOptions;
@@ -158,6 +158,13 @@ export class Doc {
     this.savedAt = Date.now();
     this.#changed();
     return true;
+  }
+
+  /** Reads the file again after something else wrote it (a release), where there is nothing unsaved to lose. */
+  reload(): Promise<void> {
+    if (this.dirty) return this.ready;
+    this.ready = this.#load();
+    return this.ready;
   }
 
   /** Leaves the unsaved text: its draft goes, the file stays as it was saved. */

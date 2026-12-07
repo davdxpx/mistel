@@ -4,11 +4,13 @@
   import Kbd from '../components/Kbd.svelte';
   import { palette } from '$lib/commands.svelte';
   import { screen } from '$lib/screens';
-  import { inTauri } from '$lib/status.svelte';
+  import { inTauri, status } from '$lib/status.svelte';
   import { workspace } from '$lib/workspace.svelte';
 
   /** The own title bar: where you are, the Ctrl K search, and the window buttons. Empty parts drag the window. */
-  const crumb = $derived(workspace.activeTab?.title ?? screen(workspace.screen).label);
+  const crumb = $derived(
+    workspace.activeTab?.title ?? (status.detail?.screen === workspace.screen ? status.detail.text : screen(workspace.screen).label),
+  );
   let maximized = $state(false);
   let win: import('@tauri-apps/api/window').Window | null = null;
 

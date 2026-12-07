@@ -117,14 +117,26 @@ fn write_new_private(path: &Path, data: &[u8]) -> Result<()> {
     f.write_all(data).map_err(|e| io_error(path, &e))
 }
 
-/// The name and the 32 key bytes of a key file's `field` (`secret` or `public`).
+/// The largest key file read: a real one is a few hundred bytes.
+pub const MAX_KEY_FILE: u64 = 64 * 1024;
+
+/// The name and the 32 key bytes of a key file's `field` (`secret` or `public`). The file's bytes and the key's text
+/// are wiped from memory once read.
 fn key_file(path: &Path, field: &str) -> Result<(String, Zeroizing<[u8; 32]>)> {
     let bad = |why: String| Error::Key(format!("{}: not a key file with `{}` ({})", path.display(), field, why));
+    let size = std::fs::metadata(path).map_err(|e| bad(io_error(path, &e).to_string()))?.len();
+    if size > MAX_KEY_FILE {
+        return Err(bad(format!("{} bytes, more than a key file has", size)));
+    }
     let data = Zeroizing::new(std::fs::read(path).map_err(|e| bad(io_error(path, &e).to_string()))?);
     let text = std::str::from_utf8(&data).map_err(|e| bad(e.to_string()))?;
-    let doc = mncf::toml::parse(text).map_err(|e| bad(e.0))?;
-    let Some(Value::Str(b64)) = doc.get(field) else { return Err(bad(format!("'{}'", field))) };
-    let raw = Zeroizing::new(mncf::base64::decode_canonical(b64).ok_or_else(|| bad("Invalid base64".into()))?);
+    let mut doc = mncf::toml::parse(text).map_err(|e| bad(e.0))?;
+    // taken out of the document, so that the key's text is wiped with this value
+    let b64 = match doc.remove(field) {
+        Some(Value::Str(s)) => Zeroizing::new(s),
+        _ => return Err(bad(format!("'{}'", field))),
+    };
+    let raw = Zeroizing::new(mncf::base64::decode_canonical(&b64).ok_or_else(|| bad("Invalid base64".into()))?);
     if doc.get("algorithm").and_then(Value::as_str) != Some("ed25519") || raw.len() != 32 {
         return Err(Error::Key(format!("{}: not an ed25519 key", path.display())));
     }
@@ -280,6 +292,21 @@ mod tests {
         }
         assert_eq!(stem("Test key"), "Test-key");
         assert_eq!(stem("--"), "key");
+    }
+
+    #[test]
+    fn review_a_key_file_is_read_only_up_to_its_size() {
+        let d = std::env::temp_dir().join(format!("mistel-core-keyfile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("big.key");
+        let mut text = String::from(
+            "algorithm = \"ed25519\"\nname = \"x\"\nsecret = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n",
+        );
+        text += &"# padding\n".repeat(8000);
+        std::fs::write(&p, &text).unwrap();
+        assert!(read_secret(&p).unwrap_err().to_string().contains("more than a key file has"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

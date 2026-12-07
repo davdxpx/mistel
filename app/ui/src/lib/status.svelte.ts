@@ -10,6 +10,8 @@ export const status = $state({
   signingKey: null as string | null,
   core: null as string | null,
   format: 'mncf/1',
+  /** More words for the title bar while a screen shows: "lumen-drift.mncf, release v5". */
+  detail: null as { screen: ScreenId; text: string } | null,
   /** Counts beside the sidebar entries: files with news, port runs waiting. */
   badges: {} as Partial<Record<ScreenId, number>>,
 });

@@ -99,6 +99,35 @@ pub fn write(path: &std::path::Path, data: &[u8]) -> Result<()> {
     std::fs::write(path, data).map_err(|e| io_error(path, &e))
 }
 
+/// Writes a whole file through a staged file beside it and a rename, so that the path holds either its old bytes or
+/// all of the new ones, never half of them. The staged file has a name no other file has and is gone when the write
+/// or the rename fails. A symbolic link is followed, so that the file it points to gets the bytes and the link stays;
+/// the file keeps its permissions.
+pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let linked = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let target = if linked { std::fs::canonicalize(path).map_err(|e| io_error(path, &e))? } else { path.to_path_buf() };
+    let path = target.as_path();
+    let before = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let part =
+        path.with_file_name(format!(".{}.{}-{}.part", name, std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let staged = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)
+        .and_then(|mut f| f.write_all(data).and_then(|()| f.sync_all()))
+        .and_then(|()| before.map_or(Ok(()), |p| std::fs::set_permissions(&part, p)))
+        .map_err(|e| io_error(&part, &e))
+        .and_then(|()| std::fs::rename(&part, path).map_err(|e| io_error(path, &e)));
+    if staged.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    staged
+}
+
 /// For the app: `{ "kind": ..., "code": ..., "message": ... }`.
 impl Serialize for Error {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -108,5 +137,34 @@ impl Serialize for Error {
         st.serialize_field("code", &if let Error::Mncf(e) = self { Some(e.code.as_str()) } else { None })?;
         st.serialize_field("message", &self.to_string())?;
         st.end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_writes_leave_nothing_behind_and_follow_links() {
+        let d = std::env::temp_dir().join(format!("mistel-core-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("a b (ü).mncf");
+        write_atomic(&p, b"one").unwrap();
+        write_atomic(&p, b"two").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"two");
+        // a folder in the way: the write fails and no staged file is left
+        std::fs::create_dir_all(d.join("dir.mncf").join("x")).unwrap();
+        assert!(write_atomic(&d.join("dir.mncf"), b"x").is_err());
+        let names: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&p, d.join("link.mncf")).unwrap();
+            write_atomic(&d.join("link.mncf"), b"three").unwrap();
+            assert!(std::fs::symlink_metadata(d.join("link.mncf")).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read(&p).unwrap(), b"three");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

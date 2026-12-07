@@ -7,6 +7,8 @@
   import Library from './screens/Library.svelte';
   import Packs from './screens/Packs.svelte';
   import Port from './screens/Port.svelte';
+  import Release from './screens/Release.svelte';
+  import Settings from './screens/Settings.svelte';
   import Sidebar from './shell/Sidebar.svelte';
   import StatusBar from './shell/StatusBar.svelte';
   import TabStrip from './shell/TabStrip.svelte';
@@ -50,6 +52,10 @@
           <Convert />
         {:else if workspace.screen === 'port'}
           <Port />
+        {:else if workspace.screen === 'release'}
+          <Release />
+        {:else if workspace.screen === 'settings'}
+          <Settings />
         {:else if workspace.screen === 'gallery' && import.meta.env.DEV}
           {#await import('./screens/Gallery.svelte') then m}<m.default />{/await}
         {:else}

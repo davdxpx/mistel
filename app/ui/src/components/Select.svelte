@@ -2,16 +2,18 @@
   /** A choice from a short list, drawn like a field. */
   interface Props {
     label?: string;
+    /** The name a screen reader says where the select has no label of its own above it. */
+    ariaLabel?: string;
     value: T;
     options: { value: T; label: string }[];
     disabled?: boolean;
   }
 
-  let { label, value = $bindable(), options, disabled = false }: Props = $props();
+  let { label, ariaLabel, value = $bindable(), options, disabled = false }: Props = $props();
 </script>
 
 {#snippet control()}
-  <select class="fld sel" bind:value {disabled} aria-label={label ? undefined : 'Choose'}>
+  <select class="fld sel" bind:value {disabled} aria-label={label ? undefined : (ariaLabel ?? 'Choose')}>
     {#each options as o (o.value)}<option value={o.value}>{o.label}</option>{/each}
   </select>
 {/snippet}

@@ -31,3 +31,4 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 # generate_context! writes the plugins section of tauri.conf.json with serde_json.
 serde_json = "1"
+zeroize = "1"
