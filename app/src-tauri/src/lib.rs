@@ -6,6 +6,8 @@ pub mod device;
 pub mod editor;
 pub mod launch;
 pub mod library;
+pub mod release;
+pub mod settings;
 pub mod update;
 
 use std::path::PathBuf;
@@ -343,6 +345,256 @@ async fn update_install(app: tauri::AppHandle) -> Result<(), String> {
     update::install(app).await
 }
 
+// ---- Settings (settings.rs): folders, keys in the keychain, the authors the player trusts ----
+
+#[tauri::command]
+fn settings_read(app: AppHandle) -> CoreResult<settings::Settings> {
+    settings::load(&config_dir(&app)?)
+}
+
+#[tauri::command]
+fn settings_write(app: AppHandle, settings: settings::Settings) -> CoreResult<()> {
+    settings::save(&config_dir(&app)?, &settings)
+}
+
+/// Where Mistel keeps its settings and its own data, for the About section.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppFolders {
+    pub config: PathBuf,
+    pub data: PathBuf,
+}
+
+#[tauri::command]
+fn app_folders(app: AppHandle) -> CoreResult<AppFolders> {
+    Ok(AppFolders {
+        config: config_dir(&app)?,
+        data: data_dir(&app)?,
+    })
+}
+
+fn data_dir(app: &AppHandle) -> CoreResult<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .map_err(|e| Error::Io(e.to_string()))
+}
+
+#[tauri::command]
+async fn keychain_state() -> CoreResult<settings::KeychainState> {
+    blocking_core(|| {
+        Ok(settings::keychain_state(
+            &mistel_core::keystore::Keychain::new(),
+        ))
+    })
+    .await
+}
+
+/// The player's keys with whether this computer holds each secret.
+#[tauri::command]
+async fn keys_list(app: AppHandle) -> CoreResult<Vec<settings::KeyRow>> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || {
+        let ok = settings::keychain_state(&mistel_core::keystore::Keychain::new()).ok;
+        settings::key_rows(&settings::app_keys(&dir), ok)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn key_create(app: AppHandle, name: String) -> CoreResult<KeyInfo> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || settings::app_keys(&dir).create(&name)).await
+}
+
+/// Takes a secret key file of `mistel keygen` into the keychain; the file stays where it is.
+#[tauri::command]
+async fn key_import(app: AppHandle, path: PathBuf) -> CoreResult<KeyInfo> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || settings::app_keys(&dir).import_file(&path)).await
+}
+
+/// The text of a key's public key file.
+#[tauri::command]
+fn key_public(app: AppHandle, key_id: String) -> CoreResult<String> {
+    settings::app_keys(&config_dir(&app)?).export_public(&key_id)
+}
+
+#[tauri::command]
+fn key_save_public(app: AppHandle, key_id: String, path: PathBuf) -> CoreResult<()> {
+    settings::save_public(&settings::app_keys(&config_dir(&app)?), &key_id, &path)
+}
+
+/// Hands a key over to a new one; returns the new key.
+#[tauri::command]
+async fn key_rotate(app: AppHandle, key_id: String, name: String) -> CoreResult<KeyInfo> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || settings::app_keys(&dir).rotate(&key_id, &name)).await
+}
+
+#[tauri::command]
+fn key_finish_handover(app: AppHandle, key_id: String) -> CoreResult<KeyInfo> {
+    settings::app_keys(&config_dir(&app)?).finish_handover(&key_id)
+}
+
+#[tauri::command]
+fn key_revoke(app: AppHandle, key_id: String) -> CoreResult<KeyInfo> {
+    settings::app_keys(&config_dir(&app)?).revoke(&key_id)
+}
+
+/// Writes an encrypted backup of a key to the file the player picked.
+#[tauri::command]
+async fn key_backup(
+    app: AppHandle,
+    key_id: String,
+    passphrase: String,
+    path: PathBuf,
+) -> CoreResult<()> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || settings::backup(&settings::app_keys(&dir), &key_id, &passphrase, &path))
+        .await
+}
+
+#[tauri::command]
+async fn key_restore(app: AppHandle, path: PathBuf, passphrase: String) -> CoreResult<KeyInfo> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || settings::restore(&settings::app_keys(&dir), &path, &passphrase)).await
+}
+
+#[tauri::command]
+fn trust_read(app: AppHandle) -> CoreResult<mistel_core::trust::Trusted> {
+    mistel_core::trust::TrustFile::new(&config_dir(&app)?).read()
+}
+
+/// What a text or a file gives, before it is added: the keys with their ids.
+#[tauri::command]
+fn trust_preview(
+    app: AppHandle,
+    text: Option<String>,
+    path: Option<PathBuf>,
+    name: Option<String>,
+) -> CoreResult<mistel_core::trust::Trusted> {
+    let text = trust_text(text, path)?;
+    settings::read_keys(
+        &settings::app_keys(&config_dir(&app)?),
+        &text,
+        name.as_deref(),
+    )
+}
+
+fn trust_text(text: Option<String>, path: Option<PathBuf>) -> CoreResult<String> {
+    match (text, path) {
+        (Some(t), _) => Ok(t),
+        (None, Some(p)) => mistel_core::trust::read_key_file(&p),
+        (None, None) => Err(Error::Value("give a key as text or a file".into())),
+    }
+}
+
+#[tauri::command]
+fn trust_add(
+    app: AppHandle,
+    text: Option<String>,
+    path: Option<PathBuf>,
+    name: Option<String>,
+) -> CoreResult<Vec<mistel_core::trust::TrustedKey>> {
+    let dir = config_dir(&app)?;
+    let text = trust_text(text, path)?;
+    settings::trust_add(
+        &settings::app_keys(&dir),
+        &mistel_core::trust::TrustFile::new(&dir),
+        &text,
+        name.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn trust_remove(app: AppHandle, key_id: String) -> CoreResult<()> {
+    mistel_core::trust::TrustFile::new(&config_dir(&app)?).remove(&key_id)
+}
+
+/// The signature of a file or pack against the player's keys and the authors they trust: what the Test screen asks
+/// before cheats from an unknown key go to a device.
+#[tauri::command]
+async fn signature_of(app: AppHandle, path: PathBuf) -> CoreResult<String> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || {
+        let trust = release_trust(&dir).ok();
+        release::signature(&path, trust.as_ref())
+    })
+    .await
+}
+
+// ---- Release (release.rs) ----
+
+fn release_trust(dir: &std::path::Path) -> CoreResult<mncf::TrustList> {
+    mistel_core::trust::everyone(
+        &settings::app_keys(dir),
+        &mistel_core::trust::TrustFile::new(dir),
+    )
+}
+
+fn history_dir(app: &AppHandle) -> CoreResult<PathBuf> {
+    Ok(data_dir(app)?.join("released"))
+}
+
+#[tauri::command]
+async fn release_open(app: AppHandle, path: PathBuf) -> CoreResult<release::Opened> {
+    let dir = config_dir(&app)?;
+    let history = history_dir(&app)?;
+    blocking_core(move || {
+        let trust = release_trust(&dir).ok();
+        release::open(&path, trust.as_ref(), &history)
+    })
+    .await
+}
+
+/// Runs `f` with what a release looks at: the player's keys, trust and dump folders.
+fn with_context<T>(
+    dir: &std::path::Path,
+    state: &release::ReleaseState,
+    f: impl FnOnce(&release::Context, &mistel_core::keystore::Keys) -> CoreResult<T>,
+) -> CoreResult<T> {
+    let keys = settings::app_keys(dir);
+    let list = keys.list()?;
+    let trust = release_trust(dir).ok();
+    let folders = settings::load(dir)?.dump_folders;
+    let cx = release::Context {
+        keys: &list,
+        trust: trust.as_ref(),
+        dump_folders: &folders,
+        state,
+    };
+    f(&cx, &keys)
+}
+
+#[tauri::command]
+async fn release_preview(app: AppHandle, draft: release::Draft) -> CoreResult<release::Preview> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || {
+        let state = app.state::<release::Shared>();
+        with_context(&dir, &state, |cx, _| release::preview(&draft, cx))
+    })
+    .await
+}
+
+/// Signs and writes the release; with `folder`, a copy there too. A file in the folder is replaced only with `replace`.
+#[tauri::command]
+async fn release_write(
+    app: AppHandle,
+    draft: release::Draft,
+    folder: Option<PathBuf>,
+    replace: bool,
+) -> CoreResult<release::Outcome> {
+    let dir = config_dir(&app)?;
+    let history = history_dir(&app)?;
+    blocking_core(move || {
+        let state = app.state::<release::Shared>();
+        with_context(&dir, &state, |cx, keys| {
+            release::write(&draft, cx, keys, &history, folder.as_deref(), replace)
+        })
+    })
+    .await
+}
+
 /// Starts the app.
 pub fn run() {
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -358,6 +610,7 @@ pub fn run() {
         .manage(device::Seen::default())
         .manage(launch::Opened::new(started_with))
         .manage(Arc::new(convert::ConvertState::default()))
+        .manage(release::Shared::default())
         .invoke_handler(tauri::generate_handler![
             app_info,
             mncf_read,
@@ -392,7 +645,29 @@ pub fn run() {
             convert::convert_run,
             convert::convert_stop,
             convert::convert_save,
-            convert::convert_back
+            convert::convert_back,
+            settings_read,
+            settings_write,
+            app_folders,
+            keychain_state,
+            keys_list,
+            key_create,
+            key_import,
+            key_public,
+            key_save_public,
+            key_rotate,
+            key_finish_handover,
+            key_revoke,
+            key_backup,
+            key_restore,
+            trust_read,
+            trust_preview,
+            trust_add,
+            trust_remove,
+            signature_of,
+            release_open,
+            release_preview,
+            release_write
         ])
         .build(tauri::generate_context!())
         .expect("the Mistel window could not start")

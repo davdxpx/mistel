@@ -15,7 +15,7 @@ use mistel_core::library::{Index, Library};
 use mistel_core::{Cancel, Error, Result};
 use serde::{Deserialize, Serialize};
 
-/// What the player chose for the library, kept in `library.json` in the app's config folder.
+/// What the player chose for the library: the folders part of the settings (`settings.rs`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
@@ -91,24 +91,13 @@ pub struct RunProgress {
     pub total: usize,
 }
 
-fn config_file(dir: &Path) -> PathBuf {
-    dir.join("library.json")
-}
-
+/// The library's folders. Settings own them (`settings.rs`, `settings.json`); an older `library.json` moves in there.
 pub fn load_config(dir: &Path) -> Result<Config> {
-    let file = config_file(dir);
-    match std::fs::read(&file) {
-        Ok(data) => serde_json::from_slice(&data)
-            .map_err(|e| Error::Value(format!("{}: {}", file.display(), e))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-        Err(e) => Err(io_error(&file, &e)),
-    }
+    crate::settings::library_config(dir)
 }
 
 pub fn save_config(dir: &Path, config: &Config) -> Result<()> {
-    std::fs::create_dir_all(dir).map_err(|e| io_error(dir, &e))?;
-    let data = serde_json::to_vec_pretty(config).map_err(|e| Error::Value(e.to_string()))?;
-    mistel_core::error::write(&config_file(dir), &data)
+    crate::settings::set_library_config(dir, config)
 }
 
 /// The player's own signing keys, public facts only (the secrets stay in the keychain, unread).
@@ -169,9 +158,9 @@ pub struct PackDetails {
     pub authors: Vec<String>,
     pub id: Option<String>,
     pub file_version: Option<String>,
-    /// verified, unsigned, unknown-key, invalid or revoked, against the player's own keys.
+    /// verified, unsigned, unknown-key, invalid or revoked, against the player's own keys and the authors they trust.
     pub signature: String,
-    /// Names of the player's keys that signed it.
+    /// Names of the player's keys and trusted authors that signed it.
     pub signers: Vec<String>,
     pub key_ids: Vec<String>,
     pub update_url: Option<String>,
@@ -195,10 +184,12 @@ fn limited_read(path: &Path, limit: usize) -> Result<Vec<u8>> {
 /// Reads a pack with the `mncf` pack reader, checking every file's hash and the signature against the player's keys.
 pub fn read_pack(path: &Path, config_dir: &Path) -> Result<PackDetails> {
     let data = limited_read(path, mncf::pack::MAX_TOTAL)?;
-    // keys.toml that does not read only means no own keys are known
-    let trust = Keys::new(config_dir, Box::new(Keychain::new()))
-        .trust_list()
-        .ok();
+    // the player's keys and the authors they trust; a list that does not read only means none is known
+    let trust = mistel_core::trust::everyone(
+        &Keys::new(config_dir, Box::new(Keychain::new())),
+        &mistel_core::trust::TrustFile::new(config_dir),
+    )
+    .ok();
     let p = mncf::pack::read_pack(&data, trust.as_ref())?;
     let files = p
         .files
@@ -272,7 +263,7 @@ const DEVICES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
 
 /// Whether `name` is one plain file name on every system the app writes to: one part, no `:` (a drive or an NTFS
 /// stream on Windows), no control character, no device name, no trailing dot or space (Windows drops those).
-fn plain_name(name: &str) -> bool {
+pub(crate) fn plain_name(name: &str) -> bool {
     let mut parts = Path::new(name).components();
     let one =
         matches!((parts.next(), parts.next()), (Some(Component::Normal(n)), None) if n == name);
@@ -519,7 +510,7 @@ mod tests {
         };
         save_config(&d, &c).unwrap();
         assert_eq!(load_config(&d).unwrap(), c);
-        std::fs::write(config_file(&d), b"{ not json").unwrap();
+        std::fs::write(d.join("settings.json"), b"{ not json").unwrap();
         assert_eq!(load_config(&d).unwrap_err().kind(), "value");
     }
 
