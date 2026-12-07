@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use mistel_core::error::{io_error, write_atomic};
-use mistel_core::keystore::{KeyInfo, Keychain, Keys, SecretStore};
+use mistel_core::keystore::{Brought, KeyInfo, Keychain, Keys, SecretStore};
 use mistel_core::trust::{self, TrustFile, Trusted, TrustedKey};
 use mistel_core::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -196,8 +196,9 @@ pub fn keychain_state(store: &dyn SecretStore) -> KeychainState {
 pub struct KeyRow {
     #[serde(flatten)]
     pub info: KeyInfo,
-    /// Whether this computer's keychain holds its secret; None where the keychain does not answer.
-    pub has_secret: Option<bool>,
+    /// Whether the keychain answers, so that the key can sign. No secret is read for the list: a missing one is said
+    /// when it is used.
+    pub keychain: bool,
 }
 
 pub fn app_keys(dir: &Path) -> Keys {
@@ -205,45 +206,42 @@ pub fn app_keys(dir: &Path) -> Keys {
 }
 
 pub fn key_rows(keys: &Keys, keychain_ok: bool) -> Result<Vec<KeyRow>> {
-    keys.list()?
+    Ok(keys
+        .list()?
         .into_iter()
-        .map(|info| {
-            // one entry the keychain will not give (locked, denied, not a key) leaves the others listed
-            let has_secret = if keychain_ok {
-                keys.has_secret(&info.key_id).ok()
-            } else {
-                None
-            };
-            Ok(KeyRow { info, has_secret })
+        .map(|info| KeyRow {
+            info,
+            keychain: keychain_ok,
         })
-        .collect()
+        .collect())
 }
 
 /// Takes a secret key file of `mistel keygen` into the keychain. A public key file is refused with what to do with it.
-pub fn import(keys: &Keys, path: &Path) -> Result<KeyInfo> {
-    if let Ok(text) = trust::read_key_file(path) {
-        if trust::parse_keys(&text, Some("x")).is_ok() {
-            return Err(Error::Key(
-                "this is a public key: signing needs the secret key file (.key) of mistel keygen. To trust its                  author, add it under Authors you trust"
-                    .into(),
-            ));
-        }
+/// The text read to tell them apart is wiped; a secret key file is parsed only by the key reader, which wipes it too.
+pub fn import(keys: &Keys, path: &Path) -> Result<Brought> {
+    let text = trust::read_key_file(path)?;
+    let secret = text.lines().any(|l| l.trim_start().starts_with("secret"));
+    if !secret && trust::parse_keys(&text, Some("x")).is_ok() {
+        return Err(Error::Key(
+            "this is a public key: signing needs the secret key file (.key) of mistel keygen. To trust its author, \
+             add it under Authors you trust"
+                .into(),
+        ));
     }
+    drop(text);
     keys.import_file(path)
 }
 
 /// The largest backup file a restore reads.
 const MAX_BACKUP: u64 = 64 * 1024;
 
-/// Writes an encrypted backup of a key where the player asked for it.
-pub fn backup(keys: &Keys, kid: &str, passphrase: &str, path: &Path) -> Result<()> {
-    let passphrase = Zeroizing::new(passphrase.to_string());
+/// Writes an encrypted backup of a key where the player asked for it. The passphrase is wiped when it is dropped.
+pub fn backup(keys: &Keys, kid: &str, passphrase: Zeroizing<String>, path: &Path) -> Result<()> {
     let text = keys.backup(kid, &passphrase)?;
     write_atomic(path, text.as_bytes())
 }
 
-pub fn restore(keys: &Keys, path: &Path, passphrase: &str) -> Result<KeyInfo> {
-    let passphrase = Zeroizing::new(passphrase.to_string());
+pub fn restore(keys: &Keys, path: &Path, passphrase: Zeroizing<String>) -> Result<Brought> {
     let meta = std::fs::metadata(path).map_err(|e| io_error(path, &e))?;
     if meta.len() > MAX_BACKUP {
         return Err(Error::Key(format!(
@@ -276,6 +274,19 @@ pub fn read_keys(keys: &Keys, text: &str, name: Option<&str>) -> Result<Trusted>
         return Err(Error::Key(format!(
             "{} is your own key; your own keys count as trusted already",
             k.name
+        )));
+    }
+    // a list from elsewhere never revokes a key of the player's: that is the player's own step
+    let mine: Vec<&str> = own
+        .iter()
+        .filter(|o| o.state != "revoked" && t.revoked.contains(&o.key_id))
+        .map(|o| o.name.as_str())
+        .collect();
+    if !mine.is_empty() {
+        return Err(Error::Key(format!(
+            "this list says your own key {} is no longer trusted. Mistel takes that from no list: if the key was \
+             exposed, revoke it yourself under Signing keys",
+            mine.join(" and ")
         )));
     }
     Ok(t)
@@ -394,16 +405,14 @@ mod tests {
         assert_eq!(load(&d).unwrap().author, "Mine");
     }
 
-    /// A keychain where one entry is broken: the others are listed all the same.
-    struct OneBad(MemoryStore, String);
-    impl SecretStore for OneBad {
+    /// A keychain that counts what is read from it.
+    struct Counted(MemoryStore, std::sync::atomic::AtomicUsize);
+    impl SecretStore for Counted {
         fn put(&self, k: &str, s: &mistel_core::Seed) -> Result<()> {
             self.0.put(k, s)
         }
         fn get(&self, k: &str) -> Result<Option<mistel_core::Seed>> {
-            if k == self.1 {
-                return Err(Error::Keychain("the keychain holds no ed25519 key".into()));
-            }
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.0.get(k)
         }
         fn delete(&self, k: &str) -> Result<()> {
@@ -412,19 +421,57 @@ mod tests {
     }
 
     #[test]
-    fn one_broken_keychain_entry_leaves_the_others_listed() {
-        let d = tmp("onebad");
-        let keys = Keys::new(&d, Box::new(MemoryStore::default()));
-        let a = keys.create("Mine").unwrap();
-        let b = keys.create("Mine 2027").unwrap();
-        let store = OneBad(MemoryStore::default(), a.key_id.clone());
-        let seed = mistel_core::keys::new_seed().unwrap();
-        store.0.put(&b.key_id, &seed).unwrap();
-        let rows = key_rows(&Keys::new(&d, Box::new(store)), true).unwrap();
+    fn review_the_key_list_reads_no_secret() {
+        let d = tmp("noreads");
+        let store = std::sync::Arc::new(Counted(MemoryStore::default(), 0.into()));
+        struct Shared(std::sync::Arc<Counted>);
+        impl SecretStore for Shared {
+            fn put(&self, k: &str, s: &mistel_core::Seed) -> Result<()> {
+                self.0.put(k, s)
+            }
+            fn get(&self, k: &str) -> Result<Option<mistel_core::Seed>> {
+                self.0.get(k)
+            }
+            fn delete(&self, k: &str) -> Result<()> {
+                self.0.delete(k)
+            }
+        }
+        let keys = Keys::new(&d, Box::new(Shared(store.clone())));
+        keys.create("Mine").unwrap();
+        keys.create("Mine 2027").unwrap();
+        let rows = key_rows(&keys, true).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.keychain));
         assert_eq!(
-            rows.iter().map(|r| r.has_secret).collect::<Vec<_>>(),
-            [None, Some(true)]
+            store.1.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "listing keys reads no private seed"
         );
+        assert!(key_rows(&keys, false).unwrap().iter().all(|r| !r.keychain));
+    }
+
+    #[test]
+    fn review_a_list_from_elsewhere_never_revokes_ones_own_key() {
+        let d = tmp("revokeown");
+        let keys = Keys::new(&d, Box::new(MemoryStore::default()));
+        let mine = keys.create("Mine").unwrap();
+        let file = TrustFile::new(&d);
+        let list = format!(
+            "format = \"mncf-keys/1\"\n\n[[revoked]]\nid = \"{}\"\n",
+            mine.key_id
+        );
+        let e = trust_add(&keys, &file, &list, None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("your own key Mine"), "{e}");
+        assert!(file.read().unwrap().revoked.is_empty());
+        assert!(
+            read_keys(&keys, &list, None).is_err(),
+            "the preview says so too"
+        );
+        // a key the player revoked already may be named
+        keys.revoke(&mine.key_id).unwrap();
+        assert!(trust_add(&keys, &file, &list, None).is_ok());
     }
 
     struct Broken;
@@ -461,7 +508,7 @@ mod tests {
         let keys = Keys::new(&d, Box::new(MemoryStore::default()));
         let a = keys.create("Mine").unwrap();
         let rows = key_rows(&keys, true).unwrap();
-        assert_eq!(rows[0].has_secret, Some(true));
+        assert!(rows[0].keychain);
         let json = serde_json::to_value(&rows[0]).unwrap();
         assert_eq!(
             json["keyId"],
@@ -469,25 +516,29 @@ mod tests {
             "flattened as core names it"
         );
         assert_eq!(json["key_id"], a.key_id.as_str());
-        assert_eq!(json["hasSecret"], true);
+        assert_eq!(json["keychain"], true);
         // a backup in a folder with odd characters, then restored into another store
         let odd = d.join("Back ups (ü) #1");
         std::fs::create_dir_all(&odd).unwrap();
         let file = odd.join("Mine.mistel-key");
-        backup(&keys, &a.key_id, "correct horse", &file).unwrap();
+        let pass = |p: &str| Zeroizing::new(p.to_string());
+        backup(&keys, &a.key_id, pass("correct horse"), &file).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(!text.contains("secret = \"\"") && text.contains("mistel-key-backup/1"));
         let other = Keys::new(&d.join("other"), Box::new(MemoryStore::default()));
-        assert!(restore(&other, &file, "wrong passphrase").is_err());
+        assert!(restore(&other, &file, pass("wrong passphrase")).is_err());
         assert!(other.list().unwrap().is_empty());
         assert_eq!(
-            restore(&other, &file, "correct horse").unwrap().key_id,
+            restore(&other, &file, pass("correct horse"))
+                .unwrap()
+                .info
+                .key_id,
             a.key_id
         );
         std::fs::write(d.join("big"), vec![b'#'; 70_000]).unwrap();
-        assert!(restore(&other, &d.join("big"), "correct horse").is_err());
+        assert!(restore(&other, &d.join("big"), pass("correct horse")).is_err());
         std::fs::write(d.join("bin"), [0xff, 0xfe, 0]).unwrap();
-        assert!(restore(&other, &d.join("bin"), "correct horse").is_err());
+        assert!(restore(&other, &d.join("bin"), pass("correct horse")).is_err());
         let public = odd.join("Mine.pub");
         save_public(&keys, &a.key_id, &public).unwrap();
         let pubtext = std::fs::read_to_string(&public).unwrap();
@@ -495,7 +546,14 @@ mod tests {
         // a public key file is no key to sign with, and says where it belongs
         let e = import(&other, &public).unwrap_err().to_string();
         assert!(e.contains("Authors you trust"), "{e}");
+        assert!(!e.contains("  "), "one space between words: {e:?}");
         assert!(import(&other, &d.join("bin")).is_err());
+        // a key file larger than any is refused, never read whole
+        std::fs::write(d.join("huge.key"), vec![b'#'; 300 * 1024]).unwrap();
+        assert!(import(&other, &d.join("huge.key"))
+            .unwrap_err()
+            .to_string()
+            .contains("too large"));
     }
 
     #[test]

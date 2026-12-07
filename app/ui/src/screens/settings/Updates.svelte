@@ -7,6 +7,18 @@
 
   /** The version that runs and what the last look for a newer one found. */
   const f = $derived(lastUpdate.found);
+  let installing = $state(false);
+
+  async function installOnce(v: string) {
+    if (installing) return;
+    installing = true;
+    try {
+      await install(v);
+    } finally {
+      installing = false;
+    }
+  }
+
   const when = $derived(lastUpdate.at ? new Date(lastUpdate.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : null);
 </script>
 
@@ -27,7 +39,7 @@
   {#if f?.state === 'available' && f.notes}<p class="note notes selectable">{f.notes}</p>{/if}
   <div class="bf">
     <Button onclick={() => void checkForUpdates(false)} disabled={lastUpdate.looking}>Look now</Button>
-    {#if f?.state === 'available'}{@const v = f.version}<Button variant="pri" onclick={() => void install(v)}>Install {v} and start again</Button>{/if}
+    {#if f?.state === 'available'}{@const v = f.version}<Button variant="pri" disabled={installing} onclick={() => void installOnce(v)}>{installing ? `Installing ${v}` : `Install ${v} and start again`}</Button>{/if}
   </div>
 </div>
 

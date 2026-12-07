@@ -28,7 +28,7 @@
   const o = $derived(release.opened);
   const version = $derived(p?.version || null);
   const title = $derived(release.active ? (version ? `Release ${vWord(version)}` : 'Release') : 'Release and sign');
-  const sub = $derived(release.active ? subline(o, p?.previousVersion ?? null, p?.previousKeyIds ?? [], own) : 'Sign a new version of a cheat file or a pack');
+  const sub = $derived(release.active ? subline(o, p?.previousVersion ?? null, p?.previousKeyIds ?? [], own, p?.previousSignature ?? null) : 'Sign a new version of a cheat file or a pack');
   const signing = $derived(release.keys.length > 0);
   const primary = $derived(`${signing ? 'Sign and release' : 'Release'}${version ? ` ${vWord(version)}` : ''}`);
   const usable = $derived(own.filter((k) => k.state === 'active' || k.state === 'handing-over'));
@@ -40,7 +40,8 @@
   const prevOptions = $derived([
     ...release.choices.map((c, i) => ({ value: String(i), label: c.label })),
     ...(choice === -1 && release.previous ? [{ value: 'picked', label: baseName(release.previous.inPack ?? release.previous.path) }] : []),
-    { value: 'none', label: 'None: a first version' },
+    // an opened pack is the version players have at least: a new version never starts over it from nothing
+    ...(release.pack && release.opened ? [] : [{ value: 'none', label: 'None: a first version' }]),
     { value: 'pick', label: 'Pick a file...' },
   ]);
   const prevValue = $derived(choice >= 0 ? String(choice) : release.previous ? 'picked' : 'none');
@@ -322,7 +323,7 @@
           {@const isNew = own.some((x) => x.state === 'handing-over' && x.next === k.key_id)}
           <div class="krow">
             <Checkbox disabled={!signable(k)} bind:checked={() => release.keys.includes(k.key_id), (v) => release.flipKey(k.key_id, v)}>
-              <span class="kname">{k.name}{isNew ? ', new' : ''}{k.hasSecret === false ? ', no secret on this computer' : k.hasSecret === null ? ', the keychain does not answer' : ''}</span>
+              <span class="kname">{k.name}{isNew ? ', new' : ''}{k.keychain ? '' : ', the keychain does not answer'}</span>
             </Checkbox>
             <span class="mono meta">{keyLabel(k.key_id)}</span>
           </div>
@@ -365,10 +366,11 @@
           <span class="h3">Also update a pack</span>
           {#each holding as h (h.path)}
             <div class="prow">
-              <Checkbox bind:checked={() => release.packs.includes(h.path), (v) => release.flipPack(h.path, v)}>
+              <Checkbox disabled={!!release.packUse[h.path]} bind:checked={() => release.packs.includes(h.path), (v) => release.flipPack(h.path, v)}>
                 <span class="mono pname">{h.name}</span>
               </Checkbox>
               <span class="meta">{h.from ? `${vWord(h.from)} to ${vWord(h.to)}` : vWord(h.to)}</span>
+              {#if release.packUse[h.path]}<span class="note why">Not offered: {release.packUse[h.path]}.</span>{/if}
             </div>
           {/each}
           <Button onclick={() => workspace.go('packs')}>Open in Packs</Button>
@@ -432,6 +434,7 @@
   .nl { text-decoration: underline; margin-top: 4px; }
   .prow { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: center; }
   .pname { font-size: 13px; }
+  .why { grid-column: 1 / -1; }
   .insp :global(.btn) { align-self: flex-start; }
   .last { border-bottom: 0; }
   .small { font-size: 12px; }

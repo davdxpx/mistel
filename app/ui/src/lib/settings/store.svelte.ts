@@ -3,14 +3,26 @@ import type { CoreError, KeyInfo } from '../library/types';
 import { inTauri, status } from '../status.svelte';
 import { toasts } from '../toasts.svelte';
 import { workspace } from '../workspace.svelte';
-import { DEFAULT_SETTINGS, tauriSettings, type AppFolders, type KeychainState, type KeyRow, type KeySource, type Settings, type SettingsBackend, type SettingsPatch, type Trusted, type TrustedKey } from './api';
+import { DEFAULT_SETTINGS, tauriSettings, type AppFolders, type Brought, type KeychainState, type KeyRow, type KeySource, type Settings, type SettingsBackend, type SettingsPatch, type Trusted, type TrustedKey } from './api';
 import type { SectionId } from './model';
+
+type Folders = Pick<Settings, 'folders' | 'dumpFolders' | 'targets'>;
+
+/** Where the folders live: the Library's store, so that a change scans again. */
+export interface FolderLib {
+  config: Folders;
+  loadConfig(): Promise<void>;
+  setConfig(c: Folders): Promise<void>;
+}
 
 const message = (e: unknown): string => {
   const m = (e as CoreError)?.message ?? String(e);
   // a sentence starts with a capital; a message that starts with a file name keeps it as it is
   return /^[a-z]+ /.test(m) ? m.charAt(0).toUpperCase() + m.slice(1) : m;
 };
+
+/** Words for a key whose name was cut to fit the list. */
+const cut = (k: Brought): string => (k.was ? ` (its name was longer or on several lines, and is cut to fit)` : '');
 
 /** The Settings screen's state: the settings file, the keys and the authors the player trusts. */
 export class SettingsStore {
@@ -25,7 +37,10 @@ export class SettingsStore {
   busy = $state<string | null>(null);
   #loading: Promise<void> | null = null;
 
-  constructor(private api: SettingsBackend = tauriSettings) {}
+  constructor(
+    private api: SettingsBackend = tauriSettings,
+    private lib: FolderLib = library,
+  ) {}
 
   /** Reads everything once per window; later calls read the keys and the trust list again. */
   load(): Promise<void> {
@@ -81,18 +96,28 @@ export class SettingsStore {
     }
   }
 
-  /** The Library's folders, through the Library, so that it scans again. */
-  async setFolders(change: Partial<Pick<Settings, 'folders' | 'dumpFolders' | 'targets'>>): Promise<void> {
-    try {
-      // the lists as they are now, never an empty start that would write over them
-      await library.loadConfig();
-    } catch (e) {
-      toasts.show(`Not saved: ${message(e)}`, 'bad');
-      return;
-    }
-    const c = { ...$state.snapshot(library.config), ...change };
-    await library.setConfig(c);
-    this.settings = { ...this.settings, ...c };
+  #folders: Promise<void> = Promise.resolve();
+
+  /**
+   * Changes the Library's folders, through the Library so that it scans again. Changes go one after another, and each
+   * is worked out from the lists the one before wrote, so that two quick removals both stay removed.
+   */
+  setFolders(change: (now: Folders) => Partial<Folders>): Promise<void> {
+    const run = async () => {
+      try {
+        // the lists as they are now, never an empty start that would write over them
+        await this.lib.loadConfig();
+      } catch (e) {
+        toasts.show(`Not saved: ${message(e)}`, 'bad');
+        return;
+      }
+      const now = $state.snapshot(this.lib.config) as Folders;
+      const c = { ...now, ...change(now) };
+      await this.lib.setConfig(c);
+      this.settings = { ...this.settings, ...c };
+    };
+    this.#folders = this.#folders.then(run, run);
+    return this.#folders;
   }
 
   /** Runs one key step: says what it did, or why not, and reads the keys again. */
@@ -117,7 +142,7 @@ export class SettingsStore {
   }
 
   importKey(path: string): Promise<KeyInfo | null> {
-    return this.#step('import', () => this.api.importKey(path), (k) => `${k.name} is in the keychain. The key file is still where it was: keep it offline, or delete it yourself`);
+    return this.#step('import', () => this.api.importKey(path), (k) => `${k.name} is in the keychain${cut(k)}. The key file is still where it was: keep it offline, or delete it yourself`);
   }
 
   rotate(keyId: string, name: string): Promise<KeyInfo | null> {
@@ -137,7 +162,7 @@ export class SettingsStore {
   }
 
   restore(path: string, passphrase: string): Promise<KeyInfo | null> {
-    return this.#step('restore', () => this.api.restore(path, passphrase), (k) => `${k.name} is back in the keychain`);
+    return this.#step('restore', () => this.api.restore(path, passphrase), (k) => `${k.name} is back in the keychain${cut(k)}`);
   }
 
   savePublic(keyId: string, path: string): Promise<boolean> {
@@ -188,9 +213,14 @@ export class SettingsStore {
     await this.load();
     if (!this.settings.askUnknownKeys) return true;
     const sig = await this.api.signature(path).catch(() => null);
-    if (sig !== 'unknown-key') return true;
+    if (sig === 'verified' || sig === 'unsigned') return true;
     const name = path.split(/[\\/]/).pop() ?? path;
-    return ask(`${name} is signed by a key that is neither yours nor one you trust. Send its cheats to the device anyway?`);
+    const why =
+      sig === 'unknown-key' ? 'is signed by a key that is neither yours nor one you trust'
+      : sig === 'revoked' ? 'is signed by a key that is revoked'
+      : sig === 'invalid' ? 'was changed after it was signed'
+      : 'could not be checked';
+    return ask(`${name} ${why}. Send its cheats to the device anyway?`);
   }
 }
 

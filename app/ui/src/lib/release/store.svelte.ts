@@ -37,6 +37,9 @@ export class ReleaseStore {
   about = $state('');
   files = $state<FileRow[]>([]);
   packs = $state<string[]>([]);
+  /** Why a pack that holds the file cannot take it, by path; checked by Rust with the player's keys. */
+  packUse = $state<Record<string, string | null>>({});
+  #packSeq = 0;
   preview = $state<Preview | null>(null);
   error = $state<string | null>(null);
   busy = $state<'open' | 'write' | null>(null);
@@ -77,7 +80,7 @@ export class ReleaseStore {
     clearTimeout(this.#timer);
     this.#seq++;
     Object.assign(this, { opened: null, creating: false, choices: [], previous: null, text: '', renamed: [], fixed: [], id: '', url: '', keys: [] });
-    Object.assign(this, { name: '', authors: '', about: '', files: [], packs: [], preview: null, error: null, result: null });
+    Object.assign(this, { name: '', authors: '', about: '', files: [], packs: [], packUse: {}, preview: null, error: null, result: null });
     this.keysTouched = false;
     this.packsTouched = false;
   }
@@ -101,7 +104,7 @@ export class ReleaseStore {
       this.withIndex(index, own);
       if (o.pack) this.previous = { path: o.path, inPack: null };
       this.keys = defaultKeys(own, this.choices.find((c) => this.#is(c.source))?.keyIds ?? null);
-      this.packs = packsHolding(o, index, own).map((p) => p.path);
+      void this.#checkPacks(o, index, own);
       await this.refresh();
       return true;
     } catch (e) {
@@ -123,11 +126,25 @@ export class ReleaseStore {
     const had = this.previous;
     this.choices = previousChoices(o, index);
     // the packs of yours that hold this file are ticked, as the board has it, until you choose yourself
-    if (!this.packsTouched) this.packs = packsHolding(o, index, own).map((p) => p.path);
+    void this.#checkPacks(o, index, own);
     if (!had && !o.pack) {
       this.previous = defaultPrevious(this.choices)?.source ?? null;
       if (!this.keysTouched) this.keys = defaultKeys(own, this.choices.find((c) => this.#is(c.source))?.keyIds ?? null);
     }
+  }
+
+  /**
+   * The packs of yours that hold the file, each checked by Rust: only one that is unsigned or verified by your key, with
+   * every file whole, is offered; the others say why. Ticked as found until you choose yourself.
+   */
+  async #checkPacks(o: Opened, index: Index | null, own: KeyRow[]): Promise<void> {
+    const seq = ++this.#packSeq;
+    const paths = packsHolding(o, index, own).map((p) => p.path);
+    const uses = paths.length ? await this.api.packs(paths).catch(() => paths.map((path) => ({ path, why: 'Mistel could not read it' }))) : [];
+    if (seq !== this.#packSeq || this.opened !== o) return;
+    this.packUse = Object.fromEntries(uses.map((u) => [u.path, u.why]));
+    const ok = uses.filter((u) => !u.why).map((u) => u.path);
+    this.packs = this.packsTouched ? this.packs.filter((p) => ok.includes(p)) : ok;
   }
 
   /** Starts a new pack, with files already picked where there are. */
@@ -184,6 +201,7 @@ export class ReleaseStore {
   }
 
   flipPack(path: string, on: boolean): void {
+    if (on && this.packUse[path]) return;
     this.packsTouched = true;
     this.packs = on ? [...new Set([...this.packs, path])] : this.packs.filter((p) => p !== path);
   }

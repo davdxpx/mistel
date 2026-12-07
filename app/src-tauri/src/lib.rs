@@ -409,7 +409,7 @@ async fn key_create(app: AppHandle, name: String) -> CoreResult<KeyInfo> {
 
 /// Takes a secret key file of `mistel keygen` into the keychain; the file stays where it is.
 #[tauri::command]
-async fn key_import(app: AppHandle, path: PathBuf) -> CoreResult<KeyInfo> {
+async fn key_import(app: AppHandle, path: PathBuf) -> CoreResult<mistel_core::keystore::Brought> {
     let dir = config_dir(&app)?;
     blocking_core(move || settings::import(&settings::app_keys(&dir), &path)).await
 }
@@ -451,14 +451,21 @@ async fn key_backup(
     path: PathBuf,
 ) -> CoreResult<()> {
     let dir = config_dir(&app)?;
-    blocking_core(move || settings::backup(&settings::app_keys(&dir), &key_id, &passphrase, &path))
+    // the passphrase moves into a value that is wiped when dropped, never copied
+    let passphrase = zeroize::Zeroizing::new(passphrase);
+    blocking_core(move || settings::backup(&settings::app_keys(&dir), &key_id, passphrase, &path))
         .await
 }
 
 #[tauri::command]
-async fn key_restore(app: AppHandle, path: PathBuf, passphrase: String) -> CoreResult<KeyInfo> {
+async fn key_restore(
+    app: AppHandle,
+    path: PathBuf,
+    passphrase: String,
+) -> CoreResult<mistel_core::keystore::Brought> {
     let dir = config_dir(&app)?;
-    blocking_core(move || settings::restore(&settings::app_keys(&dir), &path, &passphrase)).await
+    let passphrase = zeroize::Zeroizing::new(passphrase);
+    blocking_core(move || settings::restore(&settings::app_keys(&dir), &path, passphrase)).await
 }
 
 #[tauri::command]
@@ -482,9 +489,12 @@ fn trust_preview(
     )
 }
 
-fn trust_text(text: Option<String>, path: Option<PathBuf>) -> CoreResult<String> {
+fn trust_text(
+    text: Option<String>,
+    path: Option<PathBuf>,
+) -> CoreResult<zeroize::Zeroizing<String>> {
     match (text, path) {
-        (Some(t), _) => Ok(t),
+        (Some(t), _) => Ok(zeroize::Zeroizing::new(t)),
         (None, Some(p)) => mistel_core::trust::read_key_file(&p),
         (None, None) => Err(Error::Value("give a key as text or a file".into())),
     }
@@ -520,6 +530,22 @@ async fn signature_of(app: AppHandle, path: PathBuf) -> CoreResult<String> {
     blocking_core(move || {
         let trust = release_trust(&dir).ok();
         release::signature(&path, trust.as_ref())
+    })
+    .await
+}
+
+/// Which packs can take the new version of a file: signed by the player or unsigned, every file whole.
+#[tauri::command]
+async fn release_packs(app: AppHandle, paths: Vec<PathBuf>) -> CoreResult<Vec<release::PackUse>> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || {
+        let trust = release_trust(&dir).ok();
+        let own: Vec<String> = settings::app_keys(&dir)
+            .list()?
+            .into_iter()
+            .map(|k| k.key_id)
+            .collect();
+        Ok(release::packs_usable(&paths, trust.as_ref(), &own))
     })
     .await
 }
@@ -668,7 +694,8 @@ pub fn run() {
             signature_of,
             release_open,
             release_preview,
-            release_write
+            release_write,
+            release_packs
         ])
         .build(tauri::generate_context!())
         .expect("the Mistel window could not start")

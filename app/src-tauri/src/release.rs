@@ -415,6 +415,9 @@ pub struct Preview {
     pub previous_version: Option<String>,
     /// Key ids the previous version is signed with; empty where it is not signed.
     pub previous_key_ids: Vec<String>,
+    /// verified, unsigned, unknown-key, invalid or revoked: the version players have, against the player's keys and
+    /// the authors they trust.
+    pub previous_signature: Option<String>,
     pub changes: Vec<Change>,
     pub hints: Vec<Hint>,
     /// Cheats (or files) in both versions, which can be marked fixed.
@@ -815,6 +818,16 @@ fn plan_file(d: &Draft, cx: &Context) -> Result<FilePlan> {
     let keys = chosen(cx, &d.keys)?;
     let mut checks = Vec::new();
     let mut notes = Vec::new();
+    if let Some((p, why)) = previous
+        .as_ref()
+        .and_then(|p| Some((p, broken_signature(&p.signature.result)?)))
+    {
+        checks.push(row(
+            "The version players have checks out",
+            "bad",
+            vec![format!("{}: {why}", v(p.file_version.as_deref()))],
+        ));
+    }
     let (id, url) = id_and_url(d, current.id.is_some(), &mut checks);
 
     let ids = rel::cheat_ids(&current);
@@ -1017,6 +1030,7 @@ fn plan_file(d: &Draft, cx: &Context) -> Result<FilePlan> {
             version: version.clone(),
             previous_version: previous.as_ref().and_then(|p| p.file_version.clone()),
             previous_key_ids: prev_kids,
+            previous_signature: previous.as_ref().map(|p| p.signature.result.clone()),
             changes,
             hints,
             kept,
@@ -1051,22 +1065,99 @@ fn path_ok(p: &str) -> bool {
         && last.to_ascii_lowercase().ends_with(".mncf")
 }
 
+/// A pack read for a release, its signature checked against the player's keys and the authors they trust.
+fn read_trusted_pack(path: &Path, trust: Option<&TrustList>) -> Result<Pack> {
+    if !path
+        .extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case("mncp"))
+    {
+        return Err(Error::Value(format!("{} is not a pack", path.display())));
+    }
+    Ok(read_pack(
+        &read_limited(path, mncf::pack::MAX_TOTAL)?,
+        trust,
+    )?)
+}
+
+/// A new version of a pack never replaces a newer or the same version on disk, nor one with another id.
+fn on_disk_checks(
+    on_disk: Option<&Pack>,
+    path: Option<&Path>,
+    version: &str,
+    id: Option<&str>,
+) -> Vec<CheckRow> {
+    let (Some(p), Some(path)) = (on_disk, path) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    if p.file_version.is_some() && !update::above(Some(version), p.file_version.as_deref()) {
+        out.push(row(
+            format!("Newer than the pack it replaces, {}", v(p.file_version.as_deref())),
+            "bad",
+            vec![format!(
+                "v{version} is not above {}, the version in {} now: pick that version as the one players have",
+                v(p.file_version.as_deref()),
+                file_name(path)
+            )],
+        ));
+    }
+    if p.id.is_some() && id != p.id.as_deref() {
+        out.push(row(
+            "The same id as the pack it replaces",
+            "bad",
+            vec![format!(
+                "{} has the id {}: a version without it, or with another, would be a new pack",
+                file_name(path),
+                p.id.as_deref().unwrap_or_default()
+            )],
+        ));
+    }
+    out
+}
+
+/// Why the version players have cannot stand for one: changed after it was signed, or signed by a revoked key.
+fn broken_signature(result: &str) -> Option<&'static str> {
+    match result {
+        "invalid" => Some("it was changed after it was signed: its signature does not verify"),
+        "revoked" => Some("it is signed by a key that is revoked"),
+        _ => None,
+    }
+}
+
 fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
     let mut packs = Packs::default();
+    // the pack a new version replaces: its version, id and address are where the new one starts
+    let on_disk: Option<Pack> = match &d.path {
+        Some(p) => Some(read_trusted_pack(p, cx.trust)?),
+        None => None,
+    };
     let previous: Option<Pack> = match &d.previous {
         Some(s) if s.in_pack.is_some() => {
             return Err(Error::Value(
                 "the version players have of a pack is a pack".into(),
             ))
         }
-        Some(s) => Some(packs.get(&s.path)?.clone()),
-        None => None,
+        Some(s) => Some(read_trusted_pack(&s.path, cx.trust)?),
+        None => on_disk.clone(),
     };
     let keys = chosen(cx, &d.keys)?;
     let mut checks = Vec::new();
     let mut notes = Vec::new();
     let had_id = previous.as_ref().is_some_and(|p| p.id.is_some());
     let (id, url) = id_and_url(d, had_id, &mut checks);
+    if let Some(why) = previous
+        .as_ref()
+        .and_then(|p| broken_signature(&p.signature.result))
+    {
+        checks.push(row(
+            "The version players have checks out",
+            "bad",
+            vec![format!(
+                "{}: {why}",
+                v(previous.as_ref().and_then(|p| p.file_version.as_deref()))
+            )],
+        ));
+    }
     let name = d.name.trim().to_string();
     if name.is_empty() {
         checks.push(row(
@@ -1084,8 +1175,13 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
             errors.push(format!("{:?} cannot be a file's path in a pack", it.path));
             continue;
         }
-        if files.iter().any(|(p, _)| p == &it.path) {
-            errors.push(format!("Two files are named {}", it.path));
+        // Windows and macOS file systems take A.mncf and a.mncf as one file: a pack never holds both
+        if let Some((p, _)) = files.iter().find(|(p, _)| p.eq_ignore_ascii_case(&it.path)) {
+            errors.push(if *p == it.path {
+                format!("Two files are named {}", it.path)
+            } else {
+                format!("{} and {} differ only in capitals", p, it.path)
+            });
             continue;
         }
         match packs.bytes(&it.from).and_then(|b| {
@@ -1186,6 +1282,7 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
                 .as_ref()
                 .map(|p| p.signature.key_ids.clone())
                 .unwrap_or_default(),
+            previous_signature: previous.as_ref().map(|p| p.signature.result.clone()),
             changes: vec![],
             hints: vec![],
             kept: vec![],
@@ -1199,6 +1296,12 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
         }
     };
     if name.is_empty() || files.is_empty() || files.len() != d.files.len() {
+        checks.extend(on_disk_checks(
+            on_disk.as_ref(),
+            d.path.as_deref(),
+            &next,
+            previous.as_ref().and_then(|p| p.id.as_deref()),
+        ));
         // nothing to make a pack of yet: say what is missing
         return Ok(PackPlan {
             preview: preview_of(checks, notes),
@@ -1210,6 +1313,12 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
     let (data, version) = pack_bytes(&files, previous.as_ref(), &request, &[])?;
     let version = version.unwrap_or_else(|| "1".into());
     let new = read_pack(&data, None)?;
+    checks.extend(on_disk_checks(
+        on_disk.as_ref(),
+        d.path.as_deref(),
+        &version,
+        new.id.as_deref(),
+    ));
     let prev_kids = previous
         .as_ref()
         .map(|p| p.signature.key_ids.clone())
@@ -1539,25 +1648,83 @@ fn seeds(
     Ok((kids, names, seeds))
 }
 
+/// Whether the player may make the next version of a pack beside a file's release: unsigned, or verified by one of the
+/// player's own keys, and every file whole. Anything else is refused, so that a pack someone changed or made to look
+/// like the player's is never signed with the player's key.
+pub fn pack_usable(pack: &Pack, own: &[String]) -> Result<()> {
+    let sig = &pack.signature;
+    let mine = sig.result == "verified" && sig.verified.iter().any(|(k, _)| own.contains(k));
+    if sig.result != "unsigned" && !mine {
+        return Err(Error::Value(match sig.result.as_str() {
+            "invalid" => "it was changed after it was signed".into(),
+            "revoked" => "it is signed by a revoked key".into(),
+            _ => "it is not signed by one of your keys".into(),
+        }));
+    }
+    if let Some(f) = pack
+        .files
+        .iter()
+        .find(|f| f.status != "ok" || f.data.is_none())
+    {
+        return Err(Error::Value(format!("{} in it is {}", f.path, f.status)));
+    }
+    Ok(())
+}
+
+/// Whether each pack can take the new version of a file: what "Also update a pack" may tick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PackUse {
+    pub path: PathBuf,
+    /// None where it can; else why not.
+    pub why: Option<String>,
+}
+
+pub fn packs_usable(paths: &[PathBuf], trust: Option<&TrustList>, own: &[String]) -> Vec<PackUse> {
+    paths
+        .iter()
+        .map(|p| PackUse {
+            path: p.clone(),
+            why: read_trusted_pack(p, trust)
+                .and_then(|pk| pack_usable(&pk, own))
+                .err()
+                .map(|e| e.to_string()),
+        })
+        .collect()
+}
+
 /// Puts the new version of a file into a pack that holds an older one, as a new version of the pack.
+/// What signs a pack beside a file's release: the secrets and key ids picked, and the ids of all the player's keys.
+struct Signing<'a> {
+    seeds: &'a [Seed],
+    kids: &'a [String],
+    own: &'a [String],
+}
+
 fn update_pack(
     pack_path: &Path,
     file: &MncfFile,
     data: &[u8],
     text: &str,
-    seeds: &[Seed],
-    kids: &[String],
+    signing: &Signing,
     trust: Option<&TrustList>,
 ) -> Result<String> {
+    let Signing { seeds, kids, own } = *signing;
     let id = file
         .id
         .as_deref()
         .ok_or_else(|| Error::Value("a file without an id cannot be found in a pack".into()))?;
-    let pack = read_pack(&read_limited(pack_path, mncf::pack::MAX_TOTAL)?, None)?;
+    let pack = read_trusted_pack(pack_path, trust)?;
+    pack_usable(&pack, own)?;
     let mut found = false;
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     for f in &pack.files {
-        let bytes = f.data.clone().unwrap_or_default();
+        let bytes = f.data.clone().ok_or_else(|| {
+            Error::Value(format!(
+                "{} in {} cannot be read",
+                f.path,
+                file_name(pack_path)
+            ))
+        })?;
         let there = mncf::load(&bytes, None)
             .ok()
             .filter(|m| m.id.as_deref() == Some(id));
@@ -1743,8 +1910,14 @@ pub fn write(
     let mut pack_errors = Vec::new();
     if !d.pack && !d.packs.is_empty() {
         let file = mncf::load(&data, cx.trust)?;
+        let own: Vec<String> = cx.keys.iter().map(|k| k.key_id.clone()).collect();
+        let signing = Signing {
+            seeds: &s,
+            kids: &kids,
+            own: &own,
+        };
         for p in &d.packs {
-            match update_pack(p, &file, &data, &d.text, &s, &kids, cx.trust) {
+            match update_pack(p, &file, &data, &d.text, &signing, cx.trust) {
                 Ok(v) => packs.push((p.clone(), v)),
                 Err(e) => pack_errors.push(format!("{}: {}", file_name(p), e)),
             }

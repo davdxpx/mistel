@@ -195,7 +195,7 @@
   <div class="acts">
     <Button variant="pri" disabled={noKeychain || busy} onclick={() => show('new')}>New key</Button>
     <Button disabled={!cur || cur.state === 'revoked'} onclick={copyPublic}>Copy public key</Button>
-    <Button disabled={!can || cur?.hasSecret === false || cur?.state === 'revoked'} onclick={() => show('backup')}>Back up, encrypted</Button>
+    <Button disabled={!can || cur?.state === 'revoked'} onclick={() => show('backup')}>Back up, encrypted</Button>
     {#if cur?.state === 'active' && !ho}<Button disabled={!can} onclick={() => show('rotate')}>Hand over to a new key</Button>{/if}
     {#if cur && cur.state !== 'revoked'}<Button variant="bad" class="push" disabled={busy} onclick={revoke}>Revoke {cur.name}</Button>{/if}
   </div>

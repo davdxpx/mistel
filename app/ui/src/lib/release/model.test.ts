@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { FileEntry, Index, KeyInfo, PackEntry } from '../library/types';
 import type { Opened } from './api';
-import { defaultPrevious, nextVersion, packPath, packsHolding, previousChoices, signedWords, subline, takeIns } from './model';
+import { defaultPrevious, nextVersion, packPath, packsHolding, plainName, previousChoices, signedWords, subline, takeIns } from './model';
 
 // Made up: Lumen Drift's cheat file at v4, a copy in a pack at v3, a history entry at v4.
 const MINE: KeyInfo = { name: 'Mine', key_id: '7f3a00000000c21e', public: 'AAAA', created: '2026-11-30', state: 'active', next: null };
@@ -59,6 +59,9 @@ describe('release model', () => {
       packs: [pack('/packs/favourites.mncp', '3'), pack('/packs/theirs.mncp', '7', ['ffffffffffffffff'])],
     };
     expect(packsHolding(opened(), index, [MINE])).toEqual([{ path: '/packs/favourites.mncp', name: 'favourites.mncp', from: '3', to: '4' }]);
+    // a pack whose signature line names your key but does not verify is not yours
+    const broken = { ...index, packs: [{ ...pack('/packs/favourites.mncp', '3'), signature: 'invalid' }, index.packs[1]] };
+    expect(packsHolding(opened(), broken, [MINE])).toEqual([]);
     expect(packsHolding(opened({ id: null }), index, [MINE])).toEqual([]);
     const t = takeIns([{ path: 'lumen-drift.mncf', from: { path: '/packs/favourites.mncp', inPack: 'lumen-drift.mncf' }, version: '4', id: 'example.org/lumen' }], index);
     expect(t).toEqual([{ path: 'lumen-drift.mncf', name: 'Lumen Drift', from: '4', to: '5', source: { path: '/cheats/lumen-drift.mncf', inPack: null } }]);
@@ -74,6 +77,15 @@ describe('release model', () => {
     expect(nextVersion('99999999999999999999')).toBe('100000000000000000000');
     expect(packPath('C:\\cheats\\lumen.mncf', [])).toBe('lumen.mncf');
     expect(packPath('/other/lumen.mncf', ['lumen.mncf', 'lumen-2.mncf'])).toBe('lumen-3.mncf');
+    // names a player's system cannot write are made plain where the screen shows them
+    expect(plainName('a:b.mncf')).toBe('a-b.mncf');
+    expect(plainName('con.mncf')).toBe('con-file.mncf');
+    expect(plainName('COM1.MNCF')).toBe('COM1-file.mncf');
+    expect(plainName('trail. .mncf')).toBe('trail.mncf');
+    expect(plainName('notes.txt')).toBe('notes.txt.mncf');
+    expect(plainName(':.mncf')).toBe('-.mncf');
+    // capitals aside, a name is taken once
+    expect(packPath('/x/A.mncf', ['a.mncf'])).toBe('A-2.mncf');
   });
 
   it('says the file, its version and who signed it', () => {
@@ -83,6 +95,7 @@ describe('release model', () => {
     expect(subline(opened(), '4', ['ffffffffffffffff'], [MINE])).toBe('lumen-drift.mncf, now v4, signed by a key that is not yours');
     expect(subline(opened(), null, [], [])).toBe('lumen-drift.mncf, v4 in the file, no version players have picked');
     expect(subline(null, null, [], [])).toBe('A new pack of your cheat files');
+    expect(subline(opened(), '4', [MINE.key_id], [MINE], 'invalid')).toBe('lumen-drift.mncf, now v4, changed after it was signed');
     expect(signedWords('unknown-key', ['ffffffffffffffff'], [], [MINE])).toBe('signed by a key you do not know');
     expect(signedWords('verified', ['3f2a000000007a60'], ['riverbank'], [MINE])).toBe('signed by riverbank');
   });

@@ -210,14 +210,18 @@ pub fn parse_keys(text: &str, name: Option<&str>) -> Result<Trusted> {
     Ok(Trusted { keys: vec![TrustedKey { name, key_id: kid, public: public.to_string() }], revoked: vec![] })
 }
 
-/// Reads a key file the player picked, at most [`MAX_KEY_FILE`] bytes.
-pub fn read_key_file(path: &Path) -> Result<String> {
+/// Reads a key file the player picked, at most [`MAX_KEY_FILE`] bytes. The text is wiped from memory when dropped: the
+/// file may be a secret key file.
+pub fn read_key_file(path: &Path) -> Result<zeroize::Zeroizing<String>> {
     let meta = std::fs::metadata(path).map_err(|e| io_error(path, &e))?;
     if meta.len() > MAX_KEY_FILE {
         return Err(Error::Key(format!("{} is too large for a key file", path.display())));
     }
-    let data = std::fs::read(path).map_err(|e| io_error(path, &e))?;
-    String::from_utf8(data).map_err(|_| Error::Key(format!("{} is not a text file", path.display())))
+    let data = zeroize::Zeroizing::new(std::fs::read(path).map_err(|e| io_error(path, &e))?);
+    match std::str::from_utf8(&data) {
+        Ok(t) => Ok(zeroize::Zeroizing::new(t.to_string())),
+        Err(_) => Err(Error::Key(format!("{} is not a text file", path.display()))),
+    }
 }
 
 /// The player's own keys and the authors they trust, as one trust list: what a check of a file or pack uses.

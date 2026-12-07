@@ -3,6 +3,8 @@
 //! (`plugins.updater.pubkey`). While that is empty, updates are off and no request leaves the app.
 //! How the key is made and used: `app/RELEASING.md`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde::Serialize;
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_updater::UpdaterExt;
@@ -57,12 +59,30 @@ pub async fn check<R: Runtime>(app: &AppHandle<R>) -> Result<UpdateState, String
     })
 }
 
+/// An install going on: a second one is refused until it ends, also when it fails.
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+struct Installing;
+
+impl Installing {
+    fn begin() -> Option<Installing> {
+        (!INSTALLING.swap(true, Ordering::SeqCst)).then_some(Installing)
+    }
+}
+
+impl Drop for Installing {
+    fn drop(&mut self) {
+        INSTALLING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Downloads the newer release, checks its signature, installs it and starts it. On Windows the
 /// installer ends this app itself; elsewhere the app restarts once the files are in place.
 pub async fn install<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     if !on(&app) {
         return Err("Updates are off in this build".into());
     }
+    let _one = Installing::begin().ok_or("Mistel is installing the update already")?;
     let update = app
         .updater()
         .map_err(|e| e.to_string())?
@@ -89,6 +109,17 @@ mod tests {
         assert!(key_set(Some(
             "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk"
         )));
+    }
+
+    #[test]
+    fn review_one_install_at_a_time() {
+        let first = Installing::begin().expect("the first install starts");
+        assert!(Installing::begin().is_none(), "a second one waits");
+        drop(first);
+        assert!(
+            Installing::begin().is_some(),
+            "after the first ends, the next may start"
+        );
     }
 
     #[test]

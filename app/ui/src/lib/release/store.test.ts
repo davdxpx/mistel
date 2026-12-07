@@ -4,8 +4,8 @@ import type { Draft, Opened, Outcome, Preview, ReleaseBackend } from './api';
 import { ReleaseStore } from './store.svelte';
 
 // Made up: Lumen Drift's file, released v4 by Mine, which hands over to Mine 2027.
-const MINE: KeyRow = { name: 'Mine', key_id: '7f3a00000000c21e', public: 'AAAA', created: '2025-03-14', state: 'handing-over', next: 'b9040000000011d0', hasSecret: true };
-const NEW: KeyRow = { name: 'Mine 2027', key_id: 'b9040000000011d0', public: 'BBBB', created: '2026-11-30', state: 'active', next: null, hasSecret: true };
+const MINE: KeyRow = { name: 'Mine', key_id: '7f3a00000000c21e', public: 'AAAA', created: '2025-03-14', state: 'handing-over', next: 'b9040000000011d0', keychain: true };
+const NEW: KeyRow = { name: 'Mine 2027', key_id: 'b9040000000011d0', public: 'BBBB', created: '2026-11-30', state: 'active', next: null, keychain: true };
 
 const OPENED: Opened = {
   pack: false, path: '/cheats/lumen-drift.mncf', fileName: 'lumen-drift.mncf', name: 'Lumen drift cheats', version: '4',
@@ -15,17 +15,18 @@ const OPENED: Opened = {
 };
 
 const preview = (over: Partial<Preview> = {}): Preview => ({
-  version: '5', previousVersion: '4', previousKeyIds: [MINE.key_id], changes: [], hints: [], kept: [], checks: [], problems: 0,
+  version: '5', previousVersion: '4', previousKeyIds: [MINE.key_id], previousSignature: 'verified', changes: [], hints: [], kept: [], checks: [], problems: 0,
   notes: [], keyNote: { text: 'Signed with both', state: 'ok' }, id: 'example.org/lumen', url: null, fileName: 'lumen-drift.mncf', ...over,
 });
 
 const written: Outcome = { outcome: 'written', path: '/cheats/lumen-drift.mncf', copy: null, version: '5', signedBy: ['Mine', 'Mine 2027'], lines: [], packs: [], packErrors: [], copyError: null };
 
-type Api = { open: Mock<ReleaseBackend['open']>; preview: Mock<ReleaseBackend['preview']>; write: Mock<ReleaseBackend['write']> };
+type Api = { open: Mock<ReleaseBackend['open']>; packs: Mock<ReleaseBackend['packs']>; preview: Mock<ReleaseBackend['preview']>; write: Mock<ReleaseBackend['write']> };
 
 function backend(over: Partial<Api> = {}): Api {
   return {
     open: vi.fn(async () => structuredClone(OPENED)),
+    packs: vi.fn(async (paths: string[]) => paths.map((path) => ({ path, why: null }))),
     preview: vi.fn(async (_: Draft) => preview()),
     write: vi.fn(async (_d: Draft, _f: string | null, _r: boolean): Promise<Outcome> => written),
     ...over,
@@ -147,5 +148,31 @@ describe('release store', () => {
     expect(r.draft.files).toEqual([{ path: 'lumen-2.mncf', from: { path: '/other/lumen.mncf', inPack: null } }]);
     r.close();
     expect(r.active).toBe(false);
+  });
+});
+
+describe('packs that hold the file', () => {
+  it('only the ones Rust finds sound are ticked, the others say why', async () => {
+    const index = {
+      games: [], dumps: [], problems: [],
+      files: [
+        { path: '/packs/good.mncp', in_pack: 'lumen.mncf', id: 'example.org/lumen', file_version: '3', error: null },
+        { path: '/packs/forged.mncp', in_pack: 'lumen.mncf', id: 'example.org/lumen', file_version: '3', error: null },
+      ],
+      packs: [
+        { path: '/packs/good.mncp', error: null, key_ids: [MINE.key_id], signature: 'unknown-key', file_version: '3' },
+        { path: '/packs/forged.mncp', error: null, key_ids: [MINE.key_id], signature: 'unknown-key', file_version: '3' },
+      ],
+    } as unknown as import('../library/types').Index;
+    const api = backend({
+      packs: vi.fn(async (paths: string[]) => paths.map((path) => ({ path, why: path.includes('forged') ? 'it is not signed by one of your keys' : null }))),
+    });
+    const r = new ReleaseStore(api);
+    await r.open(OPENED.path, [MINE, NEW], index);
+    await vi.waitFor(() => expect(r.packs).toEqual(['/packs/good.mncp']));
+    expect(r.packUse['/packs/forged.mncp']).toBe('it is not signed by one of your keys');
+    r.flipPack('/packs/forged.mncp', true);
+    // a pack that is not sound cannot be ticked
+    expect(r.packs).toEqual(['/packs/good.mncp']);
   });
 });

@@ -1002,3 +1002,218 @@ fn review_a_history_file_without_a_version_sorts_last() {
         .collect();
     assert_eq!(&order[..3], ["10", "2", "1"]);
 }
+
+#[test]
+fn review_an_opened_pack_never_goes_back_or_loses_its_id() {
+    let mut w = World::new("packback");
+    let mine = w.key("Mine");
+    let lumen = file(
+        "id = \"example.org/lumen\"\n",
+        &[("money", "Money", AT_OFFSET)],
+    );
+    let v5 = pack_of(
+        &w,
+        "packs/fav.mncp",
+        "Fav",
+        &[("lumen.mncf", lumen.clone())],
+        "5",
+        &[&mine],
+    );
+    let v3 = pack_of(
+        &w,
+        "old/fav.mncp",
+        "Fav",
+        &[("lumen.mncf", lumen.clone())],
+        "3",
+        &[&mine],
+    );
+    let before = std::fs::read(&v5).unwrap();
+    let item = PackItem {
+        path: "lumen.mncf".into(),
+        from: Source {
+            path: v5.clone(),
+            in_pack: Some("lumen.mncf".into()),
+        },
+    };
+    let base = Draft {
+        path: Some(v5.clone()),
+        pack: true,
+        name: "Fav".into(),
+        files: vec![item],
+        keys: vec![mine.clone()],
+        ..Draft::default()
+    };
+    // no version players have picked: the pack on disk is the base, so v6 with its id
+    let p = w.preview(&base).unwrap();
+    assert_eq!(
+        (p.version.as_str(), p.problems, p.id.as_deref()),
+        ("6", 0, Some("example.org/packs/favourites"))
+    );
+    // an older copy picked as the version players have: v4 would land over v5
+    let mut old = base.clone();
+    old.previous = Some(Source {
+        path: v3.clone(),
+        in_pack: None,
+    });
+    let p = w.preview(&old).unwrap();
+    assert_eq!(state_of(&p, "Newer than the pack it replaces"), "bad");
+    assert!(w.write(&old, None, false).is_err());
+    assert_eq!(std::fs::read(&v5).unwrap(), before, "v5 stays");
+    // a cheat file named as the pack to write over
+    let src = w.t.put("cheats/lumen.mncf", &lumen);
+    let mut wrong = base.clone();
+    wrong.path = Some(src.clone());
+    assert!(w.preview(&wrong).is_err());
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), lumen);
+}
+
+#[test]
+fn review_a_tampered_pack_is_never_signed_and_damaged_files_never_emptied() {
+    let mut w = World::new("tampered");
+    let mine = w.key("Mine");
+    let lumen = file(
+        "id = \"example.org/lumen\"\nfile_version = \"4\"\n",
+        &[("money", "Money", AT_OFFSET)],
+    );
+    let other = file(
+        "id = \"example.org/atlas\"\n",
+        &[("jump", "Jump", AT_OFFSET)],
+    )
+    .replace("Lumen drift cheats", "Atlas");
+    // a manifest changed after it was signed by my key
+    let changed = pack_of(
+        &w,
+        "packs/changed.mncp",
+        "Changed",
+        &[("lumen.mncf", lumen.clone())],
+        "1",
+        &[&mine],
+    );
+    let mut items = mistel_core::pack::entries(&std::fs::read(&changed).unwrap()).unwrap();
+    let text = String::from_utf8(items[0].1.clone())
+        .unwrap()
+        .replace("name = \"Changed\"", "name = \"Mine now\"");
+    items[0].1 = text.into_bytes();
+    std::fs::write(&changed, mistel_core::pack::zip(&items)).unwrap();
+    // a pack whose second file does not match its hash
+    let damaged = pack_of(
+        &w,
+        "packs/damaged.mncp",
+        "Damaged",
+        &[("lumen.mncf", lumen.clone()), ("atlas.mncf", other.clone())],
+        "1",
+        &[&mine],
+    );
+    let mut items = mistel_core::pack::entries(&std::fs::read(&damaged).unwrap()).unwrap();
+    items[2].1 = other.replace("Jump", "Jump!").into_bytes();
+    std::fs::write(&damaged, mistel_core::pack::zip(&items)).unwrap();
+    // a pack signed by someone else's key
+    let theirs = Keys::new(&w.t.0.join("theirs"), Box::new(MemoryStore::default()));
+    let r = theirs.create("riverbank").unwrap();
+    let seed = theirs.signing_secret(&r.key_id).unwrap().1;
+    let m = mistel_core::pack::Manifest {
+        name: "Theirs".into(),
+        file_version: Some("1".into()),
+        ..Default::default()
+    };
+    let foreign = w.t.put(
+        "packs/theirs.mncp",
+        mistel_core::pack::make_pack(
+            &[("lumen.mncf".into(), lumen.clone().into_bytes())],
+            &m,
+            &[seed],
+        )
+        .unwrap(),
+    );
+    let keep: Vec<Vec<u8>> = [&changed, &damaged, &foreign]
+        .iter()
+        .map(|p| std::fs::read(p).unwrap())
+        .collect();
+    let own = vec![mine.clone()];
+    let uses = packs_usable(
+        &[changed.clone(), damaged.clone(), foreign.clone()],
+        Some(&w.trust()),
+        &own,
+    );
+    assert!(uses.iter().all(|u| u.why.is_some()), "{uses:?}");
+    assert!(uses[0]
+        .why
+        .as_deref()
+        .unwrap()
+        .contains("changed after it was signed"));
+    let src = w.t.put(
+        "cheats/lumen.mncf",
+        lumen.replace("file_version = \"4\"", "file_version = \"5\""),
+    );
+    let mut d = draft(&src, &[&mine]);
+    d.packs = vec![changed.clone(), damaged.clone(), foreign.clone()];
+    let out = w.written(&d, None);
+    assert_eq!(out.pack_errors.len(), 3, "{:?}", out.pack_errors);
+    for (p, b) in [&changed, &damaged, &foreign].iter().zip(&keep) {
+        assert_eq!(
+            &std::fs::read(p).unwrap(),
+            b,
+            "{} stays as it was",
+            p.display()
+        );
+    }
+    // the screen: a version players have that was changed after signing blocks the release
+    let mut d = Draft {
+        path: Some(changed.clone()),
+        pack: true,
+        name: "Changed".into(),
+        keys: vec![mine.clone()],
+        ..Draft::default()
+    };
+    d.files = vec![PackItem {
+        path: "lumen.mncf".into(),
+        from: Source {
+            path: changed.clone(),
+            in_pack: Some("lumen.mncf".into()),
+        },
+    }];
+    let p = w.preview(&d).unwrap();
+    assert_eq!(p.previous_signature.as_deref(), Some("invalid"));
+    assert_eq!(state_of(&p, "The version players have checks out"), "bad");
+}
+
+#[test]
+fn review_pack_paths_differing_only_in_capitals_are_refused() {
+    let mut w = World::new("capitals");
+    let mine = w.key("Mine");
+    let a =
+        w.t.put("one/A.mncf", file("", &[("money", "Money", AT_OFFSET)]));
+    let b =
+        w.t.put("two/a.mncf", file("", &[("money", "Money", AT_OFFSET)]));
+    let d = Draft {
+        pack: true,
+        name: "P".into(),
+        keys: vec![mine],
+        files: vec![
+            PackItem {
+                path: "A.mncf".into(),
+                from: Source {
+                    path: a,
+                    in_pack: None,
+                },
+            },
+            PackItem {
+                path: "a.mncf".into(),
+                from: Source {
+                    path: b,
+                    in_pack: None,
+                },
+            },
+        ],
+        ..Draft::default()
+    };
+    let p = w.preview(&d).unwrap();
+    assert!(
+        p.checks[0]
+            .detail
+            .iter()
+            .any(|l| l.contains("A.mncf and a.mncf differ only in capitals")),
+        "{:?}",
+        p.checks
+    );
+}

@@ -98,6 +98,7 @@ export interface Preview {
   version: string;
   previousVersion: string | null;
   previousKeyIds: string[];
+  previousSignature: string | null;
   changes: Change[];
   hints: Hint[];
   kept: Item[];
@@ -124,8 +125,15 @@ export interface Written {
 
 export type Outcome = ({ outcome: 'written' } & Written) | { outcome: 'exists'; path: string; version: string | null };
 
+/** Whether a pack can take the new version of a file: why not, or null. */
+export interface PackUse {
+  path: string;
+  why: string | null;
+}
+
 export interface ReleaseBackend {
   open(path: string): Promise<Opened>;
+  packs(paths: string[]): Promise<PackUse[]>;
   preview(draft: Draft): Promise<Preview>;
   write(draft: Draft, folder: string | null, replace: boolean): Promise<Outcome>;
 }
@@ -137,6 +145,7 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
 
 export const tauriRelease: ReleaseBackend = {
   open: (path) => invoke('release_open', { path }),
+  packs: (paths) => invoke('release_packs', { paths }),
   preview: (draft) => invoke('release_preview', { draft }),
   write: (draft, folder, replace) => invoke('release_write', { draft, folder, replace }),
 };

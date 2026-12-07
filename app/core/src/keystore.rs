@@ -195,7 +195,8 @@ impl Keys {
         keys.iter().position(|k| k.key_id == kid).ok_or_else(|| Error::Key(format!("there is no key {}", kid)))
     }
 
-    /// Puts a secret key into the store and its facts into the list.
+    /// Puts a secret key into the store and its facts into the list. Where the list cannot be written, the secret
+    /// is taken out of the store again, so that no key is left that the app does not list.
     fn add(&self, name: &str, seed: &Seed) -> Result<KeyInfo> {
         let name = key_name(name)?;
         let mut keys = self.list()?;
@@ -215,8 +216,19 @@ impl Keys {
             next: None,
         };
         keys.push(info.clone());
-        self.save(&keys)?;
+        if let Err(e) = self.save(&keys) {
+            let _ = self.store.delete(&info.key_id);
+            return Err(e);
+        }
         Ok(info)
+    }
+
+    /// Adds a key made elsewhere (a key file, a backup) under its own name, made fit for the list where it is not: one
+    /// line of at most 80 characters. Returns the name it had where that was changed.
+    fn add_brought(&self, name: &str, seed: &Seed) -> Result<Brought> {
+        let (fit, changed) = imported_name(name);
+        let info = self.add(&fit, seed)?;
+        Ok(Brought { info, was: changed.then(|| name.to_string()) })
     }
 
     /// A new key.
@@ -225,9 +237,9 @@ impl Keys {
     }
 
     /// A key from a secret key file of `mistel keygen`. The file stays where it is.
-    pub fn import_file(&self, path: &Path) -> Result<KeyInfo> {
+    pub fn import_file(&self, path: &Path) -> Result<Brought> {
         let (name, seed) = read_secret(path)?;
-        self.add(&name, &seed)
+        self.add_brought(&name, &seed)
     }
 
     /// Hands a key over to a new one: makes the new key and signs with both until [`Keys::finish_handover`].
@@ -362,10 +374,31 @@ impl Keys {
     }
 
     /// Puts a key from a backup back into the store and the list.
-    pub fn restore(&self, text: &str, passphrase: &str) -> Result<KeyInfo> {
+    pub fn restore(&self, text: &str, passphrase: &str) -> Result<Brought> {
         let (name, seed) = open_backup(text, passphrase)?;
-        self.add(&name, &seed)
+        self.add_brought(&name, &seed)
     }
+}
+
+/// A key brought in from a key file or a backup, and the name it had where that had to be cut for the list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Brought {
+    #[serde(flatten)]
+    pub info: KeyInfo,
+    pub was: Option<String>,
+}
+
+/// A name from a key file or a backup made before names were checked: control characters become spaces, it is cut
+/// to 80 characters, and an empty one becomes "Imported key". Returns whether it changed.
+pub fn imported_name(name: &str) -> (String, bool) {
+    let one: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let cut: String = one.trim().chars().take(80).collect();
+    let fit = match cut.trim_end() {
+        "" => "Imported key".to_string(),
+        n => n.to_string(),
+    };
+    let changed = fit != name.trim();
+    (fit, changed)
 }
 
 /// A key's name as a person typed it: trimmed, not empty, one line of at most 80 characters.
@@ -534,7 +567,7 @@ mod tests {
         assert!(k.restore(&text, "correct horse").is_err()); // there already
         let (other, d2) = keys();
         assert!(other.restore(&text, "wrong passphrase").is_err());
-        assert_eq!(other.restore(&text, "correct horse").unwrap().key_id, a.key_id);
+        assert_eq!(other.restore(&text, "correct horse").unwrap().info.key_id, a.key_id);
         assert!(backup_text("x", &Zeroizing::new([1; 32]), "short").is_err());
         let _ = std::fs::remove_dir_all(d);
         let _ = std::fs::remove_dir_all(d2);
@@ -614,6 +647,57 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(d);
         let _ = std::fs::remove_dir_all(d2);
+    }
+
+    /// A store that, as it takes a secret, puts a folder where keys.toml goes, so that the list cannot be written.
+    struct Blocks(MemoryStore, PathBuf);
+    impl SecretStore for Blocks {
+        fn put(&self, kid: &str, seed: &Seed) -> Result<()> {
+            std::fs::create_dir_all(self.1.join("keys.toml").join("in the way")).unwrap();
+            self.0.put(kid, seed)
+        }
+        fn get(&self, kid: &str) -> Result<Option<Seed>> {
+            self.0.get(kid)
+        }
+        fn delete(&self, kid: &str) -> Result<()> {
+            self.0.delete(kid)
+        }
+    }
+
+    #[test]
+    fn review_a_key_the_list_cannot_take_leaves_no_secret_behind() {
+        let (_, d) = keys();
+        let store = std::sync::Arc::new(Blocks(MemoryStore::default(), d.clone()));
+        struct Shared(std::sync::Arc<Blocks>);
+        impl SecretStore for Shared {
+            fn put(&self, kid: &str, seed: &Seed) -> Result<()> {
+                self.0.put(kid, seed)
+            }
+            fn get(&self, kid: &str) -> Result<Option<Seed>> {
+                self.0.get(kid)
+            }
+            fn delete(&self, kid: &str) -> Result<()> {
+                self.0.delete(kid)
+            }
+        }
+        let k = Keys::new(&d, Box::new(Shared(store.clone())));
+        assert!(k.create("Mine").is_err());
+        assert!(store.0.keys.lock().unwrap().is_empty(), "the keychain entry is taken out again");
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn review_long_names_of_older_keys_are_cut_not_refused() {
+        let (k, d) = keys();
+        let long = "A name from before names were checked, much longer than eighty characters, and on two\nlines";
+        let text = backup_text(long, &Zeroizing::new([7; 32]), "correct horse").unwrap();
+        let b = k.restore(&text, "correct horse").unwrap();
+        assert_eq!(b.info.name.chars().count(), 80);
+        assert!(!b.info.name.contains('\n'));
+        assert_eq!(b.was.as_deref(), Some(long));
+        assert_eq!(imported_name("  "), ("Imported key".to_string(), true));
+        assert_eq!(imported_name(" Mine "), ("Mine".to_string(), false));
+        let _ = std::fs::remove_dir_all(d);
     }
 
     /// The real keychain, under a service name of its own: `cargo test -- --ignored keychain`.

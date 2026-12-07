@@ -18,10 +18,13 @@ export const DEFAULT_SETTINGS: Settings = { folders: [], dumpFolders: [], target
 
 export type SettingsPatch = Partial<Pick<Settings, 'outputFolder' | 'author' | 'askUnknownKeys'>>;
 
-/** A key with whether this computer's keychain holds its secret; null where the keychain does not answer. */
+/** A key with whether the keychain answers, so that it can sign; no secret is read to list it. */
 export interface KeyRow extends KeyInfo {
-  hasSecret: boolean | null;
+  keychain: boolean;
 }
+
+/** A key brought in from a key file or a backup, with the name it had where that was cut for the list. */
+export type Brought = KeyInfo & { was: string | null };
 
 export interface TrustedKey {
   name: string;
@@ -59,14 +62,14 @@ export interface SettingsBackend {
   keychain(): Promise<KeychainState>;
   keys(): Promise<KeyRow[]>;
   create(name: string): Promise<KeyInfo>;
-  importKey(path: string): Promise<KeyInfo>;
+  importKey(path: string): Promise<Brought>;
   publicText(keyId: string): Promise<string>;
   savePublic(keyId: string, path: string): Promise<void>;
   rotate(keyId: string, name: string): Promise<KeyInfo>;
   finish(keyId: string): Promise<KeyInfo>;
   revoke(keyId: string): Promise<KeyInfo>;
   backup(keyId: string, passphrase: string, path: string): Promise<void>;
-  restore(path: string, passphrase: string): Promise<KeyInfo>;
+  restore(path: string, passphrase: string): Promise<Brought>;
   trust(): Promise<Trusted>;
   trustPreview(src: KeySource): Promise<Trusted>;
   trustAdd(src: KeySource): Promise<TrustedKey[]>;

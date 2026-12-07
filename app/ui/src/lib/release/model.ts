@@ -63,7 +63,9 @@ export function packsHolding(o: Opened, index: Index | null, own: KeyInfo[]): { 
   for (const f of index.files) {
     if (!f.in_pack || f.error || f.id !== o.id || seen.has(f.path)) continue;
     const pack = index.packs.find((p) => p.path === f.path);
-    if (!pack || pack.error || !(isMine(pack.key_ids, own) || pack.signature === 'unsigned')) continue;
+    // a first look only: a signature line naming your key can be made up, so Rust checks each pack before it is ticked
+    const checksOut = pack && !pack.error && pack.signature !== 'invalid' && pack.signature !== 'revoked';
+    if (!pack || !checksOut || !(isMine(pack.key_ids, own) || pack.signature === 'unsigned')) continue;
     seen.add(f.path);
     out.push({ path: f.path, name: baseName(f.path), from: pack.file_version, to: nextVersion(pack.file_version) });
   }
@@ -117,14 +119,28 @@ export function rowsOf(files: PackFileInfo[]): FileRow[] {
   return files.map((f) => ({ path: f.path, from: f.source, name: f.name, version: f.version, id: f.id, status: f.status }));
 }
 
-/** The path a picked file gets in a pack: its name; a second file of that name gets a number before the extension. */
+const DEVICES = /^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])$/i;
+
+/**
+ * A file name every system can write when the file is copied out of the pack: no ":" or control character, no
+ * Windows device name, no dot or space at the end, and ending in .mncf. The screen shows the name it gets.
+ */
+export function plainName(name: string): string {
+  let stem = name.replace(/\.mncf$/i, '').replace(/[:\\/\u0000-\u001f\u007f]/g, '-').replace(/[. ]+$/, '');
+  if (!stem.trim()) stem = 'cheats';
+  if (DEVICES.test(stem.split('.')[0])) stem = `${stem}-file`;
+  return `${stem}.mncf`;
+}
+
+/** The path a picked file gets in a pack: its plain name; a name taken (capitals aside) gets a number. */
 export function packPath(file: string, taken: string[]): string {
-  const name = baseName(file);
-  if (!taken.includes(name)) return name;
-  const dot = name.toLowerCase().endsWith('.mncf') ? name.length - 5 : name.length;
+  const name = plainName(baseName(file));
+  const used = (p: string) => taken.some((t) => t.toLowerCase() === p.toLowerCase());
+  if (!used(name)) return name;
+  const dot = name.length - 5;
   for (let n = 2; ; n++) {
     const p = `${name.slice(0, dot)}-${n}${name.slice(dot)}`;
-    if (!taken.includes(p)) return p;
+    if (!used(p)) return p;
   }
 }
 
@@ -132,11 +148,22 @@ export const KIND_WORD: Record<ChangeKind, string> = { added: 'Added', fixed: 'F
 export const KIND_CLASS: Record<ChangeKind, string> = { added: 'st ok', fixed: 'st ok', renamed: 'st', removed: 'st bad', changed: 'st' };
 
 /** The line under the title, about the version players have: "lumen-drift.mncf, now v4, signed by Mine". */
-export function subline(o: Opened | null, previousVersion: string | null, previousKeyIds: string[], own: KeyInfo[]): string {
+export function subline(
+  o: Opened | null,
+  previousVersion: string | null,
+  previousKeyIds: string[],
+  own: KeyInfo[],
+  previousSignature: string | null = null,
+): string {
   if (!o) return 'A new pack of your cheat files';
   if (!previousVersion) return `${o.fileName}, ${o.version ? `${vWord(o.version)} in the file, ` : ''}no version players have picked`;
   const mine = own.filter((k) => previousKeyIds.includes(k.key_id)).map((k) => k.name);
-  const by = !previousKeyIds.length ? 'not signed' : mine.length ? `signed by ${mine.join(' and ')}` : 'signed by a key that is not yours';
+  const by =
+    previousSignature === 'invalid' ? 'changed after it was signed'
+    : previousSignature === 'revoked' ? 'signed by a revoked key'
+    : !previousKeyIds.length ? 'not signed'
+    : mine.length ? `signed by ${mine.join(' and ')}`
+    : 'signed by a key that is not yours';
   return `${o.fileName}, now ${vWord(previousVersion)}, ${by}`;
 }
 

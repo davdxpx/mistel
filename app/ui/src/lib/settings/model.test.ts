@@ -4,8 +4,8 @@ import { DEFAULT_SETTINGS, type KeyRow } from './api';
 import { backupName, defaultKeys, findSections, handover, keyLabel, keyState, navHint, passphraseProblem, signsWords } from './model';
 
 // Made-up keys: Mine hands over to Mine 2027; Old is retired.
-const key = (name: string, kid: string, state: string, next: string | null = null, hasSecret: boolean | null = true): KeyRow => ({
-  name, key_id: kid, public: 'AAAA', created: '2026-11-30', state, next, hasSecret,
+const key = (name: string, kid: string, state: string, next: string | null = null, keychain = true): KeyRow => ({
+  name, key_id: kid, public: 'AAAA', created: '2026-11-30', state, next, keychain,
 });
 const OLD = key('Old', '00000000000000aa', 'retired');
 const MINE = key('Mine', '7f3a00000000c21e', 'handing-over', 'b9040000000011d0');
@@ -35,9 +35,8 @@ describe('settings model', () => {
     expect(keyState(MINE, all)).toEqual({ text: 'Handing over to Mine 2027', cls: 'warn' });
     expect(keyState(NEW, all)).toEqual({ text: 'Used for new releases', cls: 'ok' });
     expect(keyState(OLD, all).cls).toBe('mute');
-    expect(keyState({ ...NEW, hasSecret: false }, all).text).toBe('No secret on this computer');
-    expect(keyState({ ...NEW, hasSecret: null }, all)).toEqual({ text: 'Signs once the keychain answers', cls: 'warn' });
-    expect(keyState({ ...NEW, state: 'revoked', hasSecret: false }, all).text).toBe('Revoked');
+    expect(keyState({ ...NEW, keychain: false }, all)).toEqual({ text: 'Signs once the keychain answers', cls: 'warn' });
+    expect(keyState({ ...NEW, state: 'revoked', keychain: false }, all).text).toBe('Revoked');
     expect(keyLabel(MINE.key_id)).toBe('ed25519 7f3a…c21e');
   });
 
@@ -68,9 +67,8 @@ describe('settings model', () => {
     expect(defaultKeys(all, null)).toEqual([MINE.key_id, NEW.key_id]);
     // signed by someone else: none of ours
     expect(defaultKeys(all, ['ffffffffffffffff'])).toEqual([]);
-    // a key without its secret here, or with a keychain that does not answer, signs nothing
-    expect(defaultKeys([{ ...NEW, hasSecret: false }], null)).toEqual([]);
-    expect(defaultKeys([{ ...NEW, hasSecret: null }], null)).toEqual([]);
+    // with a keychain that does not answer, nothing signs
+    expect(defaultKeys([{ ...NEW, keychain: false }], null)).toEqual([]);
     expect(defaultKeys([OLD], null)).toEqual([]);
   });
 
