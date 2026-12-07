@@ -126,9 +126,11 @@ const DEVICES = /^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b
  * Windows device name, no dot or space at the end, and ending in .mncf. The screen shows the name it gets.
  */
 export function plainName(name: string): string {
-  let stem = name.replace(/\.mncf$/i, '').replace(/[:\\/\u0000-\u001f\u007f]/g, '-').replace(/[. ]+$/, '');
+  let stem = name.replace(/\.mncf$/i, '').replace(/[:\\/\u0000-\u001f\u007f-\u009f]/g, '-').replace(/[. ]+$/, '');
   if (!stem.trim()) stem = 'cheats';
-  if (DEVICES.test(stem.split('.')[0])) stem = `${stem}-file`;
+  // Windows takes the part before the first dot, spaces at its end aside, as the device name: "con .v2" is CON
+  const [first, ...rest] = stem.split('.');
+  if (DEVICES.test(first.trimEnd())) stem = [`${first.trimEnd()}-file`, ...rest].join('.');
   return `${stem}.mncf`;
 }
 

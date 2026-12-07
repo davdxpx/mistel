@@ -84,6 +84,10 @@ describe('release model', () => {
     expect(plainName('trail. .mncf')).toBe('trail.mncf');
     expect(plainName('notes.txt')).toBe('notes.txt.mncf');
     expect(plainName(':.mncf')).toBe('-.mncf');
+    // Windows reads the device name before the first dot, with spaces at its end dropped; C1 controls are controls too
+    expect(plainName('con.v2.mncf')).toBe('con-file.v2.mncf');
+    expect(plainName('con .x.mncf')).toBe('con-file.x.mncf');
+    expect(plainName('a\u0085b\u009f.mncf')).toBe('a-b-.mncf');
     // capitals aside, a name is taken once
     expect(packPath('/x/A.mncf', ['a.mncf'])).toBe('A-2.mncf');
   });

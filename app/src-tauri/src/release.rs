@@ -590,16 +590,21 @@ fn key_note(prev: Option<(&[String], Option<&str>)>, keys: &[&KeyInfo], version:
     }
 }
 
-/// What a runtime's update check said, as the checks of the screen.
+/// What a runtime's update check said, as the checks of the screen. `prev` is the signature of the version players have,
+/// `keys` the keys picked, `revoked` the player's own revoked keys that alone made it `revoked` ([`own_revoked`]).
 fn version_checks(
     reason: &str,
     version: &str,
     prev_version: Option<&str>,
     prev_id: Option<&str>,
-    signed_ok: bool,
-    prev_signed: bool,
+    prev: &SignatureResult,
+    keys: &[&KeyInfo],
+    revoked: &[&KeyInfo],
 ) -> Vec<CheckRow> {
     let pv = v(prev_version);
+    let prev_signed = prev.result != "unsigned";
+    let live = live_kids(&prev.key_ids, revoked);
+    let signed_ok = keys.iter().any(|k| live.contains(&k.key_id));
     let mut out = vec![if reason == "update:version" {
         row(
             format!("Runtimes take v{version} as newer than {pv}"),
@@ -623,6 +628,25 @@ fn version_checks(
         )
     } else if signed_ok {
         row(format!("Signed by a key of {pv}"), "ok", vec![])
+    } else if !revoked.is_empty() && !keys.is_empty() {
+        // a revoked key signs nothing: runtimes that hold the version before take this one only when added by hand
+        row(
+            format!("Signed by a key of {pv}"),
+            "warn",
+            vec![format!(
+                "{pv} is signed by your revoked {}: runtimes that hold it take v{version} only when players add it by hand",
+                key_words(revoked)
+            )],
+        )
+    } else if !revoked.is_empty() {
+        row(
+            "Signed with a current key",
+            "bad",
+            vec![format!(
+                "{pv} is signed by your revoked {}: sign v{version} with a current key",
+                key_words(revoked)
+            )],
+        )
     } else {
         row(
             format!("Signed by a key of {pv}"),
@@ -800,6 +824,8 @@ struct FilePlan {
     made: Made,
     previous: Option<MncfFile>,
     version: String,
+    /// The version players have is signed by the player's own revoked key: runtimes take this one only by hand.
+    by_hand: bool,
 }
 
 fn plan_file(d: &Draft, cx: &Context) -> Result<FilePlan> {
@@ -811,21 +837,26 @@ fn plan_file(d: &Draft, cx: &Context) -> Result<FilePlan> {
         .map_err(|_| Error::Value(format!("{} is not UTF-8 text", path.display())))?;
     let current = mncf::load(text.as_bytes(), cx.trust)?;
     let mut packs = Packs::default();
-    let previous = match &d.previous {
-        Some(s) => Some(mncf::load(&packs.bytes(s)?, cx.trust)?),
+    let prev_bytes = d.previous.as_ref().map(|s| packs.bytes(s)).transpose()?;
+    let previous = match &prev_bytes {
+        Some(b) => Some(mncf::load(b, cx.trust)?),
         None => None,
+    };
+    let revoked = match (&previous, &prev_bytes) {
+        (Some(p), Some(b)) => own_revoked(cx, &p.signature, |t| {
+            mncf::load(b, Some(t)).is_ok_and(|f| f.signature.result == "verified")
+        }),
+        _ => vec![],
     };
     let keys = chosen(cx, &d.keys)?;
     let mut checks = Vec::new();
     let mut notes = Vec::new();
-    if let Some((p, why)) = previous
-        .as_ref()
-        .and_then(|p| Some((p, broken_signature(&p.signature.result)?)))
-    {
-        checks.push(row(
+    if let Some(p) = &previous {
+        checks.extend(whole_check(
             "The version players have checks out",
-            "bad",
-            vec![format!("{}: {why}", v(p.file_version.as_deref()))],
+            v(p.file_version.as_deref()),
+            &p.signature.result,
+            &revoked,
         ));
     }
     let (id, url) = id_and_url(d, current.id.is_some(), &mut checks);
@@ -899,15 +930,14 @@ fn plan_file(d: &Draft, cx: &Context) -> Result<FilePlan> {
     match &previous {
         Some(p) => {
             let reason = update::check(p, made.text.as_bytes(), cx.trust).reason;
-            let prev_signed = p.signature.result != "unsigned";
-            let signed_ok = keys.iter().any(|k| prev_kids.contains(&k.key_id));
             checks.extend(version_checks(
                 &reason,
                 &version,
                 p.file_version.as_deref(),
                 p.id.as_deref(),
-                signed_ok,
-                prev_signed,
+                &p.signature,
+                &keys,
+                &revoked,
             ));
         }
         None => {
@@ -1017,10 +1047,11 @@ fn plan_file(d: &Draft, cx: &Context) -> Result<FilePlan> {
         .filter(|c| !e.added.contains(&c.id) && !e.renamed.iter().any(|(_, b)| *b == c.id))
         .filter(|c| prev_ids.as_ref().is_none_or(|p| p.contains(&c.id)))
         .collect();
+    let live = live_kids(&prev_kids, &revoked);
     let key_note = key_note(
         previous
             .as_ref()
-            .map(|p| (prev_kids.as_slice(), p.file_version.as_deref())),
+            .map(|p| (live.as_slice(), p.file_version.as_deref())),
         &keys,
         &version,
     );
@@ -1045,6 +1076,7 @@ fn plan_file(d: &Draft, cx: &Context) -> Result<FilePlan> {
         made,
         previous,
         version,
+        by_hand: !revoked.is_empty(),
     })
 }
 
@@ -1054,6 +1086,8 @@ struct PackPlan {
     files: Vec<(String, Vec<u8>)>,
     previous: Option<Pack>,
     request: PackRequest,
+    /// As [`FilePlan::by_hand`].
+    by_hand: bool,
 }
 
 /// Whether a pack's file path ends in a name every system can write when the file is copied out.
@@ -1124,6 +1158,77 @@ fn broken_signature(result: &str) -> Option<&'static str> {
     }
 }
 
+/// The key ids of a version that a new one can carry on from: all but the player's own revoked keys.
+fn live_kids(kids: &[String], revoked: &[&KeyInfo]) -> Vec<String> {
+    kids.iter()
+        .filter(|k| !revoked.iter().any(|r| &r.key_id == *k))
+        .cloned()
+        .collect()
+}
+
+/// "key Mine", or "keys Mine and Old".
+fn key_words(keys: &[&KeyInfo]) -> String {
+    format!(
+        "key{} {}",
+        if keys.len() == 1 { "" } else { "s" },
+        names(keys)
+    )
+}
+
+/// The player's own revoked keys that alone make a version `revoked`: with them trusted again it verifies. The player
+/// revoked them, so the player may still make a new version of it, signed with a current key, after checking what it
+/// holds. Empty where a key of someone else is revoked, or the version does not verify.
+fn own_revoked<'a>(
+    cx: &Context<'a>,
+    sig: &SignatureResult,
+    verifies: impl FnOnce(&TrustList) -> bool,
+) -> Vec<&'a KeyInfo> {
+    let mine: Vec<&KeyInfo> = cx
+        .keys
+        .iter()
+        .filter(|k| k.state == "revoked" && sig.key_ids.contains(&k.key_id))
+        .collect();
+    if sig.result != "revoked" || mine.is_empty() {
+        return vec![];
+    }
+    let mut lifted = cx.trust.cloned().unwrap_or_default();
+    for k in &mine {
+        let Ok(key) = public(k) else { return vec![] };
+        lifted.revoked.remove(&k.key_id);
+        lifted.trust(&k.name, key);
+    }
+    if verifies(&lifted) {
+        mine
+    } else {
+        vec![]
+    }
+}
+
+/// The check that a version the new one is made from is whole. Changed after it was signed, or signed by a key someone
+/// else revoked, blocks; signed by the player's own revoked key is said, for the player to look at it first.
+fn whole_check(label: &str, what: String, result: &str, revoked: &[&KeyInfo]) -> Option<CheckRow> {
+    let why = broken_signature(result)?;
+    Some(if revoked.is_empty() {
+        row(label, "bad", vec![format!("{what}: {why}")])
+    } else {
+        row(
+            label,
+            "warn",
+            vec![format!(
+                "{what} is signed by your revoked {}: check what it holds before you sign it again",
+                key_words(revoked)
+            )],
+        )
+    })
+}
+
+/// [`own_revoked`] for a pack on disk.
+fn pack_revoked<'a>(cx: &Context<'a>, p: &Pack, path: &Path) -> Vec<&'a KeyInfo> {
+    own_revoked(cx, &p.signature, |t| {
+        read_trusted_pack(path, Some(t)).is_ok_and(|x| x.signature.result == "verified")
+    })
+}
+
 fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
     let mut packs = Packs::default();
     // the pack a new version replaces: its version, id and address are where the new one starts
@@ -1145,17 +1250,30 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
     let mut notes = Vec::new();
     let had_id = previous.as_ref().is_some_and(|p| p.id.is_some());
     let (id, url) = id_and_url(d, had_id, &mut checks);
-    if let Some(why) = previous
+    let prev_path = d
+        .previous
         .as_ref()
-        .and_then(|p| broken_signature(&p.signature.result))
-    {
-        checks.push(row(
+        .map(|s| s.path.as_path())
+        .or(d.path.as_deref());
+    let revoked = match (&previous, prev_path) {
+        (Some(p), Some(path)) => pack_revoked(cx, p, path),
+        _ => vec![],
+    };
+    if let Some(p) = &previous {
+        checks.extend(whole_check(
             "The version players have checks out",
-            "bad",
-            vec![format!(
-                "{}: {why}",
-                v(previous.as_ref().and_then(|p| p.file_version.as_deref()))
-            )],
+            v(p.file_version.as_deref()),
+            &p.signature.result,
+            &revoked,
+        ));
+    }
+    // the pack on disk gives the bytes of the files it keeps: it must check out too where an older copy is picked
+    if let (Some(p), Some(path), Some(_)) = (&on_disk, d.path.as_deref(), &d.previous) {
+        checks.extend(whole_check(
+            "The pack it replaces checks out",
+            file_name(path),
+            &p.signature.result,
+            &pack_revoked(cx, p, path),
         ));
     }
     let name = d.name.trim().to_string();
@@ -1176,7 +1294,10 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
             continue;
         }
         // Windows and macOS file systems take A.mncf and a.mncf as one file: a pack never holds both
-        if let Some((p, _)) = files.iter().find(|(p, _)| p.eq_ignore_ascii_case(&it.path)) {
+        if let Some((p, _)) = files
+            .iter()
+            .find(|(p, _)| p.to_lowercase() == it.path.to_lowercase())
+        {
             errors.push(if *p == it.path {
                 format!("Two files are named {}", it.path)
             } else {
@@ -1195,6 +1316,17 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
                         .as_ref()
                         .map(|p| format!("{}: {}: {}", it.path, c.id, p))
                 }));
+                // runtimes tell a file's versions apart by its id: a pack holds each id once
+                if let Some((other, _)) =
+                    loaded.iter().find(|(_, x)| x.id.is_some() && x.id == f.id)
+                {
+                    errors.push(format!(
+                        "{} and {} are both {}: keep one",
+                        other,
+                        it.path,
+                        f.id.as_deref().unwrap_or_default()
+                    ));
+                }
                 files.push((it.path.clone(), b));
                 loaded.push((it.path.clone(), f));
             }
@@ -1308,6 +1440,7 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
             files,
             previous,
             request,
+            by_hand: !revoked.is_empty(),
         });
     }
     let (data, version) = pack_bytes(&files, previous.as_ref(), &request, &[])?;
@@ -1326,15 +1459,14 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
     match &previous {
         Some(p) => {
             let reason = update::check_pack(p, &data, None).reason;
-            let prev_signed = p.signature.result != "unsigned";
-            let signed_ok = keys.iter().any(|k| prev_kids.contains(&k.key_id));
             checks.extend(version_checks(
                 &reason,
                 &version,
                 p.file_version.as_deref(),
                 p.id.as_deref(),
-                signed_ok,
-                prev_signed,
+                &p.signature,
+                &keys,
+                &revoked,
             ));
         }
         None => {
@@ -1470,10 +1602,11 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
     preview.kept = kept;
     preview.id = new.id.clone();
     preview.url = new.update.as_ref().map(|u| u.url.clone());
+    let live = live_kids(&prev_kids, &revoked);
     preview.key_note = key_note(
         previous
             .as_ref()
-            .map(|p| (prev_kids.as_slice(), p.file_version.as_deref())),
+            .map(|p| (live.as_slice(), p.file_version.as_deref())),
         &keys,
         &version,
     );
@@ -1482,6 +1615,7 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
         files,
         previous,
         request,
+        by_hand: !revoked.is_empty(),
     })
 }
 
@@ -1692,7 +1826,6 @@ pub fn packs_usable(paths: &[PathBuf], trust: Option<&TrustList>, own: &[String]
         .collect()
 }
 
-/// Puts the new version of a file into a pack that holds an older one, as a new version of the pack.
 /// What signs a pack beside a file's release: the secrets and key ids picked, and the ids of all the player's keys.
 struct Signing<'a> {
     seeds: &'a [Seed],
@@ -1700,6 +1833,7 @@ struct Signing<'a> {
     own: &'a [String],
 }
 
+/// Puts the new version of a file into a pack that holds an older one, as a new version of the pack.
 fn update_pack(
     pack_path: &Path,
     file: &MncfFile,
@@ -1791,6 +1925,13 @@ fn update_pack(
 /// Makes, signs and writes the release: over the file it was made from and, with `folder`, a copy there (a new pack
 /// only goes into the folder). A file in the folder is replaced only with `replace`; without it the write stops before
 /// anything is written or any secret is read, and says what is there.
+/// Whether a runtime's update check lets the release stand: it passes, the version before had no id (runtimes take the
+/// new one as a new file), or only the signer differs where the player's own revoked key signed the version before
+/// (the screen said players add it by hand).
+fn taken(reason: &str, no_id: bool, by_hand: bool) -> bool {
+    reason.is_empty() || no_id || (by_hand && reason == "update:signer")
+}
+
 pub fn write(
     d: &Draft,
     cx: &Context,
@@ -1843,7 +1984,7 @@ pub fn write(
             let data = rel::sign(&p.made.text, &s);
             let ok = p.previous.as_ref().map(|pv| {
                 let c = update::check(pv, &data, cx.trust);
-                (c.ok() || pv.id.is_none(), c.reason)
+                (taken(&c.reason, pv.id.is_none(), p.by_hand), c.reason)
             });
             (data, p.version.clone(), ok)
         }
@@ -1851,7 +1992,7 @@ pub fn write(
             let (data, version) = pack_bytes(&p.files, p.previous.as_ref(), &p.request, &s)?;
             let ok = p.previous.as_ref().map(|pv| {
                 let c = update::check_pack(pv, &data, cx.trust);
-                (c.ok() || pv.id.is_none(), c.reason)
+                (taken(&c.reason, pv.id.is_none(), p.by_hand), c.reason)
             });
             (data, version.unwrap_or_else(|| "1".into()), ok)
         }

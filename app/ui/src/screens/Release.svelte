@@ -13,7 +13,7 @@
   import { library } from '$lib/library/store.svelte';
   import { MID, ease, ms } from '$lib/motion';
   import { KIND_CLASS, KIND_WORD, packsHolding, signedWords, subline, takeIns } from '$lib/release/model';
-  import { release } from '$lib/release/store.svelte';
+  import { release, type TakeInFile } from '$lib/release/store.svelte';
   import { keyLabel, signable } from '$lib/settings/model';
   import { openSettings, settingsStore } from '$lib/settings/store.svelte';
   import { inTauri, status } from '$lib/status.svelte';
@@ -57,7 +57,7 @@
     return import('@tauri-apps/plugin-dialog');
   }
 
-  async function open(path: string, takeIn: string | null = null) {
+  async function open(path: string, takeIn: TakeInFile | null = null) {
     await settingsStore.load();
     if (await release.open(path, settingsStore.keys, library.index, takeIn)) return;
     if (release.error) toasts.show(`Cannot release ${baseName(path)}: ${release.error}`, 'bad');

@@ -178,23 +178,30 @@ describe('packs that hold the file', () => {
 });
 
 describe('a file from Port', () => {
-  it('goes into the pack in place of its old copy, or is added', async () => {
+  it('goes into the pack in place of the file it was ported from, whatever its name', async () => {
+    const row = (path: string, id: string) => ({ path, source: { path: '/packs/fav.mncp', inPack: path }, name: path, id, version: '4', gameId: null, status: 'ok' });
+    // two files of one name in two folders, and another file
     const pack: Opened = {
       ...OPENED, pack: true, path: '/packs/fav.mncp', fileName: 'fav.mncp', cheats: [],
-      files: [
-        { path: 'games/lumen-drift.mncf', source: { path: '/packs/fav.mncp', inPack: 'games/lumen-drift.mncf' }, name: 'Lumen', id: 'example.org/lumen', version: '4', gameId: null, status: 'ok' },
-        { path: 'atlas.mncf', source: { path: '/packs/fav.mncp', inPack: 'atlas.mncf' }, name: 'Atlas', id: 'example.org/atlas', version: '1', gameId: null, status: 'ok' },
-      ],
+      files: [row('a/lumen.mncf', 'example.org/lumen-a'), row('b/lumen.mncf', 'example.org/lumen-b'), row('atlas.mncf', 'example.org/atlas')],
     };
-    const api = backend({ open: vi.fn(async () => structuredClone(pack)) });
-    const r = new ReleaseStore(api);
-    await r.open('/packs/fav.mncp', [MINE, NEW], null, 'C:\\packs\\Lumen-Drift.mncf');
-    expect(r.files.map((f) => [f.path, f.from.path, f.from.inPack ?? null])).toEqual([
-      ['games/lumen-drift.mncf', 'C:\\packs\\Lumen-Drift.mncf', null],
+    const opened = async (takeIn: { file: string; inPack: string | null }) => {
+      const r = new ReleaseStore(backend({ open: vi.fn(async () => structuredClone(pack)) }));
+      await r.open('/packs/fav.mncp', [MINE, NEW], null, takeIn);
+      return r.files.map((f) => [f.path, f.from.path, f.from.inPack ?? null]);
+    };
+    expect(await opened({ file: 'C:\\packs\\lumen.mncf', inPack: 'b/lumen.mncf' })).toEqual([
+      ['a/lumen.mncf', '/packs/fav.mncp', 'a/lumen.mncf'],
+      ['b/lumen.mncf', 'C:\\packs\\lumen.mncf', null],
       ['atlas.mncf', '/packs/fav.mncp', 'atlas.mncf'],
     ]);
-    const other = new ReleaseStore(backend({ open: vi.fn(async () => structuredClone(pack)) }));
-    await other.open('/packs/fav.mncp', [MINE, NEW], null, '/packs/new-one.mncf');
-    expect(other.files.map((f) => f.path)).toEqual(['games/lumen-drift.mncf', 'atlas.mncf', 'new-one.mncf']);
+    // saved under another name: still in place of the file it came from, never a second copy beside it
+    expect(await opened({ file: '/packs/lumen (1.2.0).mncf', inPack: 'a/lumen.mncf' })).toEqual([
+      ['a/lumen.mncf', '/packs/lumen (1.2.0).mncf', null],
+      ['b/lumen.mncf', '/packs/fav.mncp', 'b/lumen.mncf'],
+      ['atlas.mncf', '/packs/fav.mncp', 'atlas.mncf'],
+    ]);
+    // a file the pack does not hold is added
+    expect((await opened({ file: '/packs/new-one.mncf', inPack: null })).map(([p]) => p)).toEqual(['a/lumen.mncf', 'b/lumen.mncf', 'atlas.mncf', 'new-one.mncf']);
   });
 });

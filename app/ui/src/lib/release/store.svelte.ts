@@ -11,6 +11,12 @@ const message = (e: unknown): string => {
   return /^[a-z]+ /.test(m) ? m.charAt(0).toUpperCase() + m.slice(1) : m;
 };
 
+/** A file that goes into the pack opened (Port's result): in place of the pack's file at `inPack`. */
+export interface TakeInFile {
+  file: string;
+  inPack: string | null;
+}
+
 /** How long typing pauses before the release is worked out again. */
 const WAIT = 250;
 
@@ -40,6 +46,8 @@ export class ReleaseStore {
   /** Why a pack that holds the file cannot take it, by path; checked by Rust with the player's keys. */
   packUse = $state<Record<string, string | null>>({});
   #packSeq = 0;
+  /** Counts what was opened: `opened` holds a proxy of what the backend gave, never the object itself. */
+  #opens = 0;
   preview = $state<Preview | null>(null);
   error = $state<string | null>(null);
   busy = $state<'open' | 'write' | null>(null);
@@ -79,6 +87,7 @@ export class ReleaseStore {
   #reset(): void {
     clearTimeout(this.#timer);
     this.#seq++;
+    this.#opens++;
     Object.assign(this, { opened: null, creating: false, choices: [], previous: null, text: '', renamed: [], fixed: [], id: '', url: '', keys: [] });
     Object.assign(this, { name: '', authors: '', about: '', files: [], packs: [], packUse: {}, preview: null, error: null, result: null });
     this.keysTouched = false;
@@ -87,9 +96,9 @@ export class ReleaseStore {
 
   /**
    * Opens a cheat file or a pack for its next version. For a pack, `takeIn` is a file that goes into it: in place of
-   * the pack's file of the same name, or added where it has none.
+   * the pack's file at `inPack`, or added where the pack has none there.
    */
-  async open(path: string, own: KeyRow[], index: Index | null, takeIn: string | null = null): Promise<boolean> {
+  async open(path: string, own: KeyRow[], index: Index | null, takeIn: TakeInFile | null = null): Promise<boolean> {
     if (this.busy) return false;
     this.#reset();
     const mine = this.#seq;
@@ -107,7 +116,6 @@ export class ReleaseStore {
       this.withIndex(index, own);
       if (o.pack) this.previous = { path: o.path, inPack: null };
       this.keys = defaultKeys(own, this.choices.find((c) => this.#is(c.source))?.keyIds ?? null);
-      void this.#checkPacks(o, index, own);
       if (o.pack && takeIn) this.#takeInFile(takeIn);
       await this.refresh();
       return true;
@@ -143,9 +151,10 @@ export class ReleaseStore {
    */
   async #checkPacks(o: Opened, index: Index | null, own: KeyRow[]): Promise<void> {
     const seq = ++this.#packSeq;
+    const opens = this.#opens;
     const paths = packsHolding(o, index, own).map((p) => p.path);
     const uses = paths.length ? await this.api.packs(paths).catch(() => paths.map((path) => ({ path, why: 'Mistel could not read it' }))) : [];
-    if (seq !== this.#packSeq || this.opened !== o) return;
+    if (seq !== this.#packSeq || opens !== this.#opens) return;
     this.packUse = Object.fromEntries(uses.map((u) => [u.path, u.why]));
     const ok = uses.filter((u) => !u.why).map((u) => u.path);
     this.packs = this.packsTouched ? this.packs.filter((p) => ok.includes(p)) : ok;
@@ -174,9 +183,8 @@ export class ReleaseStore {
     this.changed(0);
   }
 
-  #takeInFile(file: string): void {
-    const name = file.split(/[\\/]/).pop() ?? file;
-    const row = this.files.find((f) => (f.path.split('/').pop() ?? f.path).toLowerCase() === name.toLowerCase());
+  #takeInFile({ file, inPack }: TakeInFile): void {
+    const row = inPack ? this.files.find((f) => f.path === inPack) : undefined;
     if (row) this.takeIn(row.path, { path: file, inPack: null }, null);
     else this.addFiles([file]);
   }

@@ -1217,3 +1217,272 @@ fn review_pack_paths_differing_only_in_capitals_are_refused() {
         p.checks
     );
 }
+
+/// A pack draft that takes `lumen.mncf` from the pack at `path` and writes over it.
+fn pack_draft(path: &Path, keys: &[&str]) -> Draft {
+    Draft {
+        path: Some(path.to_path_buf()),
+        pack: true,
+        name: "Fav".into(),
+        keys: keys.iter().map(|k| k.to_string()).collect(),
+        files: vec![PackItem {
+            path: "lumen.mncf".into(),
+            from: Source {
+                path: path.to_path_buf(),
+                in_pack: Some("lumen.mncf".into()),
+            },
+        }],
+        ..Draft::default()
+    }
+}
+
+#[test]
+fn review2_the_pack_on_disk_checks_out_also_where_an_older_copy_is_picked() {
+    let mut w = World::new("ondisk");
+    let mine = w.key("Mine");
+    let lumen = file(
+        "id = \"example.org/lumen\"\n",
+        &[("money", "Money", AT_OFFSET)],
+    );
+    let old = pack_of(
+        &w,
+        "old/fav.mncp",
+        "Fav",
+        &[("lumen.mncf", lumen.clone())],
+        "3",
+        &[&mine],
+    );
+    let disk = pack_of(
+        &w,
+        "packs/fav.mncp",
+        "Fav",
+        &[("lumen.mncf", lumen.clone())],
+        "3",
+        &[&mine],
+    );
+    // other bytes in the file and their hash in the manifest: every file reads ok, the signature does not verify
+    let evil = lumen.replace("69 12 00 B9", "00 00 00 00");
+    let mut items = mistel_core::pack::entries(&std::fs::read(&disk).unwrap()).unwrap();
+    let at = |name: &str| items.iter().position(|(p, _)| p == name).unwrap();
+    let (m, f) = (at("pack.toml"), at("lumen.mncf"));
+    items[m].1 = String::from_utf8(items[m].1.clone())
+        .unwrap()
+        .replace(&sha256_hex(lumen.as_bytes()), &sha256_hex(evil.as_bytes()))
+        .into_bytes();
+    items[f].1 = evil.into_bytes();
+    std::fs::write(&disk, mistel_core::pack::zip(&items)).unwrap();
+    let before = std::fs::read(&disk).unwrap();
+    let mut d = pack_draft(&disk, &[&mine]);
+    d.previous = Some(Source {
+        path: old,
+        in_pack: None,
+    });
+    let p = w.preview(&d).unwrap();
+    assert_eq!(
+        state_of(&p, "The pack it replaces checks out"),
+        "bad",
+        "{:?}",
+        p.checks
+    );
+    assert!(w.write(&d, None, false).is_err());
+    assert_eq!(std::fs::read(&disk).unwrap(), before, "nothing is signed");
+}
+
+#[test]
+fn review2_ones_own_revoked_key_warns_where_someone_elses_blocks() {
+    let mut w = World::new("ownrevoked");
+    let old = w.key("Old");
+    let lumen = file(
+        "id = \"example.org/lumen\"\n",
+        &[("money", "Money", AT_OFFSET)],
+    );
+    let disk = pack_of(
+        &w,
+        "packs/fav.mncp",
+        "Fav",
+        &[("lumen.mncf", lumen.clone())],
+        "3",
+        &[&old],
+    );
+    let changed = pack_of(
+        &w,
+        "packs/changed.mncp",
+        "Fav",
+        &[("lumen.mncf", lumen.clone())],
+        "3",
+        &[&old],
+    );
+    let mut items = mistel_core::pack::entries(&std::fs::read(&changed).unwrap()).unwrap();
+    items[0].1 = String::from_utf8(items[0].1.clone())
+        .unwrap()
+        .replace("name = \"Fav\"", "name = \"Fav now\"")
+        .into_bytes();
+    std::fs::write(&changed, mistel_core::pack::zip(&items)).unwrap();
+    // a cheat file signed by the same key
+    let src = w.t.put(
+        "cheats/lumen.mncf",
+        file(
+            "id = \"example.org/lumen\"\nfile_version = \"4\"\n",
+            &[("money", "Money", AT_OFFSET)],
+        ),
+    );
+    let released = w.written(&draft(&src, &[&old]), Some(&w.t.0.join("out")));
+    let prev = Source {
+        path: released.copy.clone().unwrap(),
+        in_pack: None,
+    };
+    w.keys.revoke(&old).unwrap();
+    let new = w.key("New");
+
+    // the pack: said, and a new version signed with a current key goes
+    let d = pack_draft(&disk, &[&new]);
+    let p = w.preview(&d).unwrap();
+    assert_eq!(p.previous_signature.as_deref(), Some("revoked"));
+    assert_eq!(p.problems, 0, "{:?}", p.checks);
+    let whole = p
+        .checks
+        .iter()
+        .find(|c| c.label == "The version players have checks out")
+        .unwrap();
+    assert_eq!(
+        (whole.state, whole.detail[0].as_str()),
+        (
+            "warn",
+            "v3 is signed by your revoked key Old: check what it holds before you sign it again"
+        )
+    );
+    assert_eq!(state_of(&p, "Signed by a key of v3"), "warn");
+    assert!(
+        p.key_note.text.starts_with("Signed with New."),
+        "{:?}",
+        p.key_note
+    );
+    let unsigned = w.preview(&pack_draft(&disk, &[])).unwrap();
+    assert_eq!(state_of(&unsigned, "Signed with a current key"), "bad");
+    assert_eq!(w.written(&d, None).version, "4");
+    let pk = read_pack(&std::fs::read(&disk).unwrap(), Some(&w.trust())).unwrap();
+    assert_eq!(
+        (
+            pk.signature.result.as_str(),
+            pk.signature.key_ids.as_slice()
+        ),
+        ("verified", &[new.clone()][..])
+    );
+
+    // the cheat file the same way
+    std::fs::write(
+        &src,
+        file(
+            "id = \"example.org/lumen\"\nfile_version = \"5\"\n",
+            &[("money", "Money", AT_OFFSET)],
+        ),
+    )
+    .unwrap();
+    let mut d = draft(&src, &[&new]);
+    d.previous = Some(prev);
+    let p = w.preview(&d).unwrap();
+    assert_eq!(p.problems, 0, "{:?}", p.checks);
+    assert_eq!(state_of(&p, "The version players have checks out"), "warn");
+    assert_eq!(w.written(&d, None).version, "6");
+
+    // changed after the key signed it: it does not verify, so it blocks
+    let p = w.preview(&pack_draft(&changed, &[&new])).unwrap();
+    assert_eq!(state_of(&p, "The version players have checks out"), "bad");
+    // a key someone else's list revoked blocks
+    let theirs = Keys::new(&w.t.0.join("theirs"), Box::new(MemoryStore::default()));
+    let r = theirs.create("riverbank").unwrap();
+    let m = mistel_core::pack::Manifest {
+        name: "Fav".into(),
+        id: Some("example.org/packs/favourites".into()),
+        file_version: Some("3".into()),
+        ..Default::default()
+    };
+    let foreign = w.t.put(
+        "packs/theirs.mncp",
+        mistel_core::pack::make_pack(
+            &[("lumen.mncf".into(), lumen.into_bytes())],
+            &m,
+            &[theirs.signing_secret(&r.key_id).unwrap().1],
+        )
+        .unwrap(),
+    );
+    let mut trust = w.trust();
+    trust.revoke(&r.key_id);
+    let cx = Context {
+        keys: &w.list,
+        trust: Some(&trust),
+        dump_folders: &w.dumps,
+        state: &w.state,
+    };
+    let p = preview(&pack_draft(&foreign, &[&new]), &cx).unwrap();
+    assert_eq!(state_of(&p, "The version players have checks out"), "bad");
+}
+
+#[test]
+fn review2_a_pack_holds_each_file_id_once() {
+    let mut w = World::new("sameid");
+    let mine = w.key("Mine");
+    let lumen = file(
+        "id = \"example.org/lumen\"\n",
+        &[("money", "Money", AT_OFFSET)],
+    );
+    let a = w.t.put("one/lumen.mncf", &lumen);
+    let b = w.t.put("two/lumen-ported.mncf", &lumen);
+    let item = |path: &str, from: &Path| PackItem {
+        path: path.into(),
+        from: Source {
+            path: from.to_path_buf(),
+            in_pack: None,
+        },
+    };
+    let d = Draft {
+        pack: true,
+        name: "P".into(),
+        keys: vec![mine],
+        files: vec![item("a/lumen.mncf", &a), item("b/lumen-ported.mncf", &b)],
+        ..Draft::default()
+    };
+    let p = w.preview(&d).unwrap();
+    assert!(
+        p.checks[0]
+            .detail
+            .iter()
+            .any(|l| l
+                == "a/lumen.mncf and b/lumen-ported.mncf are both example.org/lumen: keep one"),
+        "{:?}",
+        p.checks
+    );
+}
+
+#[test]
+fn review2_capitals_beyond_ascii_make_one_name() {
+    let mut w = World::new("unicodecase");
+    let mine = w.key("Mine");
+    let a =
+        w.t.put("one/a.mncf", file("", &[("money", "Money", AT_OFFSET)]));
+    let b =
+        w.t.put("two/b.mncf", file("", &[("jump", "Jump", AT_OFFSET)]));
+    let item = |path: &str, from: &Path| PackItem {
+        path: path.into(),
+        from: Source {
+            path: from.to_path_buf(),
+            in_pack: None,
+        },
+    };
+    let d = Draft {
+        pack: true,
+        name: "P".into(),
+        keys: vec![mine],
+        files: vec![item("Ä.mncf", &a), item("ä.mncf", &b)],
+        ..Draft::default()
+    };
+    let p = w.preview(&d).unwrap();
+    assert!(
+        p.checks[0]
+            .detail
+            .iter()
+            .any(|l| l.contains("Ä.mncf and ä.mncf differ only in capitals")),
+        "{:?}",
+        p.checks
+    );
+}
