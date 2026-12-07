@@ -1,7 +1,7 @@
 import { commands } from '$lib/commands.svelte';
 import { library } from '$lib/library/store.svelte';
 import { tauriBackend } from '$lib/port/api';
-import { canAccept, canLeave, shownVersion, tabKey, tabTitle, undecided, type Decisions } from '$lib/port/model';
+import { canAccept, canLeave, samePath, shownVersion, tabKey, tabTitle, undecided, type Decisions } from '$lib/port/model';
 import { Ports, type Ask, type Inputs, type PortRun } from '$lib/port/store.svelte';
 import type { PortView, Written } from '$lib/port/types';
 import { inTauri } from '$lib/status.svelte';
@@ -19,7 +19,6 @@ export const setup = new Setup(tauriBackend);
 export type PortTab = Tab<'port'>;
 
 const leaf = (p: string) => p.split(/[\\/]/).pop() || p;
-const samePath = (a: string, b: string) => (/^[a-z]:/i.test(a) ? a.toLowerCase() === b.toLowerCase() : a === b);
 
 function tabOf(key: string): PortTab | undefined {
   return workspace.tabs.find((t) => t.kind === 'port' && t.key === key) as PortTab | undefined;
@@ -132,9 +131,11 @@ export function openAt(path: string, index: number): void {
 /** Fix by hand: the result is written first (the editor works on the file), then the cheat opens in the editor. */
 export async function fixCheat(run: PortRun, index: number): Promise<void> {
   if (run.phase === 'written' && run.written) return openAt(run.written.path, index);
-  if (!run.decide(index, 'fix', false)) return;
-  const w = await writeRun(run);
-  if (w) openAt(w.path, index);
+  const w = await run.fix(index, ask);
+  if (w) {
+    afterWrite(w);
+    openAt(w.path, index);
+  } else if (run.writeError) toasts.show(run.writeError, 'bad');
 }
 
 async function beforeClose(tab: PortTab): Promise<boolean> {

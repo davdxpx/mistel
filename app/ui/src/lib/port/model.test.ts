@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Index } from '../library/types';
 import {
   afterCell, beforeCell, blockers, canAccept, canLeave, fileChoices, fitsAfter, howText, kindOf, kinds, pickFrom, pickTo,
-  placeFacts, placeText, progressShare, progressText, savedName, shown, step, subLine, summary, tabKey, tabTitle, takeList,
+  placeFacts, placeText, progressShare, progressText, samePath, savedName, shown, step, subLine, summary, tabKey, tabTitle, takeList,
   undecided, versionNamed, versionsFor, writeWords, type Version,
 } from './model';
 import type { CheatView, How, PlaceView, PortView } from './types';
@@ -161,6 +161,14 @@ describe('words of a row and the inspector', () => {
     expect(progressShare({ stage: 'read', done: 1, total: 2 })).toBeCloseTo(0.05);
     expect(progressShare({ stage: 'places', done: 30, total: 60 })).toBeCloseTo(0.5);
     expect(progressShare({ stage: 'check', done: 1, total: 1 })).toBe(1);
+  });
+
+  it('compares paths as the system does, whatever the slashes', () => {
+    expect(samePath('C:\\cheats\\Lumen.mncf', 'c:/cheats/lumen.mncf')).toBe(true);
+    expect(samePath('C:/cheats/', 'C:\\cheats')).toBe(true);
+    expect(samePath('\\\\server\\share\\A.mncf', '//server/share/a.mncf')).toBe(true);
+    expect(samePath('/srv/cheats/Lumen.mncf', '/srv/cheats/lumen.mncf')).toBe(false);
+    expect(samePath('/srv/cheats/lumen.mncf', '/srv/cheats/lumen.mncf/')).toBe(true);
   });
 
   it('names tabs and the file saved beside the old one', () => {

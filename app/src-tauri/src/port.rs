@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -21,8 +21,10 @@ use mncf::{Choices, MncfFile, Table, Value};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
-/// The largest main module file a port reads: an NSO a little larger than the largest image the reader takes.
-pub const MAX_MAIN: u64 = mncf::module::MAX_IMAGE as u64 + 0x1000;
+/// The largest main module file a port reads. The main of a Switch game is tens of megabytes; a port holds two.
+pub const MAX_MAIN: u64 = 256 << 20;
+/// The largest image an NSO main may unpack to, read from its header before anything is unpacked.
+pub const MAX_UNPACKED: u64 = 512 << 20;
 
 /// A cheat file on its own, or one file in a pack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,15 +209,33 @@ pub fn main_facts(p: &Path) -> Result<MainFacts> {
     })
 }
 
-/// Reads and unpacks a main module of at most `limit` bytes.
-pub fn read_main_within(p: &Path, limit: u64) -> Result<CodeModule> {
+/// The size an NSO's header says its image unpacks to: the end of its data segment and the zeroed memory after it.
+fn unpacked_size(data: &[u8]) -> Option<u64> {
+    if data.len() < 0x40 || !data.starts_with(b"NSO0") {
+        return None;
+    }
+    let u32_at =
+        |at: usize| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as u64;
+    // the data segment's place in memory and size, then the size of the zeroed memory after it
+    Some(u32_at(0x34) + u32_at(0x38) + u32_at(0x3C))
+}
+
+/// Reads and unpacks a main module of at most `limit` bytes that unpacks to at most `unpacked` bytes.
+pub fn read_main_within(p: &Path, limit: u64, unpacked: u64) -> Result<CodeModule> {
     let path = main_path(p);
     let data = limited(&path, limit)?;
+    if let Some(size) = unpacked_size(&data).filter(|&s| s > unpacked) {
+        return Err(Error::Module(format!(
+            "{}: unpacks to {} bytes, more than a main module of a game",
+            path.display(),
+            size
+        )));
+    }
     module_from_bytes(&data).map_err(|e| Error::Module(format!("{}: {}", path.display(), e.0)))
 }
 
 pub fn read_main(p: &Path) -> Result<CodeModule> {
-    read_main_within(p, MAX_MAIN)
+    read_main_within(p, MAX_MAIN, MAX_UNPACKED)
 }
 
 /// What the window asks a port to do.
@@ -235,6 +255,9 @@ pub struct RunRequest {
     /// The version players see for the new build, such as 1.1.0; it names the new build in the file.
     #[serde(default)]
     pub version: Option<String>,
+    /// The window's count of runs of this name, sent back with each progress event.
+    #[serde(default)]
+    pub attempt: u64,
 }
 
 /// One side of the port.
@@ -341,23 +364,27 @@ pub struct PortView {
     pub total: usize,
 }
 
-/// A finished port, kept for writing.
+/// A finished port, kept for writing: the file (at most `MAX_FILE` bytes twice) and where the new main is. The main
+/// itself is read again for the check before writing, so a tab left open holds no module.
 pub struct Finished {
     pub source: Source,
     /// The cheat file as the port read it.
     pub data: Vec<u8>,
     /// The file with every cheat ported.
     pub text: String,
-    pub new: Arc<CodeModule>,
+    /// The new main module file and its build ID.
+    pub new_main: PathBuf,
+    pub new_id: String,
     pub new_key: String,
     pub version: String,
 }
 
-/// Without the bytes: a main module is megabytes long.
+/// Without the texts: they are up to megabytes long.
 impl std::fmt::Debug for Finished {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Finished")
             .field("source", &self.source)
+            .field("new_main", &self.new_main)
             .field("new_key", &self.new_key)
             .finish_non_exhaustive()
     }
@@ -765,7 +792,8 @@ pub fn run(
         source: req.source.clone(),
         data,
         text: p.text,
-        new,
+        new_main: new_path,
+        new_id: view.new.build_id.clone(),
         version: view.new.version.clone(),
         new_key: p.new_key,
     };
@@ -894,15 +922,94 @@ fn write_staged(dest: &Path, data: &[u8], replace: bool) -> Result<()> {
     staged
 }
 
+/// Whether bytes start like a ZIP file, which a pack is whatever its name.
+fn is_zip(head: &[u8]) -> bool {
+    matches!(
+        head,
+        [b'P', b'K', 3, 4, ..] | [b'P', b'K', 5, 6, ..] | [b'P', b'K', 7, 8, ..]
+    )
+}
+
+/// Refuses a target Mistel must not write: a pack by its name or by its bytes, the pack the file came from, a
+/// folder, and names that Windows reads as another file (a trailing dot or space, a stream after `:`, `\\?\` paths)
+/// or that climb out of their folder.
+fn check_target(fin: &Finished, to: &Path) -> Result<()> {
+    let refuse = |why: &str| Err(Error::Value(format!("{}: {}", to.display(), why)));
+    let text = to.to_string_lossy();
+    let device = [r"\\?\", r"\\.\", "//?/", "//./"];
+    if device.iter().any(|d| text.starts_with(d)) {
+        return refuse("a device path is not a place Mistel writes to");
+    }
+    let mut parts = to.components().peekable();
+    // a drive or share and the root first, on Windows; a `:` anywhere after them names a stream
+    while matches!(
+        parts.peek(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    ) {
+        parts.next();
+    }
+    for part in parts {
+        match part {
+            Component::Normal(n) if n.to_string_lossy().contains(':') => {
+                return refuse("a name with a `:` is not a plain file name");
+            }
+            Component::ParentDir => {
+                return refuse("a path with `..` is not a place Mistel writes to")
+            }
+            _ => {}
+        }
+    }
+    let name = to
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if name.is_empty() || name.ends_with(['.', ' ']) {
+        return refuse("a file name that ends in a dot or a space is another file on Windows");
+    }
+    if is_pack(to) {
+        return refuse("Mistel never writes into a pack: save the ported file beside it");
+    }
+    if to.is_dir() {
+        return refuse("this is a folder");
+    }
+    if let Ok(mut f) = std::fs::File::open(to) {
+        let mut head = [0u8; 4];
+        let n = f.read(&mut head).map_err(|e| io_error(to, &e))?;
+        if is_zip(&head[..n]) {
+            return refuse("this is a pack (a ZIP file): Mistel never writes into a pack");
+        }
+        if fin.source.in_pack.is_some() {
+            let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y);
+            if same(to, &fin.source.path) {
+                return refuse("this is the pack the file is in: Mistel never writes into a pack");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The text a write puts down, checked before anything is written: within the size a reader takes, a cheat file
+/// that reads, with the new build for the new main.
+pub fn ready(fin: &Finished, text: &str) -> Result<MncfFile> {
+    if text.len() > mncf::MAX_FILE {
+        return Err(Error::Value(format!(
+            "the ported file would have {} bytes, more than a cheat file may ({})",
+            text.len(),
+            mncf::MAX_FILE
+        )));
+    }
+    let f = mncf::load(text.as_bytes(), None)?;
+    if core_port::build_key(&f, &fin.new_id).as_deref() != Some(fin.new_key.as_str()) {
+        return Err(Error::Port(format!(
+            "the ported file has no build {} for the new main",
+            fin.new_key
+        )));
+    }
+    Ok(f)
+}
+
 pub fn write(fin: &Finished, req: &WriteRequest) -> Result<Written> {
-    if is_pack(&req.to) || (fin.source.in_pack.is_some() && req.to == fin.source.path) {
-        return Err(Error::Value(
-            "Mistel never writes into a pack: save the ported file beside it".into(),
-        ));
-    }
-    if req.to.is_dir() {
-        return Err(Error::Value(format!("{} is a folder", req.to.display())));
-    }
+    check_target(fin, &req.to)?;
     if !req.replace && req.to.exists() {
         return Err(Error::Value(format!(
             "{} is there already",
@@ -917,9 +1024,23 @@ pub fn write(fin: &Finished, req: &WriteRequest) -> Result<Written> {
             fin.source.name()
         )));
     }
+    // everything is checked before the file is written: the text, and against the new main as the port read it
     let text = merged(fin, &req.take)?;
+    let f = ready(fin, &text)?;
+    let new = read_main(&fin.new_main)?;
+    if new.short_id().as_deref() != Some(fin.new_id.as_str()) {
+        return Err(Error::Port(format!(
+            "{} changed since the port read it: run the port again",
+            fin.new_main.display()
+        )));
+    }
+    let ev = mncf::evaluate(
+        &f,
+        &runtime(&f, &[("main".into(), &new)]),
+        &Choices::default(),
+    );
     write_staged(&req.to, text.as_bytes(), req.replace)?;
-    // the check after writing: the bytes on disk, read as a cheat file, against the new build's code
+    // and after it: the bytes on disk are the ones written
     let back = limited(&req.to, mncf::MAX_FILE as u64)?;
     if back != text.as_bytes() {
         return Err(Error::Io(format!(
@@ -927,21 +1048,6 @@ pub fn write(fin: &Finished, req: &WriteRequest) -> Result<Written> {
             req.to.display()
         )));
     }
-    let f = mncf::load(&back, None)?;
-    if core_port::build_key(&f, &fin.new.short_id().unwrap_or_default()).as_deref()
-        != Some(fin.new_key.as_str())
-    {
-        return Err(Error::Port(format!(
-            "{} has no build {} for the new main after writing",
-            req.to.display(),
-            fin.new_key
-        )));
-    }
-    let ev = mncf::evaluate(
-        &f,
-        &runtime(&f, &[("main".into(), &fin.new)]),
-        &Choices::default(),
-    );
     Ok(Written {
         path: req.to.clone(),
         build: fin.new_key.clone(),
@@ -1076,6 +1182,7 @@ impl PortState {
 #[derive(Debug, Clone, Serialize)]
 pub struct PortProgress {
     pub run: String,
+    pub attempt: u64,
     pub stage: &'static str,
     pub done: usize,
     pub total: usize,
@@ -1106,12 +1213,13 @@ pub async fn port_main(path: PathBuf) -> Result<MainFacts> {
 pub async fn port_run(app: AppHandle, state: Ports<'_>, request: RunRequest) -> Result<PortView> {
     let st = state.inner().clone();
     blocking(move || {
-        let run = request.run.clone();
+        let (run, attempt) = (request.run.clone(), request.attempt);
         let progress = move |stage: &'static str, done: usize, total: usize| {
             let _ = app.emit(
                 "port-progress",
                 PortProgress {
                     run: run.clone(),
+                    attempt,
                     stage,
                     done,
                     total,

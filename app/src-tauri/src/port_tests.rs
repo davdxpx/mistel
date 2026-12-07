@@ -224,6 +224,7 @@ fn request(d: &Path, new: &str) -> RunRequest {
         new: d.join(new),
         from: None,
         version: Some("1.1.0".into()),
+        attempt: 0,
     }
 }
 
@@ -573,7 +574,7 @@ fn odd_and_hostile_inputs_are_refused_in_words() {
     assert_eq!(e.kind(), "module");
     assert!(e.to_string().contains("past the end"), "{e}");
     // a main larger than a port reads is refused before it is read
-    assert!(read_main_within(&d.join("new"), 0x100)
+    assert!(read_main_within(&d.join("new"), 0x100, MAX_UNPACKED)
         .unwrap_err()
         .to_string()
         .contains("larger than"));
@@ -845,5 +846,135 @@ fn an_invalid_cheat_shows_no_place_and_a_long_patch_a_short_listing() {
     );
     assert!(long.old_bytes.as_deref().unwrap().ends_with(" ..."));
     assert_eq!(long.old_bytes.as_deref().unwrap().len(), 64 * 3 - 1 + 4);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A port of the made-up file in a pack, done, with the pack's path.
+fn pack_port(d: &Path) -> (Finished, PathBuf, Vec<u8>) {
+    let m = mistel_core::pack::Manifest {
+        name: "Made-up pack".into(),
+        ..Default::default()
+    };
+    let pack = mistel_core::pack::make_pack(&[("port.mncf".into(), file().into_bytes())], &m, &[])
+        .unwrap();
+    let pack_path = d.join("set.mncp");
+    std::fs::write(&pack_path, &pack).unwrap();
+    let src = Source {
+        path: pack_path.clone(),
+        in_pack: Some("port.mncf".into()),
+    };
+    let (_, fin) = run(
+        &RunRequest {
+            source: src,
+            ..request(d, "new")
+        },
+        &quiet,
+        &Cancel::new(),
+    )
+    .unwrap();
+    (fin, pack_path, pack)
+}
+
+#[test]
+fn no_name_trick_writes_over_a_pack() {
+    let d = setup("tricks");
+    let (fin, pack_path, pack) = pack_port(&d);
+    std::fs::write(d.join("set.bin"), &pack).unwrap();
+    let to = |p: PathBuf| WriteRequest {
+        run: "t1".into(),
+        take: vec![true; 5],
+        to: p,
+        replace: true,
+    };
+    let s = pack_path.to_string_lossy().into_owned();
+    let tricks = [
+        PathBuf::from(format!("{s}.")), // Windows drops a trailing dot: the pack
+        PathBuf::from(format!("{s} ")), // and a trailing space
+        PathBuf::from(format!("{s}:$DATA")), // its data stream
+        d.join("out.mncf:hidden"),      // a stream of another file
+        d.join("set.bin"),              // a pack under another name
+        d.join("sub").join("..").join("set.mncp"), // a way round to it
+        PathBuf::from(format!(r"\\?\{s}")), // a device path to it
+        d.join("SET.MNCP"),             // its name in other letters
+    ];
+    for t in tricks {
+        let e = write(&fin, &to(t.clone())).expect_err(&format!("{} was written", t.display()));
+        assert_eq!(e.kind(), "value", "{t:?}: {e}");
+    }
+    assert_eq!(
+        std::fs::read(&pack_path).unwrap(),
+        pack,
+        "the pack is as it was"
+    );
+    assert_eq!(std::fs::read(d.join("set.bin")).unwrap(), pack);
+    // the same path in other letters and slashes is the pack itself on Windows
+    if cfg!(windows) {
+        let other = PathBuf::from(s.to_uppercase().replace('\\', "/"));
+        let e = write(&fin, &to(other)).unwrap_err();
+        assert!(e.to_string().contains("pack"), "{e}");
+    }
+    assert!(
+        write(&fin, &to(d.join("port.mncf"))).is_ok(),
+        "beside the pack is fine"
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_main_too_large_or_unpacking_too_far_is_refused_before_it_is_read() {
+    let d = setup("huge");
+    // a file of more than MAX_MAIN bytes, sparse where the system allows it
+    let big = d.join("big.nso");
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(MAX_MAIN + 1)
+        .unwrap();
+    let e = read_main(&big).unwrap_err();
+    assert!(e.to_string().contains("larger than"), "{e}");
+    // a small NSO whose header claims an image far larger than any game's main
+    let mut claim = new_main();
+    claim[0x3C..0x40].copy_from_slice(&0x3000_0000u32.to_le_bytes());
+    std::fs::write(d.join("claim"), &claim).unwrap();
+    let e = read_main(&d.join("claim")).unwrap_err();
+    assert!(e.to_string().contains("more than a main module"), "{e}");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_write_checks_everything_before_the_file_is_replaced() {
+    let d = setup("before");
+    let (_, fin) = run(&request(&d, "new"), &quiet, &Cancel::new()).unwrap();
+    let src = source(&d).path;
+    let original = std::fs::read(&src).unwrap();
+    // the new dump changed since the port: nothing is written, the file stays as it was
+    std::fs::write(d.join("new/main"), old_main(OTHER_ID)).unwrap();
+    let req = WriteRequest {
+        run: "t1".into(),
+        take: vec![true; 5],
+        to: src.clone(),
+        replace: true,
+    };
+    let e = write(&fin, &req).unwrap_err();
+    assert!(
+        e.to_string().contains("changed since the port read it"),
+        "{e}"
+    );
+    assert_eq!(std::fs::read(&src).unwrap(), original);
+    // a text past the size a reader takes, or one that does not read, never reaches the disk
+    assert!(ready(&fin, &"#".repeat(mncf::MAX_FILE + 1))
+        .unwrap_err()
+        .to_string()
+        .contains("more than a cheat file"));
+    assert_eq!(
+        ready(&fin, "format = \"mncf/1\"\n[game\n")
+            .unwrap_err()
+            .kind(),
+        "mncf"
+    );
+    assert!(ready(&fin, &file())
+        .unwrap_err()
+        .to_string()
+        .contains("no build 1.1.0"));
+    assert!(ready(&fin, &fin.text).is_ok());
     std::fs::remove_dir_all(&d).unwrap();
 }

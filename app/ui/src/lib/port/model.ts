@@ -365,6 +365,15 @@ export function blockers(s: Setup): string[] {
   return out;
 }
 
+/** A path as two places compare it: one kind of slash, no slash at the end, and on Windows (a drive or a share) no
+ * case. */
+export function pathKey(p: string): string {
+  const n = p.replace(/\\/g, '/').replace(/\/+$/, '');
+  return /^[a-z]:\//i.test(n) || n.startsWith('//') ? n.toLowerCase() : n;
+}
+
+export const samePath = (a: string, b: string): boolean => pathKey(a) === pathKey(b);
+
 /** The tab of a port: one per file and version it goes to. */
 export function tabKey(path: string, inPack: string | null, to: string): string {
   return `${inPack ? `${path}|${inPack}` : path} to ${to}`;

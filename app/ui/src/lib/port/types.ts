@@ -36,6 +36,8 @@ export interface RunRequest {
   new: string;
   from: string | null;
   version: string | null;
+  /** The window's count of runs of this name; each progress event carries it back. */
+  attempt: number;
 }
 
 export interface Side {
@@ -135,6 +137,7 @@ export type Stage = 'read' | 'places' | 'check';
 
 export interface PortProgress {
   run: string;
+  attempt: number;
   stage: Stage;
   done: number;
   total: number;

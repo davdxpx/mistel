@@ -84,12 +84,13 @@ export class PortRun {
 
   /** Runs the port. A run of a file that changed starts again from the file as it is. */
   async start(inputs: Inputs): Promise<void> {
-    if (this.busy) return;
+    // a run never starts under a write that is asking where or writing
+    if (this.busy || this.#writing) return;
     const seq = ++this.#seq;
     this.inputs = inputs;
     Object.assign(this, { phase: 'running', progress: null, error: null, writeError: null, written: null });
     try {
-      const v = await this.#api.run({ run: this.run, ...inputs });
+      const v = await this.#api.run({ run: this.run, ...inputs, attempt: seq });
       if (seq !== this.#seq) return;
       // decisions for cheats the file no longer has are dropped
       const ids = new Set(v.cheats.map((c) => c.id));
@@ -119,7 +120,9 @@ export class PortRun {
   }
 
   hear(p: PortProgress): void {
-    if (p.run === this.run && (this.phase === 'running' || this.phase === 'stopping')) this.progress = p;
+    // a late event of a run that was stopped belongs to that run, not to the one after it
+    if (p.run !== this.run || p.attempt !== this.#seq) return;
+    if (this.phase === 'running' || this.phase === 'stopping') this.progress = p;
   }
 
   /** Sets a cheat's decision, where it means something for that cheat, and moves on to the next one. */
@@ -182,6 +185,8 @@ export class PortRun {
         this.writeError = why;
         return null;
       }
+      // the questions took a while: write only what is still the result in front
+      if (this.phase !== 'done' || this.view !== v) return null;
       this.phase = 'writing';
       const w = await this.#api.write({ run: this.run, take: takeList(v, this.decisions), to, replace });
       this.written = w;
@@ -194,6 +199,22 @@ export class PortRun {
     } finally {
       this.#writing = false;
     }
+  }
+
+  /** Fix by hand: the cheat is written with what the port found, then fixed in the editor. A write that does not
+   * happen (a question cancelled, a failure) leaves the decision as it was. */
+  async fix(index: number, ask: Ask): Promise<Written | null> {
+    const c = this.view?.cheats[index];
+    if (!c) return null;
+    const before = this.decisions[c.id];
+    if (!this.decide(index, 'fix', false)) return null;
+    const w = await this.write(ask);
+    if (!w) {
+      if (before) this.decisions[c.id] = before;
+      else delete this.decisions[c.id];
+      this.#saved($state.snapshot(this.decisions));
+    }
+    return w;
   }
 
   /** Lets go of the result on the Rust side; a run going on stops. */

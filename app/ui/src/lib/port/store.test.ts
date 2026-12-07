@@ -88,14 +88,14 @@ describe('a port run', () => {
     await Promise.resolve();
     const p = r.start(INPUTS);
     expect(r.phase).toBe('running');
-    f.hear({ run: 't', stage: 'places', done: 2, total: 4 });
-    f.hear({ run: 'other', stage: 'places', done: 9, total: 9 });
-    expect(r.progress).toEqual({ run: 't', stage: 'places', done: 2, total: 4 });
+    f.hear({ run: 't', attempt: 1, stage: 'places', done: 2, total: 4 });
+    f.hear({ run: 'other', attempt: 1, stage: 'places', done: 9, total: 9 });
+    expect(r.progress).toEqual({ run: 't', attempt: 1, stage: 'places', done: 2, total: 4 });
     f.finish(view());
     await p;
     expect(r.phase).toBe('done');
     expect(r.sel).toBe(1);
-    expect(f.runs[0]).toEqual({ run: 't', ...INPUTS });
+    expect(f.runs[0]).toEqual({ run: 't', ...INPUTS, attempt: 1 });
   });
 
   it('stops: the run ends as stopped, nothing is written', async () => {
@@ -108,6 +108,19 @@ describe('a port run', () => {
     expect(f.stops).toEqual(['t']);
     expect(f.writes).toEqual([]);
     expect(await r.write(asking())).toBeNull();
+  });
+
+  it('a late progress event of a stopped run does not move the next one', async () => {
+    const f = fake();
+    const r = new PortRun('t', f.api);
+    const first = r.start(INPUTS);
+    await r.stop();
+    await first;
+    void r.start(INPUTS);
+    r.hear({ run: 't', attempt: 1, stage: 'places', done: 3, total: 4 });
+    expect(r.progress).toBeNull();
+    r.hear({ run: 't', attempt: 2, stage: 'read', done: 1, total: 2 });
+    expect(r.progress?.attempt).toBe(2);
   });
 
   it('a run that fails says why', async () => {
@@ -222,6 +235,32 @@ describe('writing', () => {
     answer('replace');
     await first;
     expect(f.writes).toHaveLength(1);
+  });
+
+  it('no run starts while a write asks where to write', async () => {
+    const f = fake();
+    const r = new PortRun('t', f.api);
+    await done(f, r);
+    let answer: (a: 'replace') => void = () => {};
+    const writing = r.write(asking({ replace: () => new Promise((res) => (answer = res)) }));
+    await r.start(INPUTS);
+    expect(f.runs).toHaveLength(1);
+    answer('replace');
+    expect(await writing).not.toBeNull();
+    expect(r.phase).toBe('written');
+  });
+
+  it('a fix that is not written leaves the decision as it was', async () => {
+    const f = fake();
+    const r = new PortRun('t', f.api, { c1: 'leave' });
+    await done(f, r);
+    expect(await r.fix(1, asking({ replace: async () => 'cancel' }))).toBeNull();
+    expect(r.decisions).toEqual({ c1: 'leave' });
+    expect(await r.fix(0, asking({ replace: async () => 'cancel' }))).toBeNull();
+    expect(r.decisions).toEqual({ c1: 'leave' });
+    const w = await r.fix(0, asking());
+    expect(w).not.toBeNull();
+    expect(r.decisions.c0).toBe('fix');
   });
 
   it('fix takes what the port found, also for a cheat that needs a hand', async () => {
