@@ -591,7 +591,7 @@ fn key_note(prev: Option<(&[String], Option<&str>)>, keys: &[&KeyInfo], version:
 }
 
 /// What a runtime's update check said, as the checks of the screen. `prev` is the signature of the version players have,
-/// `keys` the keys picked, `revoked` the player's own revoked keys that alone made it `revoked` ([`own_revoked`]).
+/// `keys` the keys picked, `revoked` what [`own_revoked`] found for it.
 fn version_checks(
     reason: &str,
     version: &str,
@@ -599,11 +599,11 @@ fn version_checks(
     prev_id: Option<&str>,
     prev: &SignatureResult,
     keys: &[&KeyInfo],
-    revoked: &[&KeyInfo],
+    revoked: &OwnRevoked,
 ) -> Vec<CheckRow> {
     let pv = v(prev_version);
     let prev_signed = prev.result != "unsigned";
-    let live = live_kids(&prev.key_ids, revoked);
+    let live = live_kids(&prev.key_ids, &revoked.keys);
     let signed_ok = keys.iter().any(|k| live.contains(&k.key_id));
     let mut out = vec![if reason == "update:version" {
         row(
@@ -628,24 +628,36 @@ fn version_checks(
         )
     } else if signed_ok {
         row(format!("Signed by a key of {pv}"), "ok", vec![])
-    } else if !revoked.is_empty() && !keys.is_empty() {
-        // a revoked key signs nothing: runtimes that hold the version before take this one only when added by hand
-        row(
-            format!("Signed by a key of {pv}"),
-            "warn",
-            vec![format!(
-                "{pv} is signed by your revoked {}: runtimes that hold it take v{version} only when players add it by hand",
-                key_words(revoked)
-            )],
-        )
-    } else if !revoked.is_empty() {
+    } else if !revoked.keys.is_empty() && !keys.is_empty() {
+        // a revoked key signs nothing: runtimes that hold the version before take this one only when added by hand,
+        // unless a current key of the player's signed it too and signs this one
+        let mut detail = vec![format!(
+            "{pv} is signed by your revoked {}: runtimes that hold it take v{version} only when players add it by hand",
+            key_words(&revoked.keys)
+        )];
+        if !revoked.current.is_empty() {
+            detail.push(format!(
+                "Sign with {} too, so players keep getting it automatically",
+                names(&revoked.current)
+            ));
+        }
+        row(format!("Signed by a key of {pv}"), "warn", detail)
+    } else if !revoked.keys.is_empty() {
         row(
             "Signed with a current key",
             "bad",
-            vec![format!(
-                "{pv} is signed by your revoked {}: sign v{version} with a current key",
-                key_words(revoked)
-            )],
+            vec![if revoked.current.is_empty() {
+                format!(
+                    "{pv} is signed by your revoked {}: sign v{version} with a current key",
+                    key_words(&revoked.keys)
+                )
+            } else {
+                format!(
+                    "{pv} is signed by your revoked {}: sign v{version} with {}, so players keep getting it automatically",
+                    key_words(&revoked.keys),
+                    names(&revoked.current)
+                )
+            }],
         )
     } else {
         row(
@@ -843,10 +855,8 @@ fn plan_file(d: &Draft, cx: &Context) -> Result<FilePlan> {
         None => None,
     };
     let revoked = match (&previous, &prev_bytes) {
-        (Some(p), Some(b)) => own_revoked(cx, &p.signature, |t| {
-            mncf::load(b, Some(t)).is_ok_and(|f| f.signature.result == "verified")
-        }),
-        _ => vec![],
+        (Some(p), Some(b)) => file_revoked(cx, p, b),
+        _ => OwnRevoked::default(),
     };
     let keys = chosen(cx, &d.keys)?;
     let mut checks = Vec::new();
@@ -856,7 +866,7 @@ fn plan_file(d: &Draft, cx: &Context) -> Result<FilePlan> {
             "The version players have checks out",
             v(p.file_version.as_deref()),
             &p.signature.result,
-            &revoked,
+            &revoked.keys,
         ));
     }
     let (id, url) = id_and_url(d, current.id.is_some(), &mut checks);
@@ -1047,7 +1057,7 @@ fn plan_file(d: &Draft, cx: &Context) -> Result<FilePlan> {
         .filter(|c| !e.added.contains(&c.id) && !e.renamed.iter().any(|(_, b)| *b == c.id))
         .filter(|c| prev_ids.as_ref().is_none_or(|p| p.contains(&c.id)))
         .collect();
-    let live = live_kids(&prev_kids, &revoked);
+    let live = live_kids(&prev_kids, &revoked.keys);
     let key_note = key_note(
         previous
             .as_ref()
@@ -1076,7 +1086,7 @@ fn plan_file(d: &Draft, cx: &Context) -> Result<FilePlan> {
         made,
         previous,
         version,
-        by_hand: !revoked.is_empty(),
+        by_hand: !revoked.keys.is_empty(),
     })
 }
 
@@ -1099,18 +1109,20 @@ fn path_ok(p: &str) -> bool {
         && last.to_ascii_lowercase().ends_with(".mncf")
 }
 
-/// A pack read for a release, its signature checked against the player's keys and the authors they trust.
-fn read_trusted_pack(path: &Path, trust: Option<&TrustList>) -> Result<Pack> {
+/// The bytes of a pack read for a release.
+fn read_pack_bytes(path: &Path) -> Result<Vec<u8>> {
     if !path
         .extension()
         .is_some_and(|x| x.eq_ignore_ascii_case("mncp"))
     {
         return Err(Error::Value(format!("{} is not a pack", path.display())));
     }
-    Ok(read_pack(
-        &read_limited(path, mncf::pack::MAX_TOTAL)?,
-        trust,
-    )?)
+    read_limited(path, mncf::pack::MAX_TOTAL)
+}
+
+/// A pack read for a release, its signature checked against the player's keys and the authors they trust.
+fn read_trusted_pack(path: &Path, trust: Option<&TrustList>) -> Result<Pack> {
+    Ok(read_pack(&read_pack_bytes(path)?, trust)?)
 }
 
 /// A new version of a pack never replaces a newer or the same version on disk, nor one with another id.
@@ -1175,32 +1187,57 @@ fn key_words(keys: &[&KeyInfo]) -> String {
     )
 }
 
-/// The player's own revoked keys that alone make a version `revoked`: with them trusted again it verifies. The player
-/// revoked them, so the player may still make a new version of it, signed with a current key, after checking what it
-/// holds. Empty where a key of someone else is revoked, or the version does not verify.
+/// What [`own_revoked`] found: the player's own revoked keys that alone make a version `revoked`, and the player's
+/// current keys that signed it too. Empty `keys`: not the case.
+#[derive(Default)]
+struct OwnRevoked<'a> {
+    keys: Vec<&'a KeyInfo>,
+    current: Vec<&'a KeyInfo>,
+}
+
+/// The player's own revoked keys that alone make a version `revoked`: with them trusted again it verifies with their
+/// public keys of `keys.toml`. The player revoked them, so the player may still make a new version of it, signed with a
+/// current key, after checking what it holds. Empty where a key of someone else is revoked, or the version does not
+/// verify. `check` gives the version's signature against a trust list, from the bytes already read.
 fn own_revoked<'a>(
     cx: &Context<'a>,
     sig: &SignatureResult,
-    verifies: impl FnOnce(&TrustList) -> bool,
-) -> Vec<&'a KeyInfo> {
+    check: impl FnOnce(&TrustList) -> Option<SignatureResult>,
+) -> OwnRevoked<'a> {
     let mine: Vec<&KeyInfo> = cx
         .keys
         .iter()
         .filter(|k| k.state == "revoked" && sig.key_ids.contains(&k.key_id))
         .collect();
     if sig.result != "revoked" || mine.is_empty() {
-        return vec![];
+        return OwnRevoked::default();
     }
     let mut lifted = cx.trust.cloned().unwrap_or_default();
+    let mut publics = Vec::new();
     for k in &mine {
-        let Ok(key) = public(k) else { return vec![] };
+        let Ok(key) = public(k) else {
+            return OwnRevoked::default();
+        };
         lifted.revoked.remove(&k.key_id);
         lifted.trust(&k.name, key);
+        publics.push((k.key_id.clone(), key));
     }
-    if verifies(&lifted) {
-        mine
-    } else {
-        vec![]
+    // each line verified with the player's own key, never with another trusted key that shares its 64-bit id
+    let ok = check(&lifted)
+        .is_some_and(|s| s.result == "verified" && publics.iter().all(|p| s.verified.contains(p)));
+    if !ok {
+        return OwnRevoked::default();
+    }
+    let current = cx
+        .keys
+        .iter()
+        .filter(|k| {
+            (k.state == "active" || k.state == "handing-over") && sig.key_ids.contains(&k.key_id)
+        })
+        .collect();
+    OwnRevoked {
+        keys: mine,
+        current,
     }
 }
 
@@ -1222,59 +1259,77 @@ fn whole_check(label: &str, what: String, result: &str, revoked: &[&KeyInfo]) ->
     })
 }
 
-/// [`own_revoked`] for a pack on disk.
-fn pack_revoked<'a>(cx: &Context<'a>, p: &Pack, path: &Path) -> Vec<&'a KeyInfo> {
+/// [`own_revoked`] for a pack, from the bytes it was read from.
+fn pack_revoked<'a>(cx: &Context<'a>, p: &Pack, bytes: &[u8]) -> OwnRevoked<'a> {
     own_revoked(cx, &p.signature, |t| {
-        read_trusted_pack(path, Some(t)).is_ok_and(|x| x.signature.result == "verified")
+        read_pack(bytes, Some(t)).ok().map(|x| x.signature)
+    })
+}
+
+/// [`own_revoked`] for a cheat file, from its bytes.
+fn file_revoked<'a>(cx: &Context<'a>, f: &MncfFile, bytes: &[u8]) -> OwnRevoked<'a> {
+    own_revoked(cx, &f.signature, |t| {
+        mncf::load(bytes, Some(t)).ok().map(|x| x.signature)
     })
 }
 
 fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
     let mut packs = Packs::default();
     // the pack a new version replaces: its version, id and address are where the new one starts
-    let on_disk: Option<Pack> = match &d.path {
-        Some(p) => Some(read_trusted_pack(p, cx.trust)?),
+    let disk_bytes = d.path.as_deref().map(read_pack_bytes).transpose()?;
+    let on_disk: Option<Pack> = match &disk_bytes {
+        Some(b) => Some(read_pack(b, cx.trust)?),
         None => None,
     };
-    let previous: Option<Pack> = match &d.previous {
+    let prev_bytes = match &d.previous {
         Some(s) if s.in_pack.is_some() => {
             return Err(Error::Value(
                 "the version players have of a pack is a pack".into(),
             ))
         }
-        Some(s) => Some(read_trusted_pack(&s.path, cx.trust)?),
-        None => on_disk.clone(),
+        Some(s) if Some(&s.path) != d.path.as_ref() => Some(read_pack_bytes(&s.path)?),
+        _ => disk_bytes.clone(),
     };
+    let previous: Option<Pack> = match &prev_bytes {
+        Some(b) if d.previous.is_some() => Some(read_pack(b, cx.trust)?),
+        _ => on_disk.clone(),
+    };
+    // what is checked here is what the files come from: never a second read of the file
+    for (path, p) in [
+        (d.path.as_ref(), &on_disk),
+        (d.previous.as_ref().map(|s| &s.path), &previous),
+    ] {
+        if let (Some(path), Some(p)) = (path, p) {
+            packs.0.insert(path.clone(), p.clone());
+        }
+    }
     let keys = chosen(cx, &d.keys)?;
     let mut checks = Vec::new();
     let mut notes = Vec::new();
     let had_id = previous.as_ref().is_some_and(|p| p.id.is_some());
     let (id, url) = id_and_url(d, had_id, &mut checks);
-    let prev_path = d
-        .previous
-        .as_ref()
-        .map(|s| s.path.as_path())
-        .or(d.path.as_deref());
-    let revoked = match (&previous, prev_path) {
-        (Some(p), Some(path)) => pack_revoked(cx, p, path),
-        _ => vec![],
+    let revoked = match (&previous, &prev_bytes) {
+        (Some(p), Some(b)) => pack_revoked(cx, p, b),
+        _ => OwnRevoked::default(),
     };
     if let Some(p) = &previous {
         checks.extend(whole_check(
             "The version players have checks out",
             v(p.file_version.as_deref()),
             &p.signature.result,
-            &revoked,
+            &revoked.keys,
         ));
     }
     // the pack on disk gives the bytes of the files it keeps: it must check out too where an older copy is picked
-    if let (Some(p), Some(path), Some(_)) = (&on_disk, d.path.as_deref(), &d.previous) {
-        checks.extend(whole_check(
-            "The pack it replaces checks out",
-            file_name(path),
-            &p.signature.result,
-            &pack_revoked(cx, p, path),
-        ));
+    if let (Some(p), Some(b), Some(path)) = (&on_disk, &disk_bytes, d.path.as_deref()) {
+        if d.previous.as_ref().is_some_and(|s| s.path != path) {
+            checks.extend(whole_check(
+                "The pack it replaces checks out",
+                file_name(path),
+                &p.signature.result,
+                &pack_revoked(cx, p, b).keys,
+            ));
+        }
     }
     let name = d.name.trim().to_string();
     if name.is_empty() {
@@ -1288,6 +1343,8 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut loaded: Vec<(String, MncfFile)> = Vec::new();
     let mut errors = Vec::new();
+    // each file's own signature, as for the version players have: signing it into the pack vouches for it
+    let (mut sig_bad, mut sig_warn) = (Vec::new(), Vec::new());
     for it in &d.files {
         if !path_ok(&it.path) {
             errors.push(format!("{:?} cannot be a file's path in a pack", it.path));
@@ -1316,6 +1373,14 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
                         .as_ref()
                         .map(|p| format!("{}: {}: {}", it.path, c.id, p))
                 }));
+                let own = file_revoked(cx, &f, &b);
+                if let Some(r) = whole_check("", it.path.clone(), &f.signature.result, &own.keys) {
+                    if r.state == "bad" {
+                        sig_bad.extend(r.detail);
+                    } else {
+                        sig_warn.extend(r.detail);
+                    }
+                }
                 // runtimes tell a file's versions apart by its id: a pack holds each id once
                 if let Some((other, _)) =
                     loaded.iter().find(|(_, x)| x.id.is_some() && x.id == f.id)
@@ -1332,6 +1397,11 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
             }
             Err(e) => errors.push(format!("{}: {}", it.path, e)),
         }
+    }
+    if !sig_bad.is_empty() || !sig_warn.is_empty() {
+        let state = if sig_bad.is_empty() { "warn" } else { "bad" };
+        sig_bad.extend(sig_warn);
+        checks.push(row("Every file's signature checks out", state, sig_bad));
     }
     if d.files.is_empty() {
         checks.push(row(
@@ -1440,7 +1510,7 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
             files,
             previous,
             request,
-            by_hand: !revoked.is_empty(),
+            by_hand: !revoked.keys.is_empty(),
         });
     }
     let (data, version) = pack_bytes(&files, previous.as_ref(), &request, &[])?;
@@ -1602,7 +1672,7 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
     preview.kept = kept;
     preview.id = new.id.clone();
     preview.url = new.update.as_ref().map(|u| u.url.clone());
-    let live = live_kids(&prev_kids, &revoked);
+    let live = live_kids(&prev_kids, &revoked.keys);
     preview.key_note = key_note(
         previous
             .as_ref()
@@ -1615,7 +1685,7 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
         files,
         previous,
         request,
-        by_hand: !revoked.is_empty(),
+        by_hand: !revoked.keys.is_empty(),
     })
 }
 
@@ -1922,9 +1992,6 @@ fn update_pack(
     Ok(version)
 }
 
-/// Makes, signs and writes the release: over the file it was made from and, with `folder`, a copy there (a new pack
-/// only goes into the folder). A file in the folder is replaced only with `replace`; without it the write stops before
-/// anything is written or any secret is read, and says what is there.
 /// Whether a runtime's update check lets the release stand: it passes, the version before had no id (runtimes take the
 /// new one as a new file), or only the signer differs where the player's own revoked key signed the version before
 /// (the screen said players add it by hand).
@@ -1932,6 +1999,9 @@ fn taken(reason: &str, no_id: bool, by_hand: bool) -> bool {
     reason.is_empty() || no_id || (by_hand && reason == "update:signer")
 }
 
+/// Makes, signs and writes the release: over the file it was made from and, with `folder`, a copy there (a new pack
+/// only goes into the folder). A file in the folder is replaced only with `replace`; without it the write stops before
+/// anything is written or any secret is read, and says what is there.
 pub fn write(
     d: &Draft,
     cx: &Context,

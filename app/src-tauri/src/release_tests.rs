@@ -1486,3 +1486,281 @@ fn review2_capitals_beyond_ascii_make_one_name() {
         p.checks
     );
 }
+
+/// A cheat file with its own id, signed with `seeds`.
+fn signed_file(id: &str, seeds: &[Seed]) -> String {
+    let text = file(
+        &format!("id = \"example.org/{id}\"\n"),
+        &[("money", "Money", AT_OFFSET)],
+    );
+    String::from_utf8(rel::sign(&text, seeds)).unwrap()
+}
+
+#[test]
+fn review3_a_pack_that_is_its_own_version_players_have_gets_one_row() {
+    let mut w = World::new("onerow");
+    let mine = w.key("Mine");
+    let lumen = file(
+        "id = \"example.org/lumen\"\n",
+        &[("money", "Money", AT_OFFSET)],
+    );
+    let disk = pack_of(
+        &w,
+        "packs/fav.mncp",
+        "Fav",
+        &[("lumen.mncf", lumen)],
+        "3",
+        &[&mine],
+    );
+    let mut items = mistel_core::pack::entries(&std::fs::read(&disk).unwrap()).unwrap();
+    items[0].1 = String::from_utf8(items[0].1.clone())
+        .unwrap()
+        .replace("name = \"Fav\"", "name = \"Fav now\"")
+        .into_bytes();
+    std::fs::write(&disk, mistel_core::pack::zip(&items)).unwrap();
+    // as the screen sends it: the pack opened is the version players have
+    let mut d = pack_draft(&disk, &[&mine]);
+    d.previous = Some(Source {
+        path: disk.clone(),
+        in_pack: None,
+    });
+    let p = w.preview(&d).unwrap();
+    let rows: Vec<&str> = p
+        .checks
+        .iter()
+        .filter(|c| c.label.ends_with("checks out"))
+        .map(|c| c.label.as_str())
+        .collect();
+    assert_eq!(rows, ["The version players have checks out"]);
+}
+
+#[test]
+fn review3_another_trusted_key_with_the_same_id_never_stands_for_ones_own() {
+    let mut w = World::new("sameid64");
+    let mine = w.key("Mine");
+    let theirs = Keys::new(&w.t.0.join("theirs"), Box::new(MemoryStore::default()));
+    let r = theirs.create("riverbank").unwrap();
+    let lumen = file(
+        "id = \"example.org/lumen\"\n",
+        &[("money", "Money", AT_OFFSET)],
+    );
+    let m = mistel_core::pack::Manifest {
+        name: "Fav".into(),
+        id: Some("example.org/packs/favourites".into()),
+        file_version: Some("3".into()),
+        ..Default::default()
+    };
+    let pack = w.t.put(
+        "packs/theirs.mncp",
+        mistel_core::pack::make_pack(
+            &[("lumen.mncf".into(), lumen.into_bytes())],
+            &m,
+            &[theirs.signing_secret(&r.key_id).unwrap().1],
+        )
+        .unwrap(),
+    );
+    // keys.toml names a revoked key of mine with riverbank's key id but another public key; riverbank is trusted
+    let mut list = w.list.clone();
+    let mut fake = list[0].clone();
+    fake.key_id = r.key_id.clone();
+    fake.state = "revoked".into();
+    list.push(fake);
+    let mut trust = w.trust();
+    trust.trust("riverbank", {
+        let b = mncf::base64::decode_canonical(&r.public).unwrap();
+        <[u8; 32]>::try_from(b).unwrap()
+    });
+    trust.revoke(&r.key_id);
+    let cx = Context {
+        keys: &list,
+        trust: Some(&trust),
+        dump_folders: &w.dumps,
+        state: &w.state,
+    };
+    let p = preview(&pack_draft(&pack, &[&mine]), &cx).unwrap();
+    assert_eq!(state_of(&p, "The version players have checks out"), "bad");
+}
+
+#[test]
+fn review3_own_revoked_is_decided_on_the_bytes_read() {
+    let mut w = World::new("bytesread");
+    let old = w.key("Old");
+    let lumen = file(
+        "id = \"example.org/lumen\"\n",
+        &[("money", "Money", AT_OFFSET)],
+    );
+    let disk = pack_of(
+        &w,
+        "packs/fav.mncp",
+        "Fav",
+        &[("lumen.mncf", lumen)],
+        "3",
+        &[&old],
+    );
+    w.keys.revoke(&old).unwrap();
+    w.refresh();
+    let bytes = std::fs::read(&disk).unwrap();
+    let trust = w.trust();
+    let p = read_pack(&bytes, Some(&trust)).unwrap();
+    // the file is gone by the time the signature is checked again: the bytes read decide
+    std::fs::remove_file(&disk).unwrap();
+    let cx = Context {
+        keys: &w.list,
+        trust: Some(&trust),
+        dump_folders: &w.dumps,
+        state: &w.state,
+    };
+    let found = pack_revoked(&cx, &p, &bytes);
+    assert_eq!(found.keys.len(), 1);
+    assert_eq!(found.keys[0].key_id, old);
+}
+
+#[test]
+fn review3_a_current_key_that_signed_too_is_named() {
+    let mut w = World::new("current");
+    let old = w.key("Old");
+    let current = w.key("Current");
+    let lumen = file(
+        "id = \"example.org/lumen\"\n",
+        &[("money", "Money", AT_OFFSET)],
+    );
+    let disk = pack_of(
+        &w,
+        "packs/fav.mncp",
+        "Fav",
+        &[("lumen.mncf", lumen)],
+        "3",
+        &[&old, &current],
+    );
+    w.keys.revoke(&old).unwrap();
+    let other = w.key("Other");
+    let p = w.preview(&pack_draft(&disk, &[&other])).unwrap();
+    let signer = p
+        .checks
+        .iter()
+        .find(|c| c.label == "Signed by a key of v3")
+        .unwrap();
+    assert_eq!(signer.state, "warn");
+    assert_eq!(
+        signer.detail[1],
+        "Sign with Current too, so players keep getting it automatically"
+    );
+    assert_eq!(p.problems, 0, "a warning, never a block: {:?}", p.checks);
+    let p = w.preview(&pack_draft(&disk, &[&current])).unwrap();
+    assert_eq!(state_of(&p, "Signed by a key of v3"), "ok");
+    let p = w.preview(&pack_draft(&disk, &[])).unwrap();
+    let row = p
+        .checks
+        .iter()
+        .find(|c| c.label == "Signed with a current key")
+        .unwrap();
+    assert!(
+        row.detail[0].ends_with("sign v4 with Current, so players keep getting it automatically")
+    );
+}
+
+#[test]
+fn review3_files_added_to_a_pack_must_check_out() {
+    let mut w = World::new("filesigs");
+    let mine = w.key("Mine");
+    let old = w.key("Old");
+    let theirs = Keys::new(&w.t.0.join("theirs"), Box::new(MemoryStore::default()));
+    let r = theirs.create("riverbank").unwrap();
+    let seed = |k: &Keys, id: &str| k.signing_secret(id).unwrap().1;
+    let plain = w.t.put(
+        "in/plain.mncf",
+        file(
+            "id = \"example.org/plain\"\n",
+            &[("money", "Money", AT_OFFSET)],
+        ),
+    );
+    let good =
+        w.t.put("in/good.mncf", signed_file("good", &[seed(&w.keys, &mine)]));
+    let changed = w.t.put(
+        "in/changed.mncf",
+        signed_file("changed", &[seed(&w.keys, &mine)])
+            .replace("name = \"Money\"", "name = \"Money!\""),
+    );
+    let foreign = w.t.put(
+        "in/foreign.mncf",
+        signed_file("foreign", &[seed(&theirs, &r.key_id)]),
+    );
+    let by_old =
+        w.t.put("in/old.mncf", signed_file("old", &[seed(&w.keys, &old)]));
+    w.keys.revoke(&old).unwrap();
+    w.refresh();
+    let item = |path: &str, from: &Path| PackItem {
+        path: path.into(),
+        from: Source {
+            path: from.to_path_buf(),
+            in_pack: None,
+        },
+    };
+    let mut trust = w.trust();
+    trust.revoke(&r.key_id);
+    let cx = Context {
+        keys: &w.list,
+        trust: Some(&trust),
+        dump_folders: &w.dumps,
+        state: &w.state,
+    };
+    let draft = |files: Vec<PackItem>| Draft {
+        pack: true,
+        name: "P".into(),
+        keys: vec![mine.clone()],
+        files,
+        ..Draft::default()
+    };
+    // unsigned and verified are fine
+    let p = preview(
+        &draft(vec![item("plain.mncf", &plain), item("good.mncf", &good)]),
+        &cx,
+    )
+    .unwrap();
+    assert!(
+        !p.checks
+            .iter()
+            .any(|c| c.label == "Every file's signature checks out"),
+        "{:?}",
+        p.checks
+    );
+    // the player's own revoked key: said, not a block
+    let p = preview(
+        &draft(vec![item("plain.mncf", &plain), item("old.mncf", &by_old)]),
+        &cx,
+    )
+    .unwrap();
+    let row = p
+        .checks
+        .iter()
+        .find(|c| c.label == "Every file's signature checks out")
+        .unwrap();
+    assert_eq!(
+        (row.state, row.detail.as_slice()),
+        ("warn", &["old.mncf is signed by your revoked key Old: check what it holds before you sign it again".to_string()][..])
+    );
+    // changed after signing, or revoked by someone else: blocked, each file named
+    let p = preview(
+        &draft(vec![
+            item("changed.mncf", &changed),
+            item("foreign.mncf", &foreign),
+            item("old.mncf", &by_old),
+        ]),
+        &cx,
+    )
+    .unwrap();
+    let row = p
+        .checks
+        .iter()
+        .find(|c| c.label == "Every file's signature checks out")
+        .unwrap();
+    assert_eq!(row.state, "bad");
+    assert_eq!(
+        row.detail,
+        [
+            "changed.mncf: it was changed after it was signed: its signature does not verify",
+            "foreign.mncf: it is signed by a key that is revoked",
+            "old.mncf is signed by your revoked key Old: check what it holds before you sign it again",
+        ]
+    );
+}
