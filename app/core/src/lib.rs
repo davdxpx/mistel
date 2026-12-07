@@ -17,6 +17,7 @@ pub mod pack;
 pub mod port;
 pub mod release;
 pub mod text;
+pub mod trust;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

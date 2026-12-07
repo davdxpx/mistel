@@ -7,8 +7,9 @@ The crate `mistel-core`: what the Mistel desktop app does without its window. Th
 | `port` | Gives a file's cheats their places in a new build of the game, from the old and the new build's main module, as `mistel port` does |
 | `release` | Makes a new version of an `.mncf` file: the version number, a change entry from the cheats added, removed and renamed, the signatures, and the check that runtimes take it; `update_check` says what runtimes and players make of a newer file |
 | `keys` | Key files of `mistel keygen`, signing, signature checks and trust lists |
-| `keystore` | The app's signing keys: made, listed, handed over to a new key (both sign while the change runs), exported as a public key, backed up encrypted, revoked. Secret keys only in the OS keychain (Windows Credential Manager, the Secret Service on Linux) behind the `SecretStore` trait, or in memory for tests |
-| `pack` | Makes `.mncp` packs and their new versions, and signs their manifests |
+| `keystore` | The app's signing keys: made, listed, handed over to a new key (both sign while the change runs), exported as a public key, backed up encrypted, revoked (a hand-over to the revoked key ends). Secret keys only in the OS keychain (Windows Credential Manager, the Secret Service on Linux) behind the `SecretStore` trait, or in memory for tests |
+| `pack` | Makes `.mncp` packs and their new versions, and signs their manifests; `pack_bytes` makes a version from bytes, without reading or writing files |
+| `trust` | The public keys of other authors the player trusts, kept as a trust list of the spec (`mncf-keys/1`); reads keys from `.pub` files, trust lists and pasted base64, and refuses secret key files |
 | `check` | Checks a file against the spec, and with code modules its patterns and `expect` |
 | `library` | Scans folders for `.mncf` files and `.mncp` packs and dump folders for code modules, groups them by game and game version, and says for each cheat on each version whether it fits, needs a port, stays off or is not there. A rescan reads only what changed |
 

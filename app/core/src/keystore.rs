@@ -199,6 +199,7 @@ impl Keys {
 
     /// Puts a secret key into the store and its facts into the list.
     fn add(&self, name: &str, seed: &Seed) -> Result<KeyInfo> {
+        let name = key_name(name)?;
         let mut keys = self.list()?;
         let public = public_key(seed);
         let kid = key_id(&public);
@@ -207,7 +208,7 @@ impl Keys {
         }
         self.store.put(&kid, seed)?;
         let info = KeyInfo {
-            name: name.into(),
+            name,
             key_id: kid,
             public: mncf::base64::encode(&public),
             created: today(),
@@ -237,6 +238,7 @@ impl Keys {
         if keys[i].state != "active" {
             return Err(Error::Key(format!("the key {} is {}, only an active key hands over", kid, keys[i].state)));
         }
+        key_name(new_name)?;
         let new = self.create(new_name)?;
         let mut keys = self.list()?;
         keys[i].state = "handing-over".into();
@@ -259,12 +261,38 @@ impl Keys {
 
     /// Marks a key revoked: it signs nothing more, and [`Keys::trust_list`] names it as revoked. Trust lists of
     /// runtimes learn it from the key id this returns.
+    ///
+    /// A key that was handing over to the revoked one is active again and signs alone: a hand-over to a key that is
+    /// no longer trusted must not go on.
     pub fn revoke(&self, kid: &str) -> Result<KeyInfo> {
         let mut keys = self.list()?;
         let i = Keys::find(&keys, kid)?;
         keys[i].state = "revoked".into();
+        for k in keys.iter_mut().filter(|k| k.state == "handing-over" && k.next.as_deref() == Some(kid)) {
+            k.state = "active".into();
+            k.next = None;
+        }
         self.save(&keys)?;
         Ok(keys[i].clone())
+    }
+
+    /// Whether the store holds the secret of a key, so that it can sign on this computer.
+    pub fn has_secret(&self, kid: &str) -> Result<bool> {
+        Ok(self.store.get(kid)?.is_some())
+    }
+
+    /// The secret of one key that may sign (active or handing over), for a release that picks its keys itself.
+    pub fn signing_secret(&self, kid: &str) -> Result<(String, Seed)> {
+        let keys = self.list()?;
+        let k = &keys[Keys::find(&keys, kid)?];
+        if k.state != "active" && k.state != "handing-over" {
+            return Err(Error::Key(format!("the key {} is {} and signs nothing", k.name, k.state)));
+        }
+        let seed = self
+            .store
+            .get(kid)?
+            .ok_or_else(|| Error::Keychain(format!("the keychain has no secret for the key {}", k.name)))?;
+        Ok((k.name.clone(), seed))
     }
 
     /// The text of a key's public key file.
@@ -275,32 +303,39 @@ impl Keys {
         Ok(public_text(&k.name, &public))
     }
 
-    /// The keys a release signed with this key is signed with, in order, each with its name: the key and, while it
-    /// hands over, the key it hands over to; for a new key, the key handing over to it first.
-    pub fn signing_keys(&self, kid: &str) -> Result<Vec<(String, Seed)>> {
+    /// The keys a release signed with this key is signed with, in order: the key and, while it hands over, the key it
+    /// hands over to; for a new key, the key handing over to it first. Public facts only.
+    pub fn signing_chain(&self, kid: &str) -> Result<Vec<KeyInfo>> {
         let keys = self.list()?;
         let k = &keys[Keys::find(&keys, kid)?];
-        let mut chain: Vec<&KeyInfo> = Vec::new();
+        let mut chain: Vec<KeyInfo> = Vec::new();
         match k.state.as_str() {
             "active" => {
-                chain.extend(keys.iter().filter(|o| o.state == "handing-over" && o.next.as_deref() == Some(kid)));
-                chain.push(k);
+                chain.extend(
+                    keys.iter().filter(|o| o.state == "handing-over" && o.next.as_deref() == Some(kid)).cloned(),
+                );
+                chain.push(k.clone());
             }
             "handing-over" => {
-                chain.push(k);
+                chain.push(k.clone());
                 let next = k.next.as_deref().unwrap_or_default();
-                chain.push(&keys[Keys::find(&keys, next)?]);
+                chain.push(keys[Keys::find(&keys, next)?].clone());
             }
             other => return Err(Error::Key(format!("the key {} is {} and signs nothing", kid, other))),
         }
-        chain
+        Ok(chain)
+    }
+
+    /// The secrets of [`Keys::signing_chain`], each with its key's name.
+    pub fn signing_keys(&self, kid: &str) -> Result<Vec<(String, Seed)>> {
+        self.signing_chain(kid)?
             .into_iter()
             .map(|k| {
                 let seed = self
                     .store
                     .get(&k.key_id)?
                     .ok_or_else(|| Error::Keychain(format!("the keychain has no secret for the key {}", k.key_id)))?;
-                Ok((k.name.clone(), seed))
+                Ok((k.name, seed))
             })
             .collect()
     }
@@ -332,6 +367,18 @@ impl Keys {
         let (name, seed) = open_backup(text, passphrase)?;
         self.add(&name, &seed)
     }
+}
+
+/// A key's name as a person typed it: trimmed, not empty, one line of at most 80 characters.
+pub fn key_name(name: &str) -> Result<String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Err(Error::Key("a key needs a name".into()));
+    }
+    if n.chars().count() > 80 || n.chars().any(char::is_control) {
+        return Err(Error::Key("a key's name is one line of at most 80 characters".into()));
+    }
+    Ok(n.to_string())
 }
 
 fn public_of(k: &KeyInfo) -> Result<[u8; 32]> {
@@ -488,6 +535,80 @@ mod tests {
         assert!(other.restore(&text, "wrong passphrase").is_err());
         assert_eq!(other.restore(&text, "correct horse").unwrap().key_id, a.key_id);
         assert!(backup_text("x", &Zeroizing::new([1; 32]), "short").is_err());
+        let _ = std::fs::remove_dir_all(d);
+        let _ = std::fs::remove_dir_all(d2);
+    }
+
+    #[test]
+    fn revoking_the_new_key_ends_the_handover() {
+        let (k, d) = keys();
+        let old = k.create("Old").unwrap();
+        let new = k.rotate(&old.key_id, "New").unwrap();
+        let ids = |v: Vec<KeyInfo>| v.into_iter().map(|k| k.key_id).collect::<Vec<_>>();
+        assert_eq!(ids(k.signing_chain(&old.key_id).unwrap()), [old.key_id.clone(), new.key_id.clone()]);
+        k.revoke(&new.key_id).unwrap();
+        let old_now = k.list().unwrap().into_iter().find(|x| x.key_id == old.key_id).unwrap();
+        assert_eq!((old_now.state.as_str(), old_now.next), ("active", None));
+        assert_eq!(ids(k.signing_chain(&old.key_id).unwrap()), std::slice::from_ref(&old.key_id));
+        assert!(k.signing_secret(&new.key_id).is_err(), "a revoked key signs nothing");
+        assert!(k.signing_secret(&old.key_id).is_ok());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn secrets_and_names() {
+        let (k, d) = keys();
+        assert!(k.create("  ").is_err());
+        assert!(k.create("two\nlines").is_err());
+        assert!(k.create(&"x".repeat(81)).is_err());
+        let a = k.create("  Author ").unwrap();
+        assert_eq!(a.name, "Author");
+        assert!(k.has_secret(&a.key_id).unwrap());
+        assert!(k.rotate(&a.key_id, "").is_err(), "no new key without a name");
+        assert_eq!(k.list().unwrap().len(), 1, "a refused hand-over makes no key");
+        k.store.delete(&a.key_id).unwrap();
+        assert!(!k.has_secret(&a.key_id).unwrap());
+        assert_eq!(k.signing_secret(&a.key_id).unwrap_err().kind(), "keychain");
+        assert!(k.has_secret("0000000000000000").is_ok_and(|h| !h));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn hostile_backups_and_key_files() {
+        let (k, d) = keys();
+        let a = k.create("Author").unwrap();
+        let text = k.backup(&a.key_id, "correct horse").unwrap();
+        let (other, d2) = keys();
+        // a corrupt secret, a changed key id, costs out of range, no TOML at all
+        let secret = text.lines().find(|l| l.starts_with("secret = ")).unwrap();
+        let mut flipped = secret.to_string();
+        flipped.replace_range(12..13, if &secret[12..13] == "A" { "B" } else { "A" });
+        for bad in [
+            text.replace(secret, &flipped),
+            text.replace(&a.key_id, "0123456789abcdef"),
+            text.replace("m_cost = 65536", "m_cost = 999999999"),
+            text.replace("format = \"mistel-key-backup/1\"", "format = \"other/1\""),
+            "not toml [".to_string(),
+            String::new(),
+        ] {
+            assert!(other.restore(&bad, "correct horse").is_err(), "{bad:?} was taken");
+        }
+        assert!(other.list().unwrap().is_empty(), "no refused backup left a key");
+        // a key file of another algorithm, a public key file, a short secret
+        std::fs::create_dir_all(&d2).unwrap();
+        for (i, bad) in [
+            "algorithm = \"rsa\"\nname = \"x\"\nsecret = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n",
+            "algorithm = \"ed25519\"\nname = \"x\"\npublic = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n",
+            "algorithm = \"ed25519\"\nname = \"x\"\nsecret = \"AAAA\"\n",
+            "\u{feff}\u{0}\u{1}",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let p = d2.join(format!("bad-{i}.key"));
+            std::fs::write(&p, bad).unwrap();
+            assert!(other.import_file(&p).is_err(), "{bad:?} was taken");
+        }
         let _ = std::fs::remove_dir_all(d);
         let _ = std::fs::remove_dir_all(d2);
     }

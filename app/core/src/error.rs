@@ -99,6 +99,29 @@ pub fn write(path: &std::path::Path, data: &[u8]) -> Result<()> {
     std::fs::write(path, data).map_err(|e| io_error(path, &e))
 }
 
+/// Writes a whole file through a staged file beside it and a rename, so that the path holds either its old bytes or
+/// all of the new ones, never half of them. The staged file has a name no other file has and is gone when the write
+/// or the rename fails.
+pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let part =
+        path.with_file_name(format!(".{}.{}-{}.part", name, std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let staged = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)
+        .and_then(|mut f| f.write_all(data).and_then(|()| f.sync_all()))
+        .map_err(|e| io_error(&part, &e))
+        .and_then(|()| std::fs::rename(&part, path).map_err(|e| io_error(path, &e)));
+    if staged.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    staged
+}
+
 /// For the app: `{ "kind": ..., "code": ..., "message": ... }`.
 impl Serialize for Error {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {

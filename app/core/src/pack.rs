@@ -201,11 +201,36 @@ pub fn pack(r: Request) -> Result<Packed> {
         Some(p) => Some(read_pack(&read(p)?, None)?),
         None => None,
     };
+    let (data, version) = pack_bytes(&files, previous.as_ref(), &r, &seeds)?;
+    if let (Some(prev), Some(path)) = (&previous, &r.previous) {
+        let check = update::check_pack(prev, &data, None);
+        if !check.ok() && !r.force {
+            return Err(Error::Value(format!(
+                "runtimes would not take this pack as a new version of {}: {}{}; --force writes it anyway",
+                path.display(),
+                check.reason,
+                why(&check.reason)
+            )));
+        }
+    }
+    write(&r.output, &data)?;
+    Ok(Packed { path: r.output, files: files.len(), version, signed: !seeds.is_empty() })
+}
+
+/// The bytes of a pack of these (path in the pack, bytes) files, as a new version of `previous` where given, and its
+/// version: what `mistel pack` makes, without reading or writing a file. `r.files`, `r.output`, `r.previous` and
+/// `r.keys` are not read; the seeds sign the manifest.
+pub fn pack_bytes(
+    files: &[(String, Vec<u8>)],
+    previous: Option<&Pack>,
+    r: &Request,
+    seeds: &[Seed],
+) -> Result<(Vec<u8>, Option<String>)> {
     let (mut version, mut changes, mut pack_id, mut url) =
         (r.file_version.clone(), Vec::new(), r.id.clone(), r.url.clone());
     let date = || r.date.clone().unwrap_or_else(today);
     let is_version = |v: &Option<String>| v.as_deref().is_some_and(update::is_version);
-    if let Some(prev) = &previous {
+    if let Some(prev) = previous {
         pack_id = pack_id.or_else(|| prev.id.clone());
         url = url.or_else(|| prev.update.as_ref().map(|u| u.url.clone()));
         let v = version.clone().unwrap_or_else(|| next_version(prev.file_version.as_deref()));
@@ -258,20 +283,7 @@ pub fn pack(r: Request) -> Result<Packed> {
         url,
         changes,
     };
-    let data = make_pack(&files, &manifest, &seeds)?;
-    if let (Some(prev), Some(path)) = (&previous, &r.previous) {
-        let check = update::check_pack(prev, &data, None);
-        if !check.ok() && !r.force {
-            return Err(Error::Value(format!(
-                "runtimes would not take this pack as a new version of {}: {}{}; --force writes it anyway",
-                path.display(),
-                check.reason,
-                why(&check.reason)
-            )));
-        }
-    }
-    write(&r.output, &data)?;
-    Ok(Packed { path: r.output, files: files.len(), version, signed: !seeds.is_empty() })
+    Ok((make_pack(files, &manifest, seeds)?, version))
 }
 
 #[cfg(test)]
