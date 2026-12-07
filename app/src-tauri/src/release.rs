@@ -1117,10 +1117,13 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
         errors.len(),
         if errors.len() == 1 { "" } else { "s" }
     );
-    checks.insert(
-        0,
-        row(label, if errors.is_empty() { "ok" } else { "bad" }, errors),
-    );
+    // no files yet is said by its own check below, not by a valid one here
+    if !d.files.is_empty() {
+        checks.insert(
+            0,
+            row(label, if errors.is_empty() { "ok" } else { "bad" }, errors),
+        );
+    }
 
     let renamed: Vec<(String, String)> = match &previous {
         Some(p) => d
@@ -1164,14 +1167,20 @@ fn plan_pack(d: &Draft, cx: &Context) -> Result<PackPlan> {
         fixed: fixed.clone(),
         ..PackRequest::default()
     };
+    // a new pack without a name has no file name yet
     let target_name = match &d.path {
         Some(p) => file_name(p),
+        None if name.is_empty() => String::new(),
         None => format!("{}.mncp", stem(&name)),
+    };
+    let next = match &previous {
+        Some(p) => rel::next_version(p.file_version.as_deref()),
+        None => "1".into(),
     };
     let preview_of = |checks: Vec<CheckRow>, notes: Vec<String>| {
         let problems = checks.iter().filter(|c| c.state == "bad").count();
         Preview {
-            version: String::new(),
+            version: next.clone(),
             previous_version: previous.as_ref().and_then(|p| p.file_version.clone()),
             previous_key_ids: previous
                 .as_ref()
@@ -1694,7 +1703,12 @@ pub fn write(
     let copy = match copy.filter(|c| *c != main) {
         Some(c) => match write_checked(&c, &data, || check(&c)) {
             Ok(l) => {
-                lines.extend(l);
+                // the copy reads back as the file did: its lines only where they differ
+                for x in l {
+                    if !lines.contains(&x) {
+                        lines.push(x);
+                    }
+                }
                 Some(c)
             }
             Err(e) => {

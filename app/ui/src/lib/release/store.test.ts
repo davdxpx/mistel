@@ -87,7 +87,7 @@ describe('release store', () => {
     expect(api.write).not.toHaveBeenCalled();
     const broken = new ReleaseStore(backend({ preview: vi.fn(async () => Promise.reject({ kind: 'release', code: null, message: 'not a version' })) }));
     await broken.open(OPENED.path, [MINE, NEW], null);
-    expect(broken.error).toBe('not a version');
+    expect(broken.error).toBe('Not a version');
     expect(broken.ready).toBe(false);
   });
 

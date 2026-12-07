@@ -5,7 +5,11 @@ import { toasts } from '../toasts.svelte';
 import { tauriRelease, type Draft, type Opened, type Outcome, type Preview, type ReleaseBackend, type Source, type Written } from './api';
 import { defaultPrevious, packPath, packsHolding, previousChoices, rowsOf, type Choice, type FileRow } from './model';
 
-const message = (e: unknown): string => (e as CoreError)?.message ?? String(e);
+const message = (e: unknown): string => {
+  const m = (e as CoreError)?.message ?? String(e);
+  // a sentence starts with a capital; a message that starts with a file name keeps it as it is
+  return /^[a-z]+ /.test(m) ? m.charAt(0).toUpperCase() + m.slice(1) : m;
+};
 
 /** How long typing pauses before the release is worked out again. */
 const WAIT = 250;

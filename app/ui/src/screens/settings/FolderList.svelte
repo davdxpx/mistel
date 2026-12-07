@@ -42,7 +42,7 @@
   {:else}
     <div class="path"><span class="note">{empty}</span></div>
   {/each}
-  <div class="bf"><Button onclick={pick}>{single && paths.length ? 'Choose another folder' : 'Add a folder'}</Button></div>
+  <div class="bf"><Button onclick={pick}>{single ? (paths.length ? 'Choose another folder' : 'Choose a folder') : 'Add a folder'}</Button></div>
 </div>
 
 <style>

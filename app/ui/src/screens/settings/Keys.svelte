@@ -37,7 +37,8 @@
   function show(p: Panel) {
     panel = panel === p ? null : p;
     pass = again = '';
-    name = p === 'rotate' && cur ? `${cur.name} ${new Date().getFullYear() + 1}` : '';
+    // "Mine 2027" hands over to "Mine 2028": a year at the end of the name moves on, else one is added
+    name = p === 'rotate' && cur ? `${cur.name.replace(/\s+\d{4}$/, '')} ${Math.max(new Date().getFullYear(), Number(cur.name.match(/(\d{4})$/)?.[1] ?? 0)) + 1}` : '';
   }
 
   async function dialogs() {
@@ -223,7 +224,7 @@
         <Field label="The passphrase again" type="password" autocomplete="new-password" bind:value={again} />
       </div>
       <span class="note">The backup opens only with this passphrase, and Mistel does not keep it. {pass || again ? (problem ?? '') : 'At least 8 characters.'}</span>
-      <div class="row2"><Button variant="pri" disabled={!!problem || busy} onclick={backup}>Save the backup</Button><Button onclick={() => (panel = null)}>Cancel</Button></div>
+      <div class="row2"><Button variant="pri" disabled={!!problem || busy} onclick={backup}>{s.busy === 'backup' ? 'Encrypting' : 'Save the backup'}</Button><Button onclick={() => (panel = null)}>Cancel</Button></div>
     </div>
   {:else if panel === 'restore' && restoreFrom}
     <div class="panel" transition:slide={{ duration: ms(MID), easing: ease }}>

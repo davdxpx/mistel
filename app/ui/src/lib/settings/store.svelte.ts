@@ -6,7 +6,11 @@ import { workspace } from '../workspace.svelte';
 import { DEFAULT_SETTINGS, tauriSettings, type AppFolders, type KeychainState, type KeyRow, type KeySource, type Settings, type SettingsBackend, type SettingsPatch, type Trusted, type TrustedKey } from './api';
 import type { SectionId } from './model';
 
-const message = (e: unknown): string => (e as CoreError)?.message ?? String(e);
+const message = (e: unknown): string => {
+  const m = (e as CoreError)?.message ?? String(e);
+  // a sentence starts with a capital; a message that starts with a file name keeps it as it is
+  return /^[a-z]+ /.test(m) ? m.charAt(0).toUpperCase() + m.slice(1) : m;
+};
 
 /** The Settings screen's state: the settings file, the keys and the authors the player trusts. */
 export class SettingsStore {

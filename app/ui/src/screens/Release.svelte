@@ -176,7 +176,7 @@
 
   // the title bar says what is released, as the board has it
   $effect(() => {
-    status.detail = { screen: 'release', text: release.active ? `${o?.fileName ?? p?.fileName ?? 'New pack'}${version ? `, release ${vWord(version)}` : ''}` : 'Release and sign' };
+    status.detail = { screen: 'release', text: release.active ? `${o?.fileName || p?.fileName || 'New pack'}${version ? `, release ${vWord(version)}` : ''}` : 'Release and sign' };
     return () => (status.detail = null);
   });
 
@@ -335,7 +335,7 @@
       {#if !(release.pack ? release.opened?.id : o?.id)}
         <Field label="Id, the same for every version" mono placeholder="example.org/your-cheats" bind:value={() => release.id, (v) => { release.id = v; release.changed(); }} />
       {/if}
-      <Field label="The newest version lives at" mono placeholder="https://example.org/cheats/{p?.fileName ?? 'file.mncf'}" bind:value={() => release.url, (v) => { release.url = v; release.changed(); }} />
+      <Field label="The newest version lives at" mono placeholder="https://example.org/cheats/{p?.fileName || (release.pack ? 'pack.mncp' : 'file.mncf')}" bind:value={() => release.url, (v) => { release.url = v; release.changed(); }} />
       {#if release.error}<p class="st bad">{release.error}</p>{/if}
     </section>
 
