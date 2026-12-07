@@ -28,7 +28,8 @@ use crate::check::runtime;
 use crate::error::{Error, Result};
 use crate::{Cancel, Progress};
 
-const OPS: [(&str, &str); 5] =
+/// The operations of a cheat that have a place, and the key of the place, in the order a port reports their places.
+pub const OPS: [(&str, &str); 5] =
     [("patch", "at"), ("write", "at"), ("override", "function"), ("read", "at"), ("when", "at")];
 
 /// What became of one place of a cheat.
@@ -46,11 +47,49 @@ pub struct Place {
     pub path: bool,
     /// A place in data found by the start of its object: as far into it as before.
     pub inside: bool,
+    /// How the place was found in the new main, where it was.
+    pub how: How,
+}
+
+/// How a place was found in the new main.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct How {
+    /// pattern (its own pattern, found once), file (the file has its offset for the new build), same (the same bytes at
+    /// the same offset), code (its own code and the code around it, found once), near (code near it, found once, with
+    /// the same bytes up to the place), around (the code around it with its own bytes left open), uses (the code that
+    /// uses a place in data), object (the code that uses the start of the object a place in data lies in). Empty where
+    /// it was not found.
+    pub by: String,
+    /// Instructions next to the place, before and after it together, that are alike in both mains.
+    pub alike: Option<i128>,
+    /// The whole function around the place is alike in both mains.
+    pub function: bool,
+    /// (old offset, new offset, length) of the code that found the place: the code near it, or the code that uses a
+    /// place in data, from its ADRP to the instruction that gives the address.
+    pub via: Option<(i128, i128, i128)>,
+    /// Of the code that uses a place in data: how many gave the new place, of how many tried.
+    pub agree: Option<(usize, usize)>,
+    /// How far into its object a place in data lies, for one found by the start of the object.
+    pub into: Option<i128>,
+}
+
+impl How {
+    fn by(by: &str) -> How {
+        How { by: by.into(), ..How::default() }
+    }
 }
 
 impl Place {
     fn new(op: &str, outcome: &str) -> Place {
-        Place { op: op.into(), outcome: outcome.into(), old: None, new: None, path: false, inside: false }
+        Place {
+            op: op.into(),
+            outcome: outcome.into(),
+            old: None,
+            new: None,
+            path: false,
+            inside: false,
+            how: How::default(),
+        }
     }
     fn at(op: &str, outcome: &str, old: Option<i128>, new: Option<i128>) -> Place {
         Place { old, new, ..Place::new(op, outcome) }
@@ -67,6 +106,10 @@ pub struct CheatPort {
     pub raw: bool,
     /// fits (nothing to change), ported (new offsets), raw, or the first problem of its places.
     pub outcome: String,
+    /// Whether a runtime of the new build runs it from the new file (relations and values counted).
+    pub fit: bool,
+    /// The reason code a runtime of the new build gives where it leaves the cheat off, else empty.
+    pub reason: String,
 }
 
 impl CheatPort {
@@ -304,7 +347,28 @@ const OBJECT: i128 = 0x1000; // how far a place in data may lie after the start 
 const REFERENCES: usize = 12; // code that uses a place in data, at most, looked for in the new main
 const AGREE: usize = 3; // places of that code in the new main that give the same new place, for the search to end early
 
-type Found = (&'static str, Option<i128>);
+/// What a search gave: found (or object) and the new offset, else the problem; and how it was found.
+#[derive(Debug, Clone)]
+struct Found {
+    outcome: &'static str,
+    at: Option<i128>,
+    how: How,
+}
+
+impl Found {
+    fn none(outcome: &'static str) -> Found {
+        Found { outcome, at: None, how: How::default() }
+    }
+    fn at(at: i128, how: How) -> Found {
+        Found { outcome: "found", at: Some(at), how }
+    }
+}
+
+/// The How of a place found by its own code: the instructions alike next to it, or the whole function.
+fn by_code(by: &str, (alike, function): (i128, bool)) -> How {
+    How { alike: Some(alike), function, ..How::by(by) }
+}
+
 /// (offset of the ADRP, of the instruction that adds the low bits, of the load or store of a field or None).
 type Ref = (usize, usize, Option<usize>);
 type Pages = HashMap<i128, Vec<(usize, u32)>>;
@@ -325,7 +389,8 @@ impl Ctx<'_> {
     /// Whether the code next to a place found at n is the same as next to it in the old main: SURE instructions or
     /// more before and after it together, or the whole function, from the return before it to the one after it. A
     /// short pattern can be unique in the old main and found once in the new one at code that only looks alike.
-    fn confirmed(&self, offset: i128, n: i128, length: i128) -> bool {
+    /// Where it is: (the instructions alike, whether that is the whole function).
+    fn confirmed(&self, offset: i128, n: i128, length: i128) -> Option<(i128, bool)> {
         let mut counts = Vec::new();
         for (step, o0, n0) in [(-4, offset - 4, n - 4), (4, offset + length, n + length)] {
             let (mut k, mut end) = (0, false);
@@ -340,7 +405,7 @@ impl Ctx<'_> {
             counts.push((k, end));
         }
         let ((before, start), (after, stop)) = (counts[0], counts[1]);
-        before + after >= SURE || (start && stop)
+        (before + after >= SURE || (start && stop)).then_some((before + after, start && stop))
     }
 
     /// Whether the old main's bytes [o_lo, o_hi) are the new main's from n_lo on, bytes that move left open.
@@ -366,34 +431,31 @@ impl Ctx<'_> {
             return if section_of(self.old, offset) == Some("data") {
                 self.in_data(offset, length)
             } else {
-                ("outside", None)
+                Found::none("outside")
             };
         }
         let Some(p) = make_pattern(self.old, offset as usize, length.clamp(0, 4) as usize, 64, 200000) else {
-            return match self.by_neighbour(offset, length) {
-                Some(n) => ("found", Some(n)),
-                None => ("no-pattern", None),
-            };
+            return self.by_neighbour(offset, length).unwrap_or_else(|| Found::none("no-pattern"));
         };
         let hits = find(self.new, &p.items, None, 2);
         if hits.is_empty() {
             return self.around(offset, length);
         }
         let at = hits[0] as i128 + p.place as i128;
-        if hits.len() > 1 || !self.confirmed(offset, at, length) {
-            if let Some(n) = self.by_neighbour(offset, length) {
-                return ("found", Some(n));
-            }
-            return (if hits.len() > 1 { "ambiguous" } else { "not-found" }, None);
+        let sure = if hits.len() > 1 { None } else { self.confirmed(offset, at, length) };
+        match sure {
+            Some(alike) => Found::at(at, by_code("code", alike)),
+            None => self
+                .by_neighbour(offset, length)
+                .unwrap_or_else(|| Found::none(if hits.len() > 1 { "ambiguous" } else { "not-found" })),
         }
-        ("found", Some(at))
     }
 
     /// The place found through code near it, for a place whose own code is in the old main more than once (copies of
     /// a function) or is found more than once in the new one: the nearest ANCHOR bytes within NEAR bytes, in the same
     /// section, that are found once in the old main and once in the new one, where every byte between them and the
     /// place is the same in both. The place is then as far from them as before.
-    fn by_neighbour(&self, offset: i128, length: i128) -> Option<i128> {
+    fn by_neighbour(&self, offset: i128, length: i128) -> Option<Found> {
         let section = section_of(self.old, offset)?;
         let (start, mut end) = self.old.section(section)?;
         if section == "code" {
@@ -427,7 +489,7 @@ impl Ctx<'_> {
                     self.same(offset + length, lo, n + length)
                 };
                 if between {
-                    return Some(n);
+                    return Some(Found::at(n, How { via: Some((lo, h, ANCHOR)), ..How::by("near") }));
                 }
             }
             d += ANCHOR;
@@ -439,7 +501,7 @@ impl Ctx<'_> {
     /// a cheat expects but not the code around it, so that the report can say the code there changed.
     fn around(&self, offset: i128, length: i128) -> Found {
         let Some((start, end)) = section_of(self.old, offset).and_then(|s| self.old.section(s)) else {
-            return ("not-found", None);
+            return Found::none("not-found");
         };
         let image = &self.old.image[..];
         for w in [8, 16, 24, 32, 48, 64] {
@@ -469,13 +531,13 @@ impl Ctx<'_> {
             let hits = find(self.new, &items, None, 2);
             if hits.len() == 1 {
                 let n = hits[0] as i128 + offset - lo as i128;
-                if self.confirmed(offset, n, length) {
-                    return ("found", Some(n));
+                if let Some(alike) = self.confirmed(offset, n, length) {
+                    return Found::at(n, by_code("around", alike));
                 }
             }
-            return ("not-found", None);
+            return Found::none("not-found");
         }
-        ("not-found", None)
+        Found::none("not-found")
     }
 
     /// Every ADRP in the old main's code, by the page it gives: {page: [(offset, register)]}. Made once.
@@ -558,11 +620,12 @@ impl Ctx<'_> {
     }
 
     /// The address that the code at adrp..use (..field) of the old main gives in the new one, where that code is found
-    /// there and is the same ADRP and the same kinds of instructions, with the same registers; or None.
-    fn reference_in(&self, r: Ref) -> Option<i128> {
+    /// there and is the same ADRP and the same kinds of instructions, with the same registers, and the offset of that
+    /// code in the new main; or None.
+    fn reference_in(&self, r: Ref) -> Option<(i128, i128)> {
         let (adrp, use_at, field) = r;
         let end = field.unwrap_or(use_at) + 4;
-        let n = self.search(adrp as i128, (end - adrp) as i128).1?;
+        let n = self.search(adrp as i128, (end - adrp) as i128).at?;
         if n < 0 || n + (end - adrp) as i128 > self.new.image.len() as i128 {
             return None;
         }
@@ -580,7 +643,7 @@ impl Ctx<'_> {
             }
             address += o1.1;
         }
-        Some(address)
+        Some((address, n))
     }
 
     /// A place in main's data found by the code that uses it: each ADRP and ADD or load or store that gives its address
@@ -590,33 +653,39 @@ impl Ctx<'_> {
     /// and the place is as far into it as before (outcome object). Many cheats start at the same place (a pointer to
     /// the game's state), so each place is searched once per pair of mains.
     fn in_data(&self, offset: i128, length: i128) -> Found {
-        let cached = self.data.borrow().get(&offset).copied();
-        let (outcome, n) = match cached {
+        let cached = self.data.borrow().get(&offset).cloned();
+        let found = match cached {
             Some(f) => f,
             None => {
                 let f = self.data_search(offset);
-                self.data.borrow_mut().insert(offset, f);
+                self.data.borrow_mut().insert(offset, f.clone());
                 f
             }
         };
-        if let Some(n) = n {
+        if let Some(n) = found.at {
             if section_of(self.new, n) != Some("data") || section_of(self.new, n + length - 1) != Some("data") {
-                return ("data-not-found", None);
+                return Found::none("data-not-found");
             }
         }
-        (outcome, n)
+        found
     }
 
     fn agree(&self, refs: &[Ref]) -> Found {
-        let mut found: Vec<(i128, usize)> = Vec::new();
+        // (new place, how many gave it, the first code that gave it: old ADRP, new ADRP, length)
+        let mut found: Vec<(i128, usize, (i128, i128, i128))> = Vec::new();
+        let mut tried = 0;
         for &r in refs.iter().take(REFERENCES) {
-            if let Some(n) = self.reference_in(r) {
-                match found.iter_mut().find(|(k, _)| *k == n) {
+            tried += 1;
+            if let Some((n, at)) = self.reference_in(r) {
+                match found.iter_mut().find(|(k, _, _)| *k == n) {
                     Some(e) => e.1 += 1,
-                    None => found.push((n, 1)),
+                    None => {
+                        let length = (r.2.unwrap_or(r.1) + 4 - r.0) as i128;
+                        found.push((n, 1, (r.0 as i128, at, length)))
+                    }
                 }
                 if found.len() > 1 {
-                    return ("data-ambiguous", None);
+                    return Found::none("data-ambiguous");
                 }
                 if found[0].1 >= AGREE {
                     break;
@@ -624,8 +693,8 @@ impl Ctx<'_> {
             }
         }
         match found.first() {
-            None => ("data-not-found", None),
-            Some(&(n, _)) => ("found", Some(n)),
+            None => Found::none("data-not-found"),
+            Some(&(n, k, via)) => Found::at(n, How { via: Some(via), agree: Some((k, tried)), ..How::by("uses") }),
         }
     }
 
@@ -634,10 +703,15 @@ impl Ctx<'_> {
         if !refs.is_empty() {
             return self.agree(&refs);
         }
-        let Some(start) = self.object_of(offset) else { return ("data-unused", None) };
-        match self.agree(&self.references(start)) {
-            (_, Some(n)) => ("object", Some(n + offset - start)),
-            (outcome, None) => (outcome, None),
+        let Some(start) = self.object_of(offset) else { return Found::none("data-unused") };
+        let f = self.agree(&self.references(start));
+        match f.at {
+            Some(n) => Found {
+                outcome: "object",
+                at: Some(n + offset - start),
+                how: How { by: "object".into(), into: Some(offset - start), ..f.how },
+            },
+            None => f,
         }
     }
 }
@@ -776,23 +850,25 @@ fn place(ctx: &Ctx, kind: &str, op: &mut Table, key: &str, k: &Keys) -> Place {
             0 => "pattern-not-found",
             _ => "pattern-ambiguous",
         };
-        return Place::new(kind, outcome);
+        let how = if hits.len() == 1 { How::by("pattern") } else { How::default() };
+        return Place { how, ..Place::new(kind, outcome) };
     }
     let path = loc.contains_key("path");
     let length = if path { 8 } else { size }; // a pointer path starts with a pointer
     if let Some(Value::Table(offsets)) = loc.get_mut("offsets") {
         if let Some(v) = offsets.get(k.new) {
-            return Place::at(kind, "has", offsets.get(k.old).and_then(integer), integer(v));
+            let has = Place::at(kind, "has", offsets.get(k.old).and_then(integer), integer(v));
+            return Place { how: How::by("file"), ..has };
         }
         let Some(o) = offsets.get(k.old).and_then(integer) else { return Place::new(kind, "no-offset") };
-        let (outcome, n) = ctx.search(o, length);
-        let Some(n) = n else { return Place::at(kind, outcome, Some(o), None) };
+        let f = ctx.search(o, length);
+        let Some(n) = f.at else { return Place::at(kind, f.outcome, Some(o), None) };
         if !expect_ok(n) {
-            return Place::at(kind, "changed", Some(o), Some(n));
+            return Place { how: f.how, ..Place::at(kind, "changed", Some(o), Some(n)) };
         }
         offsets.insert(k.new, Value::Int(n));
         let moved = if n != o { "moved" } else { "same" };
-        return Place { path, inside: outcome == "object", ..Place::at(kind, moved, Some(o), Some(n)) };
+        return Place { path, inside: f.outcome == "object", how: f.how, ..Place::at(kind, moved, Some(o), Some(n)) };
     }
     let o = loc.get("offset").and_then(integer).unwrap_or(0);
     if checks
@@ -800,16 +876,16 @@ fn place(ctx: &Ctx, kind: &str, op: &mut Table, key: &str, k: &Keys) -> Place {
         && expect_ok(o)
         && slice(&ctx.old.image, o, o + length) == slice(&ctx.new.image, o, o + length)
     {
-        return Place::at(kind, "same", Some(o), Some(o));
+        return Place { how: How::by("same"), ..Place::at(kind, "same", Some(o), Some(o)) };
     }
-    let (outcome, n) = ctx.search(o, length);
-    let Some(n) = n else { return Place::at(kind, outcome, Some(o), None) };
+    let f = ctx.search(o, length);
+    let Some(n) = f.at else { return Place::at(kind, f.outcome, Some(o), None) };
     if !expect_ok(n) {
-        return Place::at(kind, "changed", Some(o), Some(n));
+        return Place { how: f.how, ..Place::at(kind, "changed", Some(o), Some(n)) };
     }
-    let inside = outcome == "object";
+    let inside = f.outcome == "object";
     if n == o {
-        return Place { path, inside, ..Place::at(kind, "same", Some(o), Some(n)) };
+        return Place { path, inside, how: f.how, ..Place::at(kind, "same", Some(o), Some(n)) };
     }
     // a fixed offset that moved: per build from now on, the same for every build the file had
     let mut offsets = Table::new();
@@ -824,7 +900,7 @@ fn place(ctx: &Ctx, kind: &str, op: &mut Table, key: &str, k: &Keys) -> Place {
         fresh.insert(x, v.clone());
     }
     *loc = fresh;
-    Place { path, inside, ..Place::at(kind, "moved", Some(o), Some(n)) }
+    Place { path, inside, how: f.how, ..Place::at(kind, "moved", Some(o), Some(n)) }
 }
 
 /// What a port run takes besides the file and the two mains.
@@ -914,6 +990,8 @@ pub fn port(
             places: Vec::new(),
             raw: false,
             outcome: String::new(),
+            fit: false,
+            reason: String::new(),
         };
         if c.problem.is_some() {
             cp.places.push(Place::new("cheat", "invalid"));
@@ -944,6 +1022,10 @@ pub fn port(
     let text = mncf::write::dumps(&doc);
     let ported = mncf::load(text.as_bytes(), None)?;
     let ev = mncf::evaluate(&ported, &runtime(&ported, &[("main".into(), new)]), &Choices::default());
+    for (c, r) in cheats.iter_mut().zip(&ev.cheats) {
+        c.fit = r.state != "refused";
+        c.reason = if c.fit { String::new() } else { r.reason.clone() };
+    }
     let fit = ev.cheats.iter().filter(|r| r.state != "refused").count();
     Ok(Port { text, old_key, new_key, cheats, fit, total: ev.cheats.len() })
 }
