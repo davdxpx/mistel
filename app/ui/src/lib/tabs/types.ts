@@ -14,8 +14,20 @@ export interface TabData {
   mncf: { path: string };
   /** One .mncp pack. */
   pack: { path: string };
-  /** One port run: a cheat file moved to another game version. */
-  port: { file: string; to: string };
+  /**
+   * One port run: a cheat file (or a file in the pack `file`) moved to another game version. `to` names the version;
+   * the mains, the version name and the player's decisions come once the port is set up.
+   */
+  port: {
+    file: string;
+    to: string;
+    inPack?: string | null;
+    from?: string | null;
+    old?: string | null;
+    new?: string | null;
+    version?: string | null;
+    decisions?: Record<string, 'accept' | 'leave' | 'fix'>;
+  };
 }
 
 export type TabKind = keyof TabData;

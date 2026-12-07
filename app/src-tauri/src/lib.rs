@@ -6,6 +6,7 @@ pub mod device;
 pub mod editor;
 pub mod launch;
 pub mod library;
+pub mod port;
 pub mod update;
 
 use std::path::PathBuf;
@@ -358,6 +359,7 @@ pub fn run() {
         .manage(device::Seen::default())
         .manage(launch::Opened::new(started_with))
         .manage(Arc::new(convert::ConvertState::default()))
+        .manage(Arc::new(port::PortState::default()))
         .invoke_handler(tauri::generate_handler![
             app_info,
             mncf_read,
@@ -392,7 +394,14 @@ pub fn run() {
             convert::convert_run,
             convert::convert_stop,
             convert::convert_save,
-            convert::convert_back
+            convert::convert_back,
+            port::port_file,
+            port::port_main,
+            port::port_run,
+            port::port_stop,
+            port::port_forget,
+            port::port_target,
+            port::port_write
         ])
         .build(tauri::generate_context!())
         .expect("the Mistel window could not start")

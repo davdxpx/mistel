@@ -4,6 +4,7 @@ import './styles/tokens.css';
 import App from './App.svelte';
 import { registerEditorCommands } from './editor/tab';
 import { registerConvertCommands } from './convert/commands.svelte';
+import { registerPortCommands } from './port/tab';
 import { openHandedFiles } from '$lib/opened';
 import { registerShellCommands } from '$lib/shellCommands';
 import { inTauri, status } from '$lib/status.svelte';
@@ -15,6 +16,7 @@ registerBuiltinTabTypes();
 registerShellCommands();
 registerEditorCommands();
 registerConvertCommands();
+registerPortCommands();
 workspace.restore();
 
 if (inTauri) {
