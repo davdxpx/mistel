@@ -253,7 +253,7 @@ fn a_first_release_then_a_second_with_what_changed() {
     assert!(p.hints.is_empty());
     assert!(p.changes.iter().any(|c| c.kind == "renamed"
         && c.id == "max-items"
-        && c.was.as_deref() == Some("Max items")));
+        && c.was.as_deref() == Some("max-item")));
     let out = w.written(&d, None);
     assert_eq!(out.version, "2");
     let f = mncf::load(&std::fs::read(&src).unwrap(), Some(&w.trust())).unwrap();

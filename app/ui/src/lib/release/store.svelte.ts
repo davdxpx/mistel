@@ -26,6 +26,8 @@ export class ReleaseStore {
   keys = $state<string[]>([]);
   /** The player picked keys themselves: a new version players have no longer changes them. */
   keysTouched = false;
+  /** The player chose the packs to update themselves: packs found later are not ticked for them. */
+  packsTouched = false;
   name = $state('');
   authors = $state('');
   about = $state('');
@@ -73,6 +75,7 @@ export class ReleaseStore {
     Object.assign(this, { opened: null, creating: false, choices: [], previous: null, text: '', renamed: [], fixed: [], id: '', url: '', keys: [] });
     Object.assign(this, { name: '', authors: '', about: '', files: [], packs: [], preview: null, error: null, result: null });
     this.keysTouched = false;
+    this.packsTouched = false;
   }
 
   /** Opens a cheat file or a pack for its next version. */
@@ -115,6 +118,8 @@ export class ReleaseStore {
     if (!o) return;
     const had = this.previous;
     this.choices = previousChoices(o, index);
+    // the packs of yours that hold this file are ticked, as the board has it, until you choose yourself
+    if (!this.packsTouched) this.packs = packsHolding(o, index, own).map((p) => p.path);
     if (!had && !o.pack) {
       this.previous = defaultPrevious(this.choices)?.source ?? null;
       if (!this.keysTouched) this.keys = defaultKeys(own, this.choices.find((c) => this.#is(c.source))?.keyIds ?? null);
@@ -172,6 +177,11 @@ export class ReleaseStore {
     this.keysTouched = true;
     this.keys = on ? [...new Set([...this.keys, id])] : this.keys.filter((k) => k !== id);
     this.changed(0);
+  }
+
+  flipPack(path: string, on: boolean): void {
+    this.packsTouched = true;
+    this.packs = on ? [...new Set([...this.packs, path])] : this.packs.filter((p) => p !== path);
   }
 
   markRenamed(removed: string, added: string): void {

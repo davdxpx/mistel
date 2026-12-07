@@ -16,7 +16,7 @@
   import { release } from '$lib/release/store.svelte';
   import { keyLabel, signable } from '$lib/settings/model';
   import { openSettings, settingsStore } from '$lib/settings/store.svelte';
-  import { inTauri } from '$lib/status.svelte';
+  import { inTauri, status } from '$lib/status.svelte';
   import { toasts } from '$lib/toasts.svelte';
   import type { Tab } from '$lib/tabs/types';
   import { workspace } from '$lib/workspace.svelte';
@@ -174,6 +174,12 @@
     untrack(() => release.withIndex(index, keys));
   });
 
+  // the title bar says what is released, as the board has it
+  $effect(() => {
+    status.detail = { screen: 'release', text: release.active ? `${o?.fileName ?? p?.fileName ?? 'New pack'}${version ? `, release ${vWord(version)}` : ''}` : 'Release and sign' };
+    return () => (status.detail = null);
+  });
+
   // a file or pack handed over from Packs, the Library or the palette, also while the screen shows
   $effect(() => {
     const h = handoff.release;
@@ -278,7 +284,7 @@
         </div>
         <div class="since">
           <span class="meta">The version players have now</span>
-          <div class="sel"><Select label="The version players have now" options={prevOptions} bind:value={() => prevValue, (v) => void choosePrevious(v)} /></div>
+          <div class="sel"><Select ariaLabel="The version players have now" options={prevOptions} bind:value={() => prevValue, (v) => void choosePrevious(v)} /></div>
         </div>
         {#each p?.changes ?? [] as c (c.kind + c.id)}
           <div class="crow" transition:slide={{ duration: ms(MID), easing: ease }}>
@@ -300,7 +306,7 @@
         {#if fixable.length}
           <div class="fix">
             <span class="meta">Works again in this version</span>
-            <div class="sel"><Select label="A cheat that works again" options={[{ value: '', label: release.pack ? 'Pick a file' : 'Pick a cheat' }, ...fixable.map((k) => ({ value: k.id, label: k.name === k.id ? k.id : `${k.name} (${k.id})` }))]} bind:value={fixPick} /></div>
+            <div class="sel"><Select ariaLabel="A cheat or file that works again" options={[{ value: '', label: release.pack ? 'Pick a file' : 'Pick a cheat' }, ...fixable.map((k) => ({ value: k.id, label: k.name === k.id ? k.id : `${k.name} (${k.id})` }))]} bind:value={fixPick} /></div>
             <Button disabled={!fixPick} onclick={() => { release.markFixed(fixPick, true); fixPick = ''; }}>Mark fixed</Button>
           </div>
         {/if}
@@ -359,7 +365,7 @@
           <span class="h3">Also update a pack</span>
           {#each holding as h (h.path)}
             <div class="prow">
-              <Checkbox bind:checked={() => release.packs.includes(h.path), (v) => { release.packs = v ? [...release.packs, h.path] : release.packs.filter((x) => x !== h.path); }}>
+              <Checkbox bind:checked={() => release.packs.includes(h.path), (v) => release.flipPack(h.path, v)}>
                 <span class="mono pname">{h.name}</span>
               </Checkbox>
               <span class="meta">{h.from ? `${vWord(h.from)} to ${vWord(h.to)}` : vWord(h.to)}</span>

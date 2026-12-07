@@ -219,6 +219,19 @@ pub fn key_rows(keys: &Keys, keychain_ok: bool) -> Result<Vec<KeyRow>> {
         .collect()
 }
 
+/// Takes a secret key file of `mistel keygen` into the keychain. A public key file is refused with what to do with it.
+pub fn import(keys: &Keys, path: &Path) -> Result<KeyInfo> {
+    if let Ok(text) = trust::read_key_file(path) {
+        if trust::parse_keys(&text, Some("x")).is_ok() {
+            return Err(Error::Key(
+                "this is a public key: signing needs the secret key file (.key) of mistel keygen. To trust its                  author, add it under Authors you trust"
+                    .into(),
+            ));
+        }
+    }
+    keys.import_file(path)
+}
+
 /// The largest backup file a restore reads.
 const MAX_BACKUP: u64 = 64 * 1024;
 
@@ -479,6 +492,10 @@ mod tests {
         save_public(&keys, &a.key_id, &public).unwrap();
         let pubtext = std::fs::read_to_string(&public).unwrap();
         assert!(pubtext.contains(&a.public) && !pubtext.contains("secret"));
+        // a public key file is no key to sign with, and says where it belongs
+        let e = import(&other, &public).unwrap_err().to_string();
+        assert!(e.contains("Authors you trust"), "{e}");
+        assert!(import(&other, &d.join("bin")).is_err());
     }
 
     #[test]

@@ -31,6 +31,13 @@
     if (found.length === 1 && s.section !== found[0]) s.section = found[0];
   });
 
+  // the title bar says the section, as the board has it
+  $effect(() => {
+    const label = SECTIONS.find((x) => x.id === s.section)?.label ?? '';
+    status.detail = { screen: 'settings', text: `Settings, ${label.toLowerCase()}` };
+    return () => (status.detail = null);
+  });
+
   onMount(() => {
     void s.load();
     library.start();

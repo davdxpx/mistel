@@ -574,12 +574,12 @@ fn key_note(prev: Option<(&[String], Option<&str>)>, keys: &[&KeyInfo], version:
         ),
         _ => note(
             format!(
-                "Signed with {}. From v{version} on, every version must carry one of {}.",
+                "Signed with {}. From v{version} on, every version must carry {}.",
                 names(keys),
                 if keys.len() == 1 {
-                    "its key"
+                    "this key"
                 } else {
-                    "these keys"
+                    "one of these keys"
                 }
             ),
             "ok",
@@ -920,12 +920,6 @@ fn plan_file(d: &Draft, cx: &Context) -> Result<FilePlan> {
             .filter(|n| !n.contains("--") && !n.starts_with("warning "))
             .cloned(),
     );
-    if previous.is_none() {
-        notes.push(
-            "No version players have is picked, so the entry names no added or removed cheats"
-                .into(),
-        );
-    }
 
     // what changed
     let name_in = |f: &MncfFile, id: &str| {
@@ -962,11 +956,16 @@ fn plan_file(d: &Draft, cx: &Context) -> Result<FilePlan> {
             .map(|x| ch("fixed", x, name_in(&new, x), None)),
     );
     if let Some(p) = &previous {
-        changes.extend(
-            e.renamed
-                .iter()
-                .map(|(a, b)| ch("renamed", b, name_in(&new, b), Some(name_in(p, a)))),
-        );
+        changes.extend(e.renamed.iter().map(|(a, b)| {
+            // the old name, or the old id where the name stayed
+            let was = Some(name_in(p, a)).filter(|w| *w != name_in(&new, b));
+            ch(
+                "renamed",
+                b,
+                name_in(&new, b),
+                was.or_else(|| Some(a.clone())),
+            )
+        }));
         changes.extend(
             e.removed
                 .iter()

@@ -411,7 +411,7 @@ async fn key_create(app: AppHandle, name: String) -> CoreResult<KeyInfo> {
 #[tauri::command]
 async fn key_import(app: AppHandle, path: PathBuf) -> CoreResult<KeyInfo> {
     let dir = config_dir(&app)?;
-    blocking_core(move || settings::app_keys(&dir).import_file(&path)).await
+    blocking_core(move || settings::import(&settings::app_keys(&dir), &path)).await
 }
 
 /// The text of a key's public key file.

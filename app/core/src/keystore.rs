@@ -202,7 +202,8 @@ impl Keys {
         let public = public_key(seed);
         let kid = key_id(&public);
         if keys.iter().any(|k| k.key_id == kid) {
-            return Err(Error::Key(format!("the key {} is there already", kid)));
+            let had = keys.iter().find(|k| k.key_id == kid).map_or("", |k| k.name.as_str());
+            return Err(Error::Key(format!("the key {} ({}) is there already", had, kid)));
         }
         self.store.put(&kid, seed)?;
         let info = KeyInfo {
