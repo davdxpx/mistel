@@ -36,6 +36,7 @@ describe('settings model', () => {
     expect(keyState(NEW, all)).toEqual({ text: 'Used for new releases', cls: 'ok' });
     expect(keyState(OLD, all).cls).toBe('mute');
     expect(keyState({ ...NEW, hasSecret: false }, all).text).toBe('No secret on this computer');
+    expect(keyState({ ...NEW, hasSecret: null }, all)).toEqual({ text: 'Signs once the keychain answers', cls: 'warn' });
     expect(keyState({ ...NEW, state: 'revoked', hasSecret: false }, all).text).toBe('Revoked');
     expect(keyLabel(MINE.key_id)).toBe('ed25519 7f3a…c21e');
   });
@@ -67,8 +68,9 @@ describe('settings model', () => {
     expect(defaultKeys(all, null)).toEqual([MINE.key_id, NEW.key_id]);
     // signed by someone else: none of ours
     expect(defaultKeys(all, ['ffffffffffffffff'])).toEqual([]);
-    // a key without its secret here signs nothing
+    // a key without its secret here, or with a keychain that does not answer, signs nothing
     expect(defaultKeys([{ ...NEW, hasSecret: false }], null)).toEqual([]);
+    expect(defaultKeys([{ ...NEW, hasSecret: null }], null)).toEqual([]);
     expect(defaultKeys([OLD], null)).toEqual([]);
   });
 

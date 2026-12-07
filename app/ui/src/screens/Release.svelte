@@ -322,7 +322,7 @@
           {@const isNew = own.some((x) => x.state === 'handing-over' && x.next === k.key_id)}
           <div class="krow">
             <Checkbox disabled={!signable(k)} bind:checked={() => release.keys.includes(k.key_id), (v) => release.flipKey(k.key_id, v)}>
-              <span class="kname">{k.name}{isNew ? ', new' : ''}{k.hasSecret === false ? ', no secret on this computer' : ''}</span>
+              <span class="kname">{k.name}{isNew ? ', new' : ''}{k.hasSecret === false ? ', no secret on this computer' : k.hasSecret === null ? ', the keychain does not answer' : ''}</span>
             </Checkbox>
             <span class="mono meta">{keyLabel(k.key_id)}</span>
           </div>

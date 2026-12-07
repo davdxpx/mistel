@@ -38,6 +38,7 @@ export function keyState(k: KeyRow, all: KeyRow[]): { text: string; cls: Tone } 
   if (k.state === 'revoked') return { text: 'Revoked', cls: 'bad' };
   if (k.state === 'retired') return { text: 'Retired, signs nothing', cls: 'mute' };
   if (k.hasSecret === false) return { text: 'No secret on this computer', cls: 'bad' };
+  if (k.hasSecret === null) return { text: 'Signs once the keychain answers', cls: 'warn' };
   if (k.state === 'handing-over') {
     const to = all.find((o) => o.key_id === k.next);
     return { text: `Handing over to ${to?.name ?? 'a new key'}`, cls: 'warn' };
@@ -45,8 +46,8 @@ export function keyState(k: KeyRow, all: KeyRow[]): { text: string; cls: Tone } 
   return { text: 'Used for new releases', cls: 'ok' };
 }
 
-/** Whether a key can sign on this computer. */
-export const signable = (k: KeyRow): boolean => (k.state === 'active' || k.state === 'handing-over') && k.hasSecret !== false;
+/** Whether a key can sign on this computer now: its secret is in a keychain that answers. */
+export const signable = (k: KeyRow): boolean => (k.state === 'active' || k.state === 'handing-over') && k.hasSecret === true;
 
 /** What a key signed among the library's files and packs: "4 files, 1 pack". */
 export function signsWords(kid: string, index: Index | null): string {
