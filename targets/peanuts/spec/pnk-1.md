@@ -231,6 +231,7 @@ Readers MUST enforce `[capabilities]` strictly against the archive payload:
 
 - `sha256`: 64 lower-case hexadecimal digits.
 - `impact`: one of `"meta"`, `"play"`, `"content"`, `"shaders"`, `"code"`.
+- `code_sha256` (optional): 64 lower-case hexadecimal digits. The digest of the part of the module whose change needs the rewriter. For `display` it covers the `[resolution]` and `[camera]` tables of `display/screen.toml` in canonical form (keys sorted, typed values; comments, spacing and key order do not count). Readers that do not know the key ignore it. A malformed value is a `schema:modules.code_sha256` error.
 
 How a module's canonical SHA-256 digest is computed:
 
@@ -414,6 +415,8 @@ Default impact mapping by module name (when computing diffs):
 | `code` | `profile`, `mods`, `readers` | Re-run rewriter stage (`profile.bin`); explicit update prompt. |
 
 The overall `UpdateImpact` of an update is the maximum impact across every module whose digest was added, removed, or changed, or `meta` if all modules match and only kit metadata changed (or `None` if identical).
+
+A module whose `sha256` changed takes the higher of its old and new declared `impact`, raised to `code` when it declares `code_sha256` and that digest changed, or when only one of the two kits declares it (the change cannot be ruled out then). An added module that declares `code_sha256` is `code`. So a `display` module declared as `content` asks for an Update pack only when its `[resolution]` or `[camera]` tables changed; UI re-anchoring alone stays an overlay pass.
 
 ## 10. Named game anchors (`profile/anchors.toml`, `pnk-anchors/1`)
 
