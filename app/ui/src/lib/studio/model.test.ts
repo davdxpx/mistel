@@ -23,6 +23,16 @@ import {
   targetDisplayLabel,
   trustBadge,
   validationHeadline,
+  deviceReportDraft,
+  exportChecks,
+  gateFor,
+  groupByGate,
+  INSET_PRESETS,
+  insetsFromText,
+  insetsToText,
+  KIT_RECIPE_LAYERS,
+  kitTierOf,
+  passDelta,
 } from './model';
 import type {
   ContentListReport,
@@ -285,5 +295,61 @@ describe('studio model helpers', () => {
     const devVal: TargetValidation = { ...bareVal, note: 'Verified connected test device serial SER1' };
     expect(validationHeadline(bareVal)).toContain('allowlisted');
     expect(validationHeadline(devVal)).toContain('verified on test device');
+  });
+});
+
+describe('Kit Studio model: gates, checks, insets, runs', () => {
+  it('gates mirror pnk-rust trust.rs for every tier', () => {
+    expect(gateFor('raw_code_cuts', 'local')).toBe('opt_in_off_by_default');
+    expect(gateFor('raw_code_cuts', 'trusted')).toBe('notice_required');
+    expect(gateFor('custom_readers', 'local')).toBe('opt_in_off_by_default');
+    expect(gateFor('typed_patches', 'local')).toBe('notice_required');
+    expect(gateFor('typed_patches', 'trusted')).toBe('auto_allowed');
+    expect(gateFor('native_screen_fill', 'local')).toBe('auto_allowed');
+    expect(gateFor('raw_code_cuts', 'official')).toBe('auto_allowed');
+    expect(gateFor('raw_code_cuts', 'local', false)).toBe('not_requested');
+    expect(kitTierOf('trusted_creator')).toBe('trusted');
+    expect(kitTierOf('local_unsigned')).toBe('local');
+    const g = groupByGate({ typed_patches: true, content_recipes: true, raw_code_cuts: false }, 'local');
+    expect(g.auto_allowed).toEqual(['content_recipes']);
+    expect(g.notice_required).toEqual(['typed_patches']);
+    expect(g.not_requested).toContain('raw_code_cuts');
+  });
+
+  it('checks before export follow the last report and problem', () => {
+    const open = exportChecks({ report: null, problem: null, signing: true });
+    expect(open.every((c) => c.state === 'open')).toBe(true);
+    const problem = { code: 'kit.mod_layer', title: '', fix: '', actions: [], severity: 'blocker' as const, step: 'export' as const, detail: '' };
+    const failed = exportChecks({ report: null, problem, signing: false });
+    expect(failed.find((c) => c.id === 'no_mod')?.state).toBe('fail');
+    expect(failed.find((c) => c.id === 'layers_known')?.state).toBe('open');
+  });
+
+  it('insets text and sliders agree', () => {
+    expect(insetsFromText('0.035,0,0,0')).toEqual({ left: 0.035, top: 0, right: 0, bottom: 0 });
+    expect(insetsFromText('')).toEqual({ left: 0, top: 0, right: 0, bottom: 0 });
+    expect(insetsFromText('0.9,x')).toEqual({ left: 0.25, top: 0, right: 0, bottom: 0 });
+    expect(insetsToText({ left: 0.015, top: 0.02, right: 0.015, bottom: 0.02 })).toBe('0.015,0.02,0.015,0.02');
+    expect(INSET_PRESETS.map((p) => p.id)).toEqual(['none', 'punch', 'round']);
+  });
+
+  it('compares a shape between runs and drafts a device report', () => {
+    const pass = (missing: number, p1: number | null) => ({
+      aspect: '20:9', started: true, stopped: true, durationSecs: 20, fpsSamples: [], fpsAvg: 59.6, fpsP1: p1,
+      missingShaders: Array.from({ length: missing }, (_, i) => `s${i}`), errorLines: [], screenshotPath: null, logExcerpt: [],
+    });
+    expect(passDelta(pass(4, 54.2), pass(0, 56.3))).toEqual({ missingFewer: 4, fpsP1Delta: 2.1 });
+    expect(passDelta(undefined, pass(0, 56))).toBeNull();
+    const draft = deviceReportDraft({ device: 'Example Handheld', gameVersion: '1.0.2', kitVersion: '1.0.1', pass: pass(2, 54), today: '2026-12-13' });
+    expect(draft.status).toBe('playable');
+    expect(draft.screenShape).toBe('20:9');
+    expect(draft.notes).toBe('2 shaders built during play');
+  });
+
+  it('the target headline trusts checkedOnDevice over the note', () => {
+    const base = { targetId: 'x', kind: 'android-adb' as const, allowed: true, saveIsolation: { envVar: 'DM_SAVE', strategy: 'copy', isolated: true, savePathHint: null }, note: 'verified on device' };
+    expect(validationHeadline({ ...base, checkedOnDevice: false })).toBe('Target allowlisted (device check runs on push/smoke)');
+    expect(validationHeadline({ ...base, checkedOnDevice: true })).toBe('Target verified on test device');
+    expect(KIT_RECIPE_LAYERS.map((l) => l.value)).toEqual(['kit_content', 'display']);
   });
 });

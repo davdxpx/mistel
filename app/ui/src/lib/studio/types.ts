@@ -25,6 +25,8 @@ export interface StudioProjectInfo {
   displayConfigPath: string | null;
   seedsDir: string;
   contentRecipes: string[];
+  /** The project's dump on this computer, checked on open. Older backends leave it out. */
+  dump?: DumpLink;
 }
 
 export interface ArtifactIdentity {
@@ -427,6 +429,58 @@ export interface StudioBackend {
     outDir: string | null,
     dryRun: boolean,
   ): Promise<SmokeReport>;
+  dumpLinkSet(projectDir: string, dumpDir: string): Promise<StudioProjectInfo>;
+  dumpLinkClear(projectDir: string): Promise<StudioProjectInfo>;
+  readImage(path: string): Promise<string>;
+  compatAddReport(projectDir: string, report: DeviceReportDraft): Promise<string>;
+}
+
+/** One button of a problem: a stable id the screen wires to an action, and its label. */
+export interface ProblemAction {
+  id: string;
+  label: string;
+}
+
+/** An error as Kit Studio shows it (app/core/src/problem.rs). */
+export interface Problem {
+  code: string;
+  title: string;
+  fix: string;
+  actions: ProblemAction[];
+  severity: 'warn' | 'blocker';
+  /** The Kit Studio step it belongs to, if any. */
+  step: StudioSubView | null;
+  /** The error's own text, for a bug report. */
+  detail: string;
+}
+
+export type DumpLinkState = 'unlinked' | 'linked' | 'missing' | 'other_build' | 'other_title';
+
+/** The project's dump on this computer (app/core/src/dump_link.rs); never stored in the project. */
+export interface DumpLink {
+  state: DumpLinkState;
+  path: string | null;
+  titleId: string | null;
+  mainBuild: string | null;
+  matchedVersion: string | null;
+  problem: Problem | null;
+}
+
+/** A device test result the creator confirms before it is appended to compat.toml. */
+export interface DeviceReportDraft {
+  device: string;
+  soc?: string | null;
+  gpu?: string | null;
+  driver?: string | null;
+  gameVersion: string;
+  kitVersion?: string | null;
+  appVersion?: string | null;
+  status: string;
+  fpsAvg?: number | null;
+  fpsP1?: number | null;
+  screenShape?: string | null;
+  testedOn?: string | null;
+  notes?: string | null;
 }
 
 export interface DumpModuleInfo {
@@ -511,6 +565,8 @@ export interface TargetValidation {
   allowed: boolean;
   saveIsolation: SaveIsolation;
   note: string;
+  /** True only when the target was found and checked on a device or as a local runtime. */
+  checkedOnDevice?: boolean;
 }
 
 export interface StudioLabDiscoveryReport {

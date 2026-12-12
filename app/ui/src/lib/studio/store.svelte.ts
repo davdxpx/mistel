@@ -1,5 +1,5 @@
 import { toasts } from '$lib/toasts.svelte';
-import { studioError, tauriStudio } from './api';
+import { studioError, studioProblem, tauriStudio } from './api';
 import {
   buildRecipeDraftPreview,
   exportableTargets,
@@ -10,8 +10,13 @@ import {
   parseSmokeSeconds,
   type RecipeDraftPreview,
 } from './model';
+import { insetsToText } from './model';
 import type {
   ContentApplyReport,
+  DeviceReportDraft,
+  DumpLink,
+  Problem,
+  SafeInsets,
   ContentListReport,
   ContentMergeReport,
   DisplayPlanReport,
@@ -66,6 +71,26 @@ export class StudioStore {
   openProjectBusy = $state(false);
   openProjectError = $state<string | null>(null);
   rehearseMode = $state(true);
+
+  /** The problem each step shows in place, from the last failed command of that step. */
+  problems = $state<Partial<Record<StudioSubView, Problem>>>({});
+  /** Device steps touch the device only after one confirmation per session. */
+  liveConfirmed = $state(false);
+  /** The first signed export of a session asks first. */
+  signConfirmed = $state(false);
+  /** The confirmation shown now, if any. */
+  pendingConfirm = $state<'live' | 'sign' | null>(null);
+
+  // Lab history: every live smoke run, newest last, for pictures and before/after.
+  labRuns = $state<SmokeReport[]>([]);
+  labRunIndex = $state(-1);
+  labPassIndex = $state(0);
+  labView = $state<'shot' | 'grid' | 'compare' | 'loop'>('shot');
+  labImages = $state<Record<string, string>>({});
+  compatDraft = $state<DeviceReportDraft | null>(null);
+  compatBusy = $state(false);
+  compatAdded = $state<string | null>(null);
+  dumpBusy2 = $state(false);
 
   // Init sub-view (Dump inspect -> Kit Project scaffold)
   initDumpDir = $state('');
@@ -173,6 +198,7 @@ export class StudioStore {
   aspect = $state('20:9');
   displayMode = $state<OperationMode>('handheld');
   insetsText = $state('');
+  insets = $state<SafeInsets>({ left: 0, top: 0, right: 0, bottom: 0 });
   panesJsonPath = $state('');
   displayBlytPath = $state('');
   displayBusy = $state(false);
@@ -227,6 +253,7 @@ export class StudioStore {
       if (seq !== this.#verifySeq) return null;
       this.verifyReport = null;
       this.verifyError = studioError(e);
+      this.#noteProblem(e, 'export');
       return null;
     } finally {
       if (seq === this.#verifySeq) this.verifying = false;
@@ -266,6 +293,7 @@ export class StudioStore {
       if (seq !== this.#exportSeq) return null;
       this.exportReport = null;
       this.exportError = studioError(e);
+      this.#noteProblem(e, 'export');
       return null;
     } finally {
       if (seq === this.#exportSeq) this.exporting = false;
@@ -310,6 +338,7 @@ export class StudioStore {
       if (seq !== this.#exportSeq) return null;
       this.exportReport = null;
       this.exportError = studioError(e);
+      this.#noteProblem(e, 'export');
       return null;
     } finally {
       if (seq === this.#exportSeq) this.exporting = false;
@@ -335,6 +364,7 @@ export class StudioStore {
       if (seq !== this.#diffSeq) return null;
       this.diffReport = null;
       this.diffError = studioError(e);
+      this.#noteProblem(e, 'export');
       return null;
     } finally {
       if (seq === this.#diffSeq) this.diffing = false;
@@ -365,6 +395,7 @@ export class StudioStore {
       if (seq !== this.#listSeq) return null;
       this.contentListReport = null;
       this.contentListError = studioError(e);
+      this.#noteProblem(e, 'content');
       return null;
     } finally {
       if (seq === this.#listSeq) this.contentListing = false;
@@ -437,6 +468,7 @@ export class StudioStore {
     } catch (e) {
       if (seq !== this.#saveSeq) return null;
       this.saveError = studioError(e);
+      this.#noteProblem(e, 'content');
       return null;
     } finally {
       if (seq === this.#saveSeq) this.saveBusy = false;
@@ -498,6 +530,7 @@ export class StudioStore {
       if (seq !== this.#contentSeq) return null;
       this.contentMergeReport = null;
       this.contentError = studioError(e);
+      this.#noteProblem(e, 'content');
       return null;
     } finally {
       if (seq === this.#contentSeq) this.contentBusy = false;
@@ -539,6 +572,7 @@ export class StudioStore {
       if (seq !== this.#contentSeq) return null;
       this.contentApplyReport = null;
       this.contentError = studioError(e);
+      this.#noteProblem(e, 'content');
       return null;
     } finally {
       if (seq === this.#contentSeq) this.contentBusy = false;
@@ -581,6 +615,7 @@ export class StudioStore {
       if (seq !== this.#displaySeq) return null;
       this.displayReport = null;
       this.displayError = studioError(e);
+      this.#noteProblem(e, 'display');
       return null;
     } finally {
       if (seq === this.#displaySeq) this.displayBusy = false;
@@ -628,6 +663,7 @@ export class StudioStore {
       if (seq !== this.#dumpSeq) return null;
       this.dumpReport = null;
       this.dumpError = studioError(e);
+      this.#noteProblem(e, 'init');
       return null;
     } finally {
       if (seq === this.#dumpSeq) this.dumpBusy = false;
@@ -648,6 +684,7 @@ export class StudioStore {
     if (info.contentRecipes.length) {
       this.addRecipes(info.contentRecipes);
     }
+    this.#applyDumpLink();
   }
 
   async openProject(projectDirOverride?: string): Promise<StudioProjectInfo | null> {
@@ -668,6 +705,7 @@ export class StudioStore {
     } catch (e) {
       if (seq !== this.#openSeq) return null;
       this.openProjectError = studioError(e);
+      this.#noteProblem(e, 'init');
       return null;
     } finally {
       if (seq === this.#openSeq) this.openProjectBusy = false;
@@ -721,6 +759,7 @@ export class StudioStore {
       if (seq !== this.#initSeq) return null;
       this.initReport = null;
       this.initError = studioError(e);
+      this.#noteProblem(e, 'init');
       return null;
     } finally {
       if (seq === this.#initSeq) this.initBusy = false;
@@ -746,6 +785,7 @@ export class StudioStore {
       return status;
     } catch (e) {
       this.labError = studioError(e);
+      this.#noteProblem(e, 'lab');
       return null;
     }
   }
@@ -774,6 +814,7 @@ export class StudioStore {
     } catch (e) {
       if (seq !== this.#labSeq) return;
       this.labError = studioError(e);
+      this.#noteProblem(e, 'lab');
     } finally {
       if (seq === this.#labSeq) this.labDiscovering = false;
     }
@@ -814,6 +855,7 @@ export class StudioStore {
       if (seq !== this.#validateSeq) return null;
       this.labValidation = null;
       this.labValidationError = studioError(e);
+      this.#noteProblem(e, 'lab');
       return null;
     } finally {
       if (seq === this.#validateSeq) this.labValidating = false;
@@ -844,6 +886,7 @@ export class StudioStore {
       if (seq !== this.#pushSeq) return null;
       this.labPushReport = null;
       this.labPushError = studioError(e);
+      this.#noteProblem(e, 'lab');
       return null;
     } finally {
       if (seq === this.#pushSeq) this.labPushing = false;
@@ -890,12 +933,20 @@ export class StudioStore {
       );
       if (seq !== this.#smokeSeq) return null;
       this.labSmokeReport = report;
+      this.clearProblem('lab');
+      if (!report.dryRun) {
+        this.labRuns = [...this.labRuns, report];
+        this.labRunIndex = this.labRuns.length - 1;
+        this.labPassIndex = Math.min(this.labPassIndex, Math.max(0, report.runs.length - 1));
+        for (const r of report.runs) void this.loadImage(r.screenshotPath);
+      }
       toasts.show(report.dryRun ? 'Smoke run planned (dry run)' : 'Save-isolated smoke run finished', 'ok');
       return report;
     } catch (e) {
       if (seq !== this.#smokeSeq) return null;
       this.labSmokeReport = null;
       this.labSmokeError = studioError(e);
+      this.#noteProblem(e, 'lab');
       return null;
     } finally {
       if (seq === this.#smokeSeq) this.labSmoking = false;
@@ -940,9 +991,162 @@ export class StudioStore {
       if (seq !== this.#pullSeq) return null;
       this.labPullReport = null;
       this.labPullError = studioError(e);
+      this.#noteProblem(e, 'lab');
       return null;
     } finally {
       if (seq === this.#pullSeq) this.labPulling = false;
+    }
+  }
+  #noteProblem(e: unknown, step: StudioSubView): void {
+    const p = studioProblem(e, step);
+    this.problems = { ...this.problems, [p.step ?? step]: p };
+  }
+
+  /** Forgets the problem of a step (after its action succeeded or the person dismissed it). */
+  clearProblem(step: StudioSubView): void {
+    if (!this.problems[step]) return;
+    const next = { ...this.problems };
+    delete next[step];
+    this.problems = next;
+  }
+
+  /** How many steps show a problem now (the sidebar badge). */
+  get problemCount(): number {
+    return Object.keys(this.problems).length;
+  }
+
+  /** The project's dump link on this computer, if a project is open. */
+  get dumpLink(): DumpLink | null {
+    return this.activeProject?.dump ?? null;
+  }
+
+  #applyDumpLink(): void {
+    const link = this.activeProject?.dump;
+    if (!link) return;
+    if (link.path && (link.state === 'linked' || link.state === 'other_build')) {
+      this.initDumpDir = link.path;
+      this.verifyDump = link.path;
+    }
+    if (link.problem) {
+      this.problems = { ...this.problems, init: { ...link.problem, step: 'init' } };
+    } else {
+      this.clearProblem('init');
+    }
+  }
+
+  /** Links a dump folder to the open project, on this computer only. */
+  async linkDump(dumpDir: string): Promise<boolean> {
+    const project = this.activeProject?.projectDir ?? this.projectDir.trim();
+    if (!project || !dumpDir.trim()) return false;
+    this.dumpBusy2 = true;
+    try {
+      const info = await this.#api.dumpLinkSet(project, dumpDir.trim());
+      this.activeProject = info;
+      this.#applyDumpLink();
+      toasts.show('Dump linked on this computer', 'ok');
+      return true;
+    } catch (e) {
+      this.#noteProblem(e, 'init');
+      return false;
+    } finally {
+      this.dumpBusy2 = false;
+    }
+  }
+
+  /** Forgets the open project's dump on this computer. */
+  async unlinkDump(): Promise<void> {
+    const project = this.activeProject?.projectDir;
+    if (!project) return;
+    try {
+      this.activeProject = await this.#api.dumpLinkClear(project);
+      this.clearProblem('init');
+    } catch (e) {
+      this.#noteProblem(e, 'init');
+    }
+  }
+
+  /** Sets the safe insets from the sliders and keeps the planner's text form in step. */
+  setInsets(next: SafeInsets): void {
+    this.insets = next;
+    this.insetsText = insetsToText(next);
+  }
+
+  /** Switches between Rehearse and Live. Going live asks once per session. */
+  setLive(live: boolean): void {
+    if (!live) {
+      this.rehearseMode = true;
+      return;
+    }
+    if (this.liveConfirmed) {
+      this.rehearseMode = false;
+      return;
+    }
+    this.pendingConfirm = 'live';
+  }
+
+  /** Answers the open confirmation. */
+  async answerConfirm(yes: boolean): Promise<void> {
+    const which = this.pendingConfirm;
+    this.pendingConfirm = null;
+    if (!yes || !which) return;
+    if (which === 'live') {
+      this.liveConfirmed = true;
+      this.rehearseMode = false;
+    } else {
+      this.signConfirmed = true;
+      await this.exportKit(false);
+    }
+  }
+
+  /**
+   * Checks (dry run) or exports the kit, signed when a key is chosen. The first signed export of a session asks
+   * first; a check never opens the key.
+   */
+  async exportKit(dryRun: boolean): Promise<UniversalExportReport | null> {
+    const signing = this.exportKeyId.trim() !== '';
+    if (signing && !dryRun && !this.signConfirmed) {
+      this.pendingConfirm = 'sign';
+      return null;
+    }
+    this.clearProblem('export');
+    const report = signing ? await this.exportSignedProject(dryRun) : await this.exportProject(dryRun);
+    if (report) this.clearProblem('export');
+    return report;
+  }
+
+  /** The smoke run shown now. */
+  get currentRun(): SmokeReport | null {
+    return this.labRuns[this.labRunIndex] ?? null;
+  }
+
+  /** Loads a screenshot for the viewer once; failures leave the pass without a picture. */
+  async loadImage(path: string | null | undefined): Promise<void> {
+    if (!path || this.labImages[path]) return;
+    try {
+      const url = await this.#api.readImage(path);
+      this.labImages = { ...this.labImages, [path]: url };
+    } catch {
+      // A missing picture is shown as "No screenshot" in place.
+    }
+  }
+
+  /** Appends the confirmed device report to the project's compat.toml. */
+  async addCompatReport(draft: DeviceReportDraft): Promise<boolean> {
+    const project = this.activeProject?.projectDir ?? this.projectDir.trim();
+    if (!project) return false;
+    this.compatBusy = true;
+    try {
+      await this.#api.compatAddReport(project, draft);
+      this.compatAdded = `${draft.device}, ${draft.screenShape ?? ''}`.trim();
+      this.compatDraft = null;
+      this.clearProblem('lab');
+      toasts.show('Device report added to compat.toml', 'ok');
+      return true;
+    } catch (e) {
+      this.#noteProblem(e, 'lab');
+      return false;
+    } finally {
+      this.compatBusy = false;
     }
   }
 }

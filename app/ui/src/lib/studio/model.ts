@@ -1,8 +1,13 @@
 import type {
   ContentListReport,
   ContentMergeReport,
+  DeviceReportDraft,
   LabTarget,
+  Problem,
   RecipeDraft,
+  SafeInsets,
+  SmokeAspectRun,
+  SmokeReport,
   RecipeKind,
   RecipeLayer,
   TargetInfo,
@@ -124,7 +129,11 @@ export function impactLabel(impact: string): ImpactInfo {
     case 'shaders':
       return { label: 'Shaders', tone: 'warn', summary: 'Shader maps or shader modules changed' };
     case 'code':
-      return { label: 'Code', tone: 'bad', summary: 'Typed patches, anchors, or profile code changed' };
+      return {
+        label: 'Code',
+        tone: 'bad',
+        summary: 'Typed patches, anchors, profile code, or the screen resolution and camera changed',
+      };
     default:
       return { label: impact || 'Unknown', tone: 'mute', summary: 'Unclassified change' };
   }
@@ -610,9 +619,180 @@ export function labTargetTone(target: LabTarget): BadgeTone {
 
 /** Accurate headline distinguishing a synthetic package allowlist check from a device-verified target. */
 export function validationHeadline(v: TargetValidation): string {
+  if (v.checkedOnDevice !== undefined) {
+    return v.checkedOnDevice ? 'Target verified on test device' : 'Target allowlisted (device check runs on push/smoke)';
+  }
+  // Older backends without checkedOnDevice: read the note.
   const note = v.note.toLowerCase();
   if (note.includes('device') || note.includes('serial') || note.includes('sandbox')) {
     return 'Target verified on test device';
   }
   return 'Target allowlisted (device check runs on push/smoke)';
+}
+
+/** The recipe layers Kit Studio writes. Mod recipes are the Mod editor's and never go into a kit. */
+export const KIT_RECIPE_LAYERS: { value: RecipeLayer; label: string }[] = [
+  { value: 'kit_content', label: 'kit_content' },
+  { value: 'display', label: 'display' },
+];
+
+/** Trust tiers a kit can be installed at (doc 02). */
+export type KitTier = 'official' | 'trusted' | 'local';
+/** Canonical capability gates, as pnk-rust trust.rs and pnk-java TrustEvaluator name them. */
+export type Gate = 'auto_allowed' | 'notice_required' | 'opt_in_off_by_default' | 'not_requested';
+
+export const GATE_ORDER: Gate[] = ['auto_allowed', 'notice_required', 'opt_in_off_by_default', 'not_requested'];
+
+/** What players read for each gate. */
+export const GATE_WORDS: Record<Gate, { title: string; tone: BadgeTone }> = {
+  auto_allowed: { title: 'Turns on with the kit', tone: 'ok' },
+  notice_required: { title: 'Shown before install', tone: 'warn' },
+  opt_in_off_by_default: { title: 'Off unless allowed', tone: 'bad' },
+  not_requested: { title: 'Not used by this kit', tone: 'mute' },
+};
+
+/** Capabilities in sheet order, with the words players read. */
+export const CAPABILITY_WORDS: Record<string, string> = {
+  content_recipes: 'Menu text and other content recipes',
+  native_screen_fill: 'Fills the whole screen, HUD to the edges',
+  runtime_tuning: 'Memory and performance settings',
+  typed_patches: 'Small, checked code fixes',
+  anchors: 'Hook points mods can attach to',
+  raw_code_cuts: 'Custom code the app cannot check by type',
+  custom_readers: 'Archive readers for this game',
+};
+
+// Tier 2 and tier 3 gates per capability, mirroring evaluate_capabilities in pnk-rust trust.rs.
+const GATE_RULES: Record<string, [Gate, Gate]> = {
+  runtime_tuning: ['auto_allowed', 'notice_required'],
+  typed_patches: ['auto_allowed', 'notice_required'],
+  raw_code_cuts: ['notice_required', 'opt_in_off_by_default'],
+  content_recipes: ['auto_allowed', 'auto_allowed'],
+  native_screen_fill: ['auto_allowed', 'auto_allowed'],
+  custom_readers: ['notice_required', 'opt_in_off_by_default'],
+  anchors: ['auto_allowed', 'notice_required'],
+};
+
+/** The gate a capability gets at a tier. Undeclared capabilities are not requested. */
+export function gateFor(cap: string, tier: KitTier, declared = true): Gate {
+  if (!declared) return 'not_requested';
+  if (tier === 'official') return 'auto_allowed';
+  const rule = GATE_RULES[cap];
+  if (!rule) return 'auto_allowed';
+  return tier === 'trusted' ? rule[0] : rule[1];
+}
+
+/** Maps a verify report's trust tier onto the three install tiers. */
+export function kitTierOf(trustTier: string | null | undefined): KitTier {
+  if (trustTier === 'official') return 'official';
+  if (trustTier === 'trusted_creator') return 'trusted';
+  return 'local';
+}
+
+/** Declared capabilities grouped by the gate players meet, in sheet order. */
+export function groupByGate(capabilities: Record<string, boolean>, tier: KitTier): Record<Gate, string[]> {
+  const out: Record<Gate, string[]> = { auto_allowed: [], notice_required: [], opt_in_off_by_default: [], not_requested: [] };
+  for (const cap of Object.keys(CAPABILITY_WORDS)) {
+    out[gateFor(cap, tier, capabilities[cap] === true)].push(cap);
+  }
+  return out;
+}
+
+/** One line of "Checks before export". `open` means not checked yet (run Check). */
+export interface ExportCheck {
+  id: string;
+  label: string;
+  state: 'ok' | 'fail' | 'open';
+}
+
+/**
+ * The checks shown before export, from the last Check or export report and the last problem. A failed export names
+ * its problem code; the check it belongs to turns red, the others stay as they were.
+ */
+export function exportChecks(input: {
+  report: UniversalExportReport | null;
+  problem: Problem | null;
+  signing: boolean;
+}): ExportCheck[] {
+  const code = input.problem?.code ?? '';
+  const ran = input.report !== null || code !== '';
+  const passed = input.report !== null && input.report.verifyReport.ok;
+  const state = (failCodes: string[], okWhen = passed): ExportCheck['state'] => {
+    if (failCodes.some((c) => code === c || code.startsWith(c + '.'))) return 'fail';
+    if (!ran) return 'open';
+    return okWhen ? 'ok' : code ? 'open' : 'fail';
+  };
+  return [
+    { id: 'zero', label: 'No game files, keys or compiled shaders', state: state(['forbidden', 'zero_data']) },
+    { id: 'order', label: input.signing ? 'kit.toml first, kit.sig second, both stored' : 'kit.toml first, stored', state: state(['container', 'zip']) },
+    { id: 'layers_known', label: 'Every recipe has a known layer', state: state(['recipe.unknown_layer']) },
+    { id: 'no_mod', label: 'No mod recipes in the kit', state: state(['kit.mod_layer']) },
+    { id: 'digests', label: 'Module digests match their files', state: state(['digest', 'schema']) },
+    { id: 'output', label: 'Output next to the project, not inside it', state: state(['export.output_inside']) },
+    { id: 'signer', label: input.signing ? 'Signed with a key of yours' : 'Unsigned: for your own tests', state: input.signing ? state(['sign.no_key', 'sign.key_locked']) : 'open' },
+  ];
+}
+
+/** Safe inset presets for the sliders (fractions of the screen per edge). */
+export const INSET_PRESETS: { id: string; label: string; insets: SafeInsets }[] = [
+  { id: 'none', label: 'None', insets: { left: 0, top: 0, right: 0, bottom: 0 } },
+  { id: 'punch', label: 'Punch-hole left', insets: { left: 0.035, top: 0, right: 0, bottom: 0 } },
+  { id: 'round', label: 'Rounded corners', insets: { left: 0.015, top: 0.02, right: 0.015, bottom: 0.02 } },
+];
+
+/** Reads `left,top,right,bottom` text into insets; empty or broken text is no insets. */
+export function insetsFromText(text: string): SafeInsets {
+  const parts = text.split(',').map((p) => Number.parseFloat(p.trim()));
+  const at = (i: number) => (Number.isFinite(parts[i]) ? Math.min(0.25, Math.max(0, parts[i])) : 0);
+  return { left: at(0), top: at(1), right: at(2), bottom: at(3) };
+}
+
+/** Writes insets as the `left,top,right,bottom` text the planner takes, or '' when all are zero. */
+export function insetsToText(i: SafeInsets): string {
+  const vals = [i.left, i.top, i.right, i.bottom];
+  if (vals.every((v) => v === 0)) return '';
+  return vals.map((v) => String(Math.round(v * 1000) / 1000)).join(',');
+}
+
+/** What changed for one shape between two smoke runs. */
+export interface PassDelta {
+  missingFewer: number;
+  fpsP1Delta: number | null;
+}
+
+export function passDelta(prev: SmokeAspectRun | undefined, cur: SmokeAspectRun): PassDelta | null {
+  if (!prev) return null;
+  const p1 = prev.fpsP1 !== null && cur.fpsP1 !== null ? Math.round((cur.fpsP1 - prev.fpsP1) * 10) / 10 : null;
+  return { missingFewer: prev.missingShaders.length - cur.missingShaders.length, fpsP1Delta: p1 };
+}
+
+/** The same shape in an earlier run, if it was played there. */
+export function previousPass(runs: SmokeReport[], runIndex: number, aspect: string): SmokeAspectRun | undefined {
+  for (let i = runIndex - 1; i >= 0; i--) {
+    const hit = runs[i].runs.find((r) => r.aspect === aspect && !runs[i].dryRun);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+/** A device report draft from a live pass, for the creator to confirm. */
+export function deviceReportDraft(input: {
+  device: string;
+  gameVersion: string;
+  kitVersion: string | null;
+  pass: SmokeAspectRun;
+  today: string;
+}): DeviceReportDraft {
+  const ok = input.pass.errorLines.length === 0;
+  return {
+    device: input.device,
+    gameVersion: input.gameVersion,
+    kitVersion: input.kitVersion,
+    status: ok ? 'playable' : 'ingame',
+    fpsAvg: input.pass.fpsAvg,
+    fpsP1: input.pass.fpsP1,
+    screenShape: input.pass.aspect,
+    testedOn: input.today,
+    notes: input.pass.missingShaders.length ? `${input.pass.missingShaders.length} shaders built during play` : null,
+  };
 }

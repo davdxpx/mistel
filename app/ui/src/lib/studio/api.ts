@@ -1,5 +1,8 @@
 import type {
   ContentApplyReport,
+  DeviceReportDraft,
+  Problem,
+  StudioSubView,
   ContentListReport,
   ContentMergeReport,
   DisplayPlanReport,
@@ -26,6 +29,44 @@ import type {
 async function invoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   const { invoke } = await import('@tauri-apps/api/core');
   return invoke<T>(cmd, args);
+}
+
+const STEPS: StudioSubView[] = ['init', 'content', 'display', 'lab', 'export'];
+
+/**
+ * The problem for a failed Studio command. The core sends one with every error (`problem`); an error from elsewhere
+ * (a plain string, a dialog failure) becomes a plain problem with its text as the detail.
+ */
+export function studioProblem(e: unknown, fallbackStep: StudioSubView | null = null): Problem {
+  const rec = e && typeof e === 'object' ? (e as Record<string, unknown>) : null;
+  const p = rec && rec.problem && typeof rec.problem === 'object' ? (rec.problem as Record<string, unknown>) : null;
+  const detail = studioError(e);
+  if (p && typeof p.title === 'string' && typeof p.fix === 'string') {
+    const step = typeof p.step === 'string' && (STEPS as string[]).includes(p.step) ? (p.step as StudioSubView) : fallbackStep;
+    const actions = Array.isArray(p.actions)
+      ? p.actions
+          .filter((a): a is { id: string; label: string } => !!a && typeof a.id === 'string' && typeof a.label === 'string')
+          .map((a) => ({ id: a.id, label: a.label }))
+      : [];
+    return {
+      code: typeof p.code === 'string' ? p.code : 'error',
+      title: p.title,
+      fix: p.fix,
+      actions,
+      severity: p.severity === 'warn' ? 'warn' : 'blocker',
+      step,
+      detail: typeof p.detail === 'string' ? p.detail : detail,
+    };
+  }
+  return {
+    code: rec && typeof rec.code === 'string' ? rec.code : 'error',
+    title: 'Something went wrong',
+    fix: 'See the detail below. It names what Mistel could not do.',
+    actions: [],
+    severity: 'blocker',
+    step: fallbackStep,
+    detail,
+  };
 }
 
 export function studioError(e: unknown): string {
@@ -92,6 +133,11 @@ export const tauriStudio: StudioBackend = {
     invoke<LabPushReport>('studio_lab_push', { adb, targetId, artifactPath, dryRun }),
   labPullSeeds: (adb, targetId, titleId, outDir, dryRun) =>
     invoke<LabPullReport>('studio_lab_pull_seeds', { adb, targetId, titleId, outDir, dryRun }),
+  dumpLinkSet: (projectDir, dumpDir) => invoke<StudioProjectInfo>('studio_dump_link_set', { projectDir, dumpDir }),
+  dumpLinkClear: (projectDir) => invoke<StudioProjectInfo>('studio_dump_link_clear', { projectDir }),
+  readImage: (path) => invoke<string>('studio_read_image', { path }),
+  compatAddReport: (projectDir, report: DeviceReportDraft) =>
+    invoke<string>('studio_compat_add_report', { projectDir, report }),
   labSmoke: (adb, targetId, titleId, aspects, seconds, outDir, dryRun) =>
     invoke<SmokeReport>('studio_lab_smoke', {
       adb,

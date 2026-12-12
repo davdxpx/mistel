@@ -371,6 +371,42 @@ function makeBackend(over: Partial<StudioBackend> = {}): StudioBackend {
       plannedCommands: ['adb -s SER1 shell am start ...'],
       warnings: [],
     })),
+    dumpLinkSet: vi.fn(async (projectDir, dumpDir) => ({
+      projectDir,
+      manifestPath: `${projectDir}/mistel.toml`,
+      sourceFormat: 'mistel-project/1',
+      id: 'mistel/0100000000abc000',
+      titleId: '0100000000ABC000',
+      name: 'Opened Kit',
+      version: '1.0.2',
+      engine: 'ue4',
+      romfsMarker: null,
+      builds: ['1.0.2'],
+      hasDisplayConfig: true,
+      displayConfigPath: `${projectDir}/display/screen.toml`,
+      seedsDir: `${projectDir}/seeds`,
+      contentRecipes: [],
+      dump: { state: 'linked' as const, path: dumpDir, titleId: '0100000000ABC000', mainBuild: 'A1B2C3D4', matchedVersion: '1.0.2', problem: null },
+    })),
+    dumpLinkClear: vi.fn(async (projectDir) => ({
+      projectDir,
+      manifestPath: `${projectDir}/mistel.toml`,
+      sourceFormat: 'mistel-project/1',
+      id: 'mistel/0100000000abc000',
+      titleId: '0100000000ABC000',
+      name: 'Opened Kit',
+      version: '1.0.2',
+      engine: 'ue4',
+      romfsMarker: null,
+      builds: ['1.0.2'],
+      hasDisplayConfig: true,
+      displayConfigPath: null,
+      seedsDir: `${projectDir}/seeds`,
+      contentRecipes: [],
+      dump: { state: 'unlinked' as const, path: null, titleId: null, mainBuild: null, matchedVersion: null, problem: null },
+    })),
+    readImage: vi.fn(async (path) => `data:image/png;base64,${path.length}`),
+    compatAddReport: vi.fn(async () => 'format = "pnk-compat/1"\n'),
     ...over,
   };
 }
@@ -635,5 +671,115 @@ describe('StudioStore', () => {
 
     const pullRep = await s.pullLabSeeds('/managed/adb');
     expect(pullRep?.files[0].name).toBe('turnip.seed');
+  });
+});
+
+describe('Kit Studio next steps', () => {
+  beforeEach(() => {
+    toasts.list = [];
+  });
+
+  it('shows a coded core error as a problem in its step and clears it on success', async () => {
+    const coded = {
+      kind: 'coded',
+      code: 'kit.mod_layer',
+      message: 'content/x.toml: layer mod is not allowed in a .pnk',
+      problem: {
+        code: 'kit.mod_layer',
+        title: 'A mod recipe is in this kit project',
+        fix: 'Mod recipes belong in a .mnmf.',
+        actions: [{ id: 'open_recipe', label: 'Open the recipe' }],
+        severity: 'blocker',
+        step: 'export',
+        detail: 'content/x.toml: layer mod is not allowed in a .pnk',
+      },
+    };
+    let fail = true;
+    const api = makeBackend({
+      exportProject: vi.fn(async () => {
+        if (fail) throw coded;
+        return (await makeBackend().exportProject('peanuts', 'proj', 'out.pnk', true));
+      }),
+    });
+    const s = new StudioStore(api);
+    s.projectDir = 'proj';
+    s.exportTarget = 'peanuts';
+    await s.exportKit(true);
+    expect(s.problems.export?.code).toBe('kit.mod_layer');
+    expect(s.problems.export?.actions[0].id).toBe('open_recipe');
+    expect(s.problemCount).toBe(1);
+    fail = false;
+    await s.exportKit(true);
+    expect(s.problems.export).toBeUndefined();
+  });
+
+  it('asks once per session before the first signed export and never for a check', async () => {
+    const api = makeBackend();
+    const s = new StudioStore(api);
+    s.projectDir = 'proj';
+    s.exportTarget = 'peanuts';
+    s.exportOutput = 'out.pnk';
+    s.exportKeyId = 'key-1';
+    await s.exportKit(true);
+    expect(s.pendingConfirm).toBeNull();
+    expect(api.exportSignedProject).toHaveBeenCalledWith('peanuts', 'proj', 'out.pnk', 'key-1', true);
+
+    await s.exportKit(false);
+    expect(s.pendingConfirm).toBe('sign');
+    expect(api.exportSignedProject).toHaveBeenCalledTimes(1);
+    await s.answerConfirm(true);
+    expect(api.exportSignedProject).toHaveBeenLastCalledWith('peanuts', 'proj', 'out.pnk', 'key-1', false);
+    await s.exportKit(false);
+    expect(s.pendingConfirm).toBeNull();
+    expect(api.exportSignedProject).toHaveBeenCalledTimes(3);
+  });
+
+  it('goes live only after one confirmation and cancel keeps rehearse', async () => {
+    const s = new StudioStore(makeBackend());
+    s.setLive(true);
+    expect(s.pendingConfirm).toBe('live');
+    await s.answerConfirm(false);
+    expect(s.rehearseMode).toBe(true);
+    s.setLive(true);
+    await s.answerConfirm(true);
+    expect(s.rehearseMode).toBe(false);
+    s.setLive(false);
+    s.setLive(true);
+    expect(s.pendingConfirm).toBeNull();
+    expect(s.rehearseMode).toBe(false);
+  });
+
+  it('links a dump to the open project and fills the dump-reading steps from it', async () => {
+    const s = new StudioStore(makeBackend());
+    await s.openProject('proj');
+    expect(await s.linkDump('dumps/0100000000ABC000')).toBe(true);
+    expect(s.dumpLink?.state).toBe('linked');
+    expect(s.initDumpDir).toBe('dumps/0100000000ABC000');
+    expect(s.verifyDump).toBe('dumps/0100000000ABC000');
+    await s.unlinkDump();
+    expect(s.dumpLink?.state).toBe('unlinked');
+  });
+
+  it('keeps live smoke runs as history and loads their screenshots', async () => {
+    const api = makeBackend();
+    const s = new StudioStore(api);
+    s.labSelectedTargetId = 'android-adb:T1:dev.nxnative.android.test.peanuts';
+    s.labTitleId = '0100000000ABC000';
+    s.rehearseMode = false;
+    await s.runLabSmoke(null);
+    await s.runLabSmoke(null);
+    const live = s.labRuns.length;
+    s.rehearseMode = true;
+    await s.runLabSmoke(null);
+    expect(s.labRuns.length).toBe(live);
+    expect(s.labRunIndex).toBe(live - 1);
+  });
+
+  it('sliders write the planner insets text', () => {
+    const s = new StudioStore(makeBackend());
+    s.setInsets({ left: 0.035, top: 0, right: 0, bottom: 0 });
+    expect(s.insetsText).toBe('0.035,0,0,0');
+    s.setInsets({ left: 0, top: 0, right: 0, bottom: 0 });
+    expect(s.insetsText).toBe('');
   });
 });
