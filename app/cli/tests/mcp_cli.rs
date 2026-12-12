@@ -1,10 +1,13 @@
 //! Integration tests for `mistel-cli` subcommands and piped stdio MCP JSON-RPC 2.0 round-trips.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use mistel_core::content_patch::{compress_yaz0, Endian, MsbtFile, SarcArchive};
+use mistel_core::content_patch::{
+    compress_yaz0, BymlFile, BymlValue, Endian, MsbtFile, SarcArchive,
+};
 use mistel_core::kit_verify::compute_module_sha256;
 use mncf::zip::write_stored;
 use serde_json::{json, Value};
@@ -333,8 +336,22 @@ fn create_synthetic_szs_and_recipes(root: &Path) -> (PathBuf, PathBuf, PathBuf) 
     )
     .serialize()
     .unwrap();
+    let mut racing = BTreeMap::new();
+    racing.insert("MaxSpeed".to_string(), BymlValue::Float(100.0));
+    racing.insert("Enabled".to_string(), BymlValue::Bool(true));
+    let mut items = BTreeMap::new();
+    items.insert("Frequency".to_string(), BymlValue::Float(1.0));
+    let mut byml_root = BTreeMap::new();
+    byml_root.insert("Racing".to_string(), BymlValue::Hash(racing));
+    byml_root.insert("Items".to_string(), BymlValue::Hash(items));
+    let byml_bytes = BymlFile::new_hash(Endian::Little, 3, byml_root)
+        .unwrap()
+        .serialize()
+        .unwrap();
+
     let mut sarc = SarcArchive::new(Endian::Little);
     sarc.add_entry("Common.msbt", msbt);
+    sarc.add_entry("Params.byml", byml_bytes);
     sarc.add_entry("Untouched.bin", b"SYNTHETIC_BIN_DATA".to_vec());
     let szs = compress_yaz0(&sarc.serialize().unwrap(), 0x2000, 0).unwrap();
 
@@ -461,6 +478,8 @@ fn mcp_stdio_roundtrip_and_guardrails() {
         vec![
             "dump.inspect",
             "lab.targets",
+            "lab.push_artifact",
+            "lab.pull_seeds",
             "check.file",
             "kit.verify",
             "kit.export",
@@ -917,6 +936,46 @@ fn mcp_stdio_roundtrip_and_guardrails() {
     );
     assert!(sign_resp.get("error").is_some());
 
+    // 13. Unconditional refusal of dev.nxnative.android.peanuts over MCP
+    for (req_id, tool_name, args) in [
+        (
+            22,
+            "lab.push_artifact",
+            json!({
+                "target": "dev.nxnative.android.peanuts",
+                "artifact": uni_pnk.to_string_lossy()
+            }),
+        ),
+        (
+            23,
+            "lab.pull_seeds",
+            json!({
+                "target": "android-adb:SYNTH0001TEST:dev.nxnative.android.peanuts",
+                "title_id": "0100000000ABC000",
+                "out_dir": root.join("refused-seeds").to_string_lossy()
+            }),
+        ),
+    ] {
+        let ref_resp = send_and_recv(
+            &mut stdin,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": args
+                }
+            }),
+        );
+        assert_eq!(ref_resp["result"]["isError"], true);
+        assert!(ref_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("release build"));
+    }
+
     // Clean EOF shutdown
     drop(stdin);
     let status = child.wait().unwrap();
@@ -1316,6 +1375,263 @@ fn cli_subcommands_emit_expected_json() {
         .unwrap();
     assert!(!out.status.success());
     assert!(!root.join("bad.mnmf").exists());
+
+    // BYML content list, conflict-free multi-recipe preview & apply inside .szs
+    let byml_r1 = root.join("byml-r1.toml");
+    write_file(
+        &byml_r1,
+        b"format = \"mistel-content-patch/1\"\n\
+          layer = \"kit_content\"\n\n\
+          [[patch]]\n\
+          id = \"byml-speed\"\n\
+          kind = \"byml\"\n\
+          target = \"Common.szs!Params.byml\"\n\
+          expect_format = \"byml\"\n\n\
+          [patch.entries]\n\
+          \"Racing/MaxSpeed\" = 125.0\n",
+    );
+    let byml_r2 = root.join("byml-r2.toml");
+    write_file(
+        &byml_r2,
+        b"format = \"mistel-content-patch/1\"\n\
+          layer = \"mod\"\n\n\
+          [[patch]]\n\
+          id = \"byml-items\"\n\
+          kind = \"byml\"\n\
+          target = \"Common.szs!Params.byml\"\n\
+          expect_format = \"byml\"\n\n\
+          [patch.entries]\n\
+          \"Items/Frequency\" = 1.5\n",
+    );
+    let out = Command::new(cli_bin())
+        .args([
+            "content",
+            "list",
+            &szs_path.to_string_lossy(),
+            "--inner",
+            "Params.byml",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let byml_list: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(byml_list["format"], "byml");
+    assert_eq!(byml_list["entries"]["Racing/MaxSpeed"], "100");
+
+    let byml_overlay = root.join("overlay").join("CommonByml.szs");
+    let out = Command::new(cli_bin())
+        .args([
+            "content",
+            "apply",
+            "--input",
+            &szs_path.to_string_lossy(),
+            "--output",
+            &byml_overlay.to_string_lossy(),
+            "--recipe",
+            &byml_r1.to_string_lossy(),
+            "--recipe",
+            &byml_r2.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let byml_apply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(byml_apply["merge"]["conflicts"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let out = Command::new(cli_bin())
+        .args([
+            "content",
+            "list",
+            &byml_overlay.to_string_lossy(),
+            "--inner",
+            "Params.byml",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let byml_after: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(byml_after["entries"]["Racing/MaxSpeed"], "125");
+    assert_eq!(byml_after["entries"]["Items/Frequency"], "1.5");
+
+    // BLYT layout extraction from .szs!layout.bflyt via `display plan --blyt`
+    let build_flyt = || -> Vec<u8> {
+        let mut secs: Vec<Vec<u8>> = Vec::new();
+        let mut lyt1 = Vec::new();
+        lyt1.extend_from_slice(b"lyt1");
+        lyt1.extend_from_slice(&20u32.to_le_bytes());
+        lyt1.push(1);
+        lyt1.extend_from_slice(&[0u8; 3]);
+        lyt1.extend_from_slice(&1280.0f32.to_le_bytes());
+        lyt1.extend_from_slice(&720.0f32.to_le_bytes());
+        secs.push(lyt1);
+
+        let pan_like = |magic: &[u8; 4], name: &str, tx: f32, ty: f32, w: f32, h: f32| -> Vec<u8> {
+            let mut b = Vec::with_capacity(0x54);
+            b.extend_from_slice(magic);
+            b.extend_from_slice(&0x54u32.to_le_bytes());
+            b.extend_from_slice(&[1, 0, 255, 0]);
+            let mut nb = [0u8; 24];
+            nb[..name.len()].copy_from_slice(name.as_bytes());
+            b.extend_from_slice(&nb);
+            b.extend_from_slice(&[0u8; 8]);
+            for f in [tx, ty, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, w, h] {
+                b.extend_from_slice(&f.to_le_bytes());
+            }
+            b
+        };
+        secs.push(pan_like(b"pic1", "P_Bg", 0.0, 0.0, 1280.0, 720.0));
+        secs.push(pan_like(b"pan1", "N_HudTL", -460.0, 300.0, 300.0, 60.0));
+
+        let body: usize = secs.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(20 + body);
+        out.extend_from_slice(b"FLYT\xFF\xFE");
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0x0502_0000u32.to_le_bytes());
+        out.extend_from_slice(&((20 + body) as u32).to_le_bytes());
+        out.extend_from_slice(&(secs.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        for s in secs {
+            out.extend_from_slice(&s);
+        }
+        out
+    };
+    let mut hud_sarc = SarcArchive::new(Endian::Little);
+    hud_sarc.add_entry("blyt/Hud.bflyt", build_flyt());
+    let hud_szs = root.join("Hud.szs");
+    write_file(
+        &hud_szs,
+        &compress_yaz0(&hud_sarc.serialize().unwrap(), 0x2000, 0).unwrap(),
+    );
+    let blyt_spec = format!("{}!blyt/Hud.bflyt", hud_szs.display());
+    let out = Command::new(cli_bin())
+        .args([
+            "display",
+            "plan",
+            &screen_toml.to_string_lossy(),
+            "--aspect",
+            "20:9",
+            "--insets",
+            "0.05,0,0.02,0.02",
+            "--blyt",
+            &blyt_spec,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let blyt_plan: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(blyt_plan["ui"]["panes"][0]["anchor"], "full_bleed_cover");
+    assert_eq!(blyt_plan["ui"]["panes"][1]["anchor"], "top_left");
+    assert_eq!(blyt_plan["ui"]["panes"][1]["safeAreaClamped"], true);
+
+    // Lab push & pull-seeds via DesktopLocalBackend (MISTEL_DESKTOP_TARGETS) + release refusal
+    let desktop_sandbox = root.join("pc-sandbox");
+    let desktop_seeds = desktop_sandbox.join("seeds").join("0100000000ABC000");
+    std::fs::create_dir_all(&desktop_seeds).unwrap();
+    write_file(&desktop_seeds.join("boot.seed"), b"BOOT_SEED_V1");
+    let desktop_exe = root.join("pc-test.bin");
+    write_file(&desktop_exe, b"exe");
+    let desktop_cfg = root.join("desktop-targets.json");
+    write_file(
+        &desktop_cfg,
+        serde_json::to_vec(&json!([{
+            "id": "pc-test",
+            "label": "PC Test",
+            "executable": desktop_exe,
+            "saveSandboxDir": desktop_sandbox,
+            "testOnly": true
+        }]))
+        .unwrap()
+        .as_slice(),
+    );
+
+    let out = Command::new(cli_bin())
+        .args([
+            "lab",
+            "push",
+            &cli_uni_pnk.to_string_lossy(),
+            "--target",
+            "dev.nxnative.android.peanuts",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let out = Command::new(cli_bin())
+        .args([
+            "lab",
+            "pull-seeds",
+            "--target",
+            "dev.nxnative.android.peanuts",
+            "--title",
+            "0100000000ABC000",
+            "--out",
+            &root.join("refused-out").to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+
+    let out = Command::new(cli_bin())
+        .args([
+            "lab",
+            "push",
+            &cli_uni_pnk.to_string_lossy(),
+            "--target",
+            "desktop-local:pc-test",
+            "--json",
+        ])
+        .env("MISTEL_DESKTOP_TARGETS", &desktop_cfg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let push_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(push_json["pushed"], true);
+    assert!(desktop_sandbox
+        .join("incoming")
+        .join("cli-uni.pnk")
+        .is_file());
+
+    let pulled_dir = root.join("cli-pulled-seeds");
+    let out = Command::new(cli_bin())
+        .args([
+            "lab",
+            "pull-seeds",
+            "--target",
+            "desktop-local:pc-test",
+            "--title",
+            "0100000000ABC000",
+            "--out",
+            &pulled_dir.to_string_lossy(),
+            "--json",
+        ])
+        .env("MISTEL_DESKTOP_TARGETS", &desktop_cfg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pull_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(pull_json["pulledCount"], 1);
+    assert_eq!(
+        std::fs::read(pulled_dir.join("boot.seed")).unwrap(),
+        b"BOOT_SEED_V1"
+    );
 
     std::fs::remove_dir_all(&root).unwrap();
 }

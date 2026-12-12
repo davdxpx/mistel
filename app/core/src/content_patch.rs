@@ -1,9 +1,9 @@
 //! Declarative, zero-game-data, conflict-free structured content patch and merge engine.
 //!
 //! Supports Nintendo `MSBT` (`MsgStdBn`, little-endian and big-endian UTF-16/UTF-8),
-//! Nintendo `SARC` (`SFAT`/`SFNT`) containers with transparent `Yaz0` decompression and
-//! repacking, structured `JSON` merge/path patching, and `INI` (`ue_ini`) section/key
-//! patching driven by `mistel-content-patch/1` TOML recipes.
+//! Nintendo `BYML` (`BY`/`YB`, versions 2..=7), Nintendo `SARC` (`SFAT`/`SFNT`) containers
+//! with transparent `Yaz0` decompression and repacking, structured `JSON` merge/path patching,
+//! and `INI` (`ue_ini`) section/key patching driven by `mistel-content-patch/1` TOML recipes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -27,8 +27,12 @@ pub const MAX_MSBT_ENTRIES: usize = 65_536;
 pub const MAX_MSBT_SECTIONS: usize = 64;
 /// Maximum number of label hash buckets in an MSBT `LBL1` section.
 pub const MAX_MSBT_BUCKETS: usize = 65_536;
+/// Maximum recursion depth when parsing or serializing nested `BYML` containers.
+pub const MAX_BYML_DEPTH: usize = 64;
+/// Maximum number of entries in a single `BYML` array, hash, or string table.
+pub const MAX_BYML_CONTAINER_ENTRIES: usize = 1_000_000;
 
-/// Byte order used by Nintendo binary formats (`MSBT`, `SARC`).
+/// Byte order used by Nintendo binary formats (`MSBT`, `SARC`, `BYML`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Endian {
@@ -37,7 +41,7 @@ pub enum Endian {
 }
 
 impl Endian {
-    fn from_bom(b0: u8, b1: u8) -> Option<Self> {
+    pub(crate) fn from_bom(b0: u8, b1: u8) -> Option<Self> {
         match [b0, b1] {
             [0xFF, 0xFE] => Some(Self::Little),
             [0xFE, 0xFF] => Some(Self::Big),
@@ -45,14 +49,14 @@ impl Endian {
         }
     }
 
-    fn bom_bytes(self) -> [u8; 2] {
+    pub(crate) fn bom_bytes(self) -> [u8; 2] {
         match self {
             Self::Little => [0xFF, 0xFE],
             Self::Big => [0xFE, 0xFF],
         }
     }
 
-    fn read_u16(self, bytes: &[u8]) -> u16 {
+    pub(crate) fn read_u16(self, bytes: &[u8]) -> u16 {
         let arr = [bytes[0], bytes[1]];
         match self {
             Self::Little => u16::from_le_bytes(arr),
@@ -60,7 +64,7 @@ impl Endian {
         }
     }
 
-    fn read_u32(self, bytes: &[u8]) -> u32 {
+    pub(crate) fn read_u32(self, bytes: &[u8]) -> u32 {
         let arr = [bytes[0], bytes[1], bytes[2], bytes[3]];
         match self {
             Self::Little => u32::from_le_bytes(arr),
@@ -68,17 +72,52 @@ impl Endian {
         }
     }
 
-    fn write_u16(self, v: u16, out: &mut Vec<u8>) {
+    pub(crate) fn write_u16(self, v: u16, out: &mut Vec<u8>) {
         match self {
             Self::Little => out.extend_from_slice(&v.to_le_bytes()),
             Self::Big => out.extend_from_slice(&v.to_be_bytes()),
         }
     }
 
-    fn write_u32(self, v: u32, out: &mut Vec<u8>) {
+    pub(crate) fn write_u32(self, v: u32, out: &mut Vec<u8>) {
         match self {
             Self::Little => out.extend_from_slice(&v.to_le_bytes()),
             Self::Big => out.extend_from_slice(&v.to_be_bytes()),
+        }
+    }
+
+    fn read_u64(self, bytes: &[u8]) -> u64 {
+        let arr = [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]];
+        match self {
+            Self::Little => u64::from_le_bytes(arr),
+            Self::Big => u64::from_be_bytes(arr),
+        }
+    }
+
+    fn write_u64(self, v: u64, out: &mut Vec<u8>) {
+        match self {
+            Self::Little => out.extend_from_slice(&v.to_le_bytes()),
+            Self::Big => out.extend_from_slice(&v.to_be_bytes()),
+        }
+    }
+
+    fn read_u24(self, bytes: &[u8]) -> u32 {
+        match self {
+            Self::Little => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]),
+            Self::Big => u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]),
+        }
+    }
+
+    fn write_u24(self, v: u32, out: &mut Vec<u8>) {
+        match self {
+            Self::Little => {
+                let le = v.to_le_bytes();
+                out.extend_from_slice(&le[0..3]);
+            }
+            Self::Big => {
+                let be = v.to_be_bytes();
+                out.extend_from_slice(&be[1..4]);
+            }
         }
     }
 }
@@ -1093,6 +1132,685 @@ pub fn list_msbt_entries(data: &[u8]) -> Result<BTreeMap<String, String>> {
 }
 
 // ---------------------------------------------------------------------------
+// Nintendo BYML (`BY`/`YB`, versions 2..=7) parser, serializer, and path merger
+// ---------------------------------------------------------------------------
+
+const BYML_TYPE_STRING: u8 = 0xA0;
+const BYML_TYPE_ARRAY: u8 = 0xC0;
+const BYML_TYPE_HASH: u8 = 0xC1;
+const BYML_TYPE_STRING_TABLE: u8 = 0xC2;
+const BYML_TYPE_BOOL: u8 = 0xD0;
+const BYML_TYPE_INT: u8 = 0xD1;
+const BYML_TYPE_FLOAT: u8 = 0xD2;
+const BYML_TYPE_UINT: u8 = 0xD3;
+const BYML_TYPE_INT64: u8 = 0xD4;
+const BYML_TYPE_UINT64: u8 = 0xD5;
+const BYML_TYPE_DOUBLE: u8 = 0xD6;
+const BYML_TYPE_NULL: u8 = 0xFF;
+
+/// Typed value node inside a Nintendo `BYML` (`BY`/`YB`) document.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BymlValue {
+    Null,
+    Bool(bool),
+    Int(i32),
+    Float(f32),
+    UInt(u32),
+    Int64(i64),
+    UInt64(u64),
+    Double(f64),
+    String(String),
+    Array(Vec<BymlValue>),
+    Hash(BTreeMap<String, BymlValue>),
+}
+
+/// Parsed Nintendo `BYML` (`BY`/`YB`) binary parameter document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BymlFile {
+    pub endian: Endian,
+    pub version: u16,
+    pub root: BymlValue,
+}
+
+/// Returns true if `data` begins with a valid `BYML` (`BY`/`YB`) header and version `2..=7`.
+pub fn is_byml(data: &[u8]) -> bool {
+    if data.len() < 16 {
+        return false;
+    }
+    let endian = match &data[0..2] {
+        b"BY" => Endian::Big,
+        b"YB" => Endian::Little,
+        _ => return false,
+    };
+    let version = endian.read_u16(&data[2..4]);
+    (2..=7).contains(&version)
+}
+
+fn parse_byml_string_table(data: &[u8], offset: usize, endian: Endian) -> Result<Vec<String>> {
+    if offset.checked_add(4).is_none_or(|end| end > data.len()) {
+        return Err(Error::Value("truncated BYML string table header".into()));
+    }
+    if data[offset] != BYML_TYPE_STRING_TABLE {
+        return Err(Error::Value(format!(
+            "expected BYML string table (0xC2) at offset {offset:#x}, found {:#04x}",
+            data[offset]
+        )));
+    }
+    let count = endian.read_u24(&data[offset + 1..offset + 4]) as usize;
+    if count > MAX_BYML_CONTAINER_ENTRIES {
+        return Err(Error::Value(format!("BYML string table count {count} exceeds limit")));
+    }
+    let table_bytes = (count + 1)
+        .checked_mul(4)
+        .and_then(|n| offset.checked_add(4 + n))
+        .ok_or_else(|| Error::Value("BYML string table offset overflow".into()))?;
+    if table_bytes > data.len() {
+        return Err(Error::Value("truncated BYML string table offsets".into()));
+    }
+
+    let mut offsets = Vec::with_capacity(count + 1);
+    for i in 0..=count {
+        let pos = offset + 4 + i * 4;
+        offsets.push(endian.read_u32(&data[pos..pos + 4]) as usize);
+    }
+
+    let mut strings = Vec::with_capacity(count);
+    for i in 0..count {
+        let start_rel = offsets[i];
+        let end_rel = offsets[i + 1];
+        if start_rel > end_rel {
+            return Err(Error::Value(format!("BYML string table entry {i} has decreasing offset")));
+        }
+        let abs_start =
+            offset.checked_add(start_rel).ok_or_else(|| Error::Value("BYML string offset overflow".into()))?;
+        let abs_end = offset.checked_add(end_rel).ok_or_else(|| Error::Value("BYML string end overflow".into()))?;
+        if abs_end > data.len() {
+            return Err(Error::Value(format!("BYML string table entry {i} exceeds buffer")));
+        }
+        let slice = &data[abs_start..abs_end];
+        let nul_pos = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        let s = std::str::from_utf8(&slice[..nul_pos])
+            .map_err(|_| Error::Value(format!("BYML string table entry {i} is not valid UTF-8")))?;
+        strings.push(s.to_string());
+    }
+    Ok(strings)
+}
+
+fn parse_byml_node_ref(
+    data: &[u8],
+    node_type: u8,
+    val_u32: u32,
+    endian: Endian,
+    hash_keys: &[String],
+    strings: &[String],
+    depth: usize,
+) -> Result<BymlValue> {
+    if depth > MAX_BYML_DEPTH {
+        return Err(Error::Value("BYML container nesting exceeds depth limit".into()));
+    }
+    match node_type {
+        BYML_TYPE_NULL | 0x00 => Ok(BymlValue::Null),
+        BYML_TYPE_BOOL => Ok(BymlValue::Bool(val_u32 != 0)),
+        BYML_TYPE_INT => Ok(BymlValue::Int(val_u32 as i32)),
+        BYML_TYPE_FLOAT => Ok(BymlValue::Float(f32::from_bits(val_u32))),
+        BYML_TYPE_UINT => Ok(BymlValue::UInt(val_u32)),
+        BYML_TYPE_STRING => {
+            let idx = val_u32 as usize;
+            let s = strings.get(idx).ok_or_else(|| Error::Value(format!("BYML string index {idx} out of range")))?;
+            Ok(BymlValue::String(s.clone()))
+        }
+        BYML_TYPE_INT64 => {
+            let off = val_u32 as usize;
+            if off.checked_add(8).is_none_or(|end| end > data.len()) {
+                return Err(Error::Value("truncated BYML Int64 node".into()));
+            }
+            Ok(BymlValue::Int64(endian.read_u64(&data[off..off + 8]) as i64))
+        }
+        BYML_TYPE_UINT64 => {
+            let off = val_u32 as usize;
+            if off.checked_add(8).is_none_or(|end| end > data.len()) {
+                return Err(Error::Value("truncated BYML UInt64 node".into()));
+            }
+            Ok(BymlValue::UInt64(endian.read_u64(&data[off..off + 8])))
+        }
+        BYML_TYPE_DOUBLE => {
+            let off = val_u32 as usize;
+            if off.checked_add(8).is_none_or(|end| end > data.len()) {
+                return Err(Error::Value("truncated BYML Double node".into()));
+            }
+            Ok(BymlValue::Double(f64::from_bits(endian.read_u64(&data[off..off + 8]))))
+        }
+        BYML_TYPE_ARRAY => parse_byml_array(data, val_u32 as usize, endian, hash_keys, strings, depth + 1),
+        BYML_TYPE_HASH => parse_byml_hash(data, val_u32 as usize, endian, hash_keys, strings, depth + 1),
+        other => Err(Error::Value(format!("unsupported BYML node type {other:#04x}"))),
+    }
+}
+
+fn parse_byml_array(
+    data: &[u8],
+    offset: usize,
+    endian: Endian,
+    hash_keys: &[String],
+    strings: &[String],
+    depth: usize,
+) -> Result<BymlValue> {
+    if depth > MAX_BYML_DEPTH {
+        return Err(Error::Value("BYML container nesting exceeds depth limit".into()));
+    }
+    if offset.checked_add(4).is_none_or(|end| end > data.len()) {
+        return Err(Error::Value("truncated BYML array header".into()));
+    }
+    if data[offset] != BYML_TYPE_ARRAY {
+        return Err(Error::Value(format!("expected BYML array (0xC0) at {offset:#x}")));
+    }
+    let count = endian.read_u24(&data[offset + 1..offset + 4]) as usize;
+    if count > MAX_BYML_CONTAINER_ENTRIES {
+        return Err(Error::Value(format!("BYML array count {count} exceeds limit")));
+    }
+    let types_start = offset + 4;
+    let types_end = types_start.checked_add(count).ok_or_else(|| Error::Value("BYML array overflow".into()))?;
+    let vals_start = align_up(types_end, 4);
+    let vals_end = count
+        .checked_mul(4)
+        .and_then(|n| vals_start.checked_add(n))
+        .ok_or_else(|| Error::Value("BYML array values overflow".into()))?;
+    if vals_end > data.len() {
+        return Err(Error::Value("truncated BYML array entries".into()));
+    }
+
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let node_type = data[types_start + i];
+        let val_u32 = endian.read_u32(&data[vals_start + i * 4..vals_start + (i + 1) * 4]);
+        out.push(parse_byml_node_ref(data, node_type, val_u32, endian, hash_keys, strings, depth)?);
+    }
+    Ok(BymlValue::Array(out))
+}
+
+fn parse_byml_hash(
+    data: &[u8],
+    offset: usize,
+    endian: Endian,
+    hash_keys: &[String],
+    strings: &[String],
+    depth: usize,
+) -> Result<BymlValue> {
+    if depth > MAX_BYML_DEPTH {
+        return Err(Error::Value("BYML container nesting exceeds depth limit".into()));
+    }
+    if offset.checked_add(4).is_none_or(|end| end > data.len()) {
+        return Err(Error::Value("truncated BYML hash header".into()));
+    }
+    if data[offset] != BYML_TYPE_HASH {
+        return Err(Error::Value(format!("expected BYML hash (0xC1) at {offset:#x}")));
+    }
+    let count = endian.read_u24(&data[offset + 1..offset + 4]) as usize;
+    if count > MAX_BYML_CONTAINER_ENTRIES {
+        return Err(Error::Value(format!("BYML hash count {count} exceeds limit")));
+    }
+    let entries_start = offset + 4;
+    let entries_end = count
+        .checked_mul(8)
+        .and_then(|n| entries_start.checked_add(n))
+        .ok_or_else(|| Error::Value("BYML hash overflow".into()))?;
+    if entries_end > data.len() {
+        return Err(Error::Value("truncated BYML hash entries".into()));
+    }
+
+    let mut out = BTreeMap::new();
+    for i in 0..count {
+        let ep = entries_start + i * 8;
+        let key_idx = endian.read_u24(&data[ep..ep + 3]) as usize;
+        let node_type = data[ep + 3];
+        let val_u32 = endian.read_u32(&data[ep + 4..ep + 8]);
+        let key = hash_keys
+            .get(key_idx)
+            .ok_or_else(|| Error::Value(format!("BYML hash key index {key_idx} out of range")))?;
+        let val = parse_byml_node_ref(data, node_type, val_u32, endian, hash_keys, strings, depth)?;
+        out.insert(key.clone(), val);
+    }
+    Ok(BymlValue::Hash(out))
+}
+
+fn collect_byml_tables(
+    val: &BymlValue,
+    keys: &mut BTreeSet<String>,
+    strings: &mut BTreeSet<String>,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_BYML_DEPTH {
+        return Err(Error::Value("BYML container nesting exceeds depth limit".into()));
+    }
+    match val {
+        BymlValue::String(s) => {
+            strings.insert(s.clone());
+        }
+        BymlValue::Array(items) => {
+            for item in items {
+                collect_byml_tables(item, keys, strings, depth + 1)?;
+            }
+        }
+        BymlValue::Hash(map) => {
+            for (k, v) in map {
+                keys.insert(k.clone());
+                collect_byml_tables(v, keys, strings, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn serialize_byml_string_table(items: &[String], endian: Endian) -> Result<Vec<u8>> {
+    if items.len() > 0x00FF_FFFF {
+        return Err(Error::Value("BYML string table exceeds 24-bit entry limit".into()));
+    }
+    let count = items.len();
+    let header_len = 4 + (count + 1) * 4;
+    let mut offsets = Vec::with_capacity(count + 1);
+    let mut str_blob = Vec::new();
+    for s in items {
+        let off = u32::try_from(header_len + str_blob.len())
+            .map_err(|_| Error::Value("BYML string table offset exceeds u32".into()))?;
+        offsets.push(off);
+        str_blob.extend_from_slice(s.as_bytes());
+        str_blob.push(0);
+    }
+    let end_off = u32::try_from(header_len + str_blob.len())
+        .map_err(|_| Error::Value("BYML string table size exceeds u32".into()))?;
+    offsets.push(end_off);
+
+    let mut out = Vec::with_capacity(align_up(header_len + str_blob.len(), 4));
+    out.push(BYML_TYPE_STRING_TABLE);
+    endian.write_u24(count as u32, &mut out);
+    for off in offsets {
+        endian.write_u32(off, &mut out);
+    }
+    out.extend_from_slice(&str_blob);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    Ok(out)
+}
+
+fn write_byml_node(
+    val: &BymlValue,
+    endian: Endian,
+    key_map: &BTreeMap<String, u32>,
+    str_map: &BTreeMap<String, u32>,
+    buf: &mut Vec<u8>,
+    depth: usize,
+) -> Result<(u8, u32)> {
+    if depth > MAX_BYML_DEPTH {
+        return Err(Error::Value("BYML container nesting exceeds depth limit".into()));
+    }
+    match val {
+        BymlValue::Null => Ok((BYML_TYPE_NULL, 0)),
+        BymlValue::Bool(b) => Ok((BYML_TYPE_BOOL, u32::from(*b))),
+        BymlValue::Int(i) => Ok((BYML_TYPE_INT, *i as u32)),
+        BymlValue::Float(f) => Ok((BYML_TYPE_FLOAT, f.to_bits())),
+        BymlValue::UInt(u) => Ok((BYML_TYPE_UINT, *u)),
+        BymlValue::String(s) => {
+            let idx = *str_map.get(s).ok_or_else(|| Error::Value(format!("missing BYML string table entry {s:?}")))?;
+            Ok((BYML_TYPE_STRING, idx))
+        }
+        BymlValue::Int64(i) => {
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+            let off = u32::try_from(buf.len()).map_err(|_| Error::Value("BYML file exceeds u32 offset".into()))?;
+            endian.write_u64(*i as u64, buf);
+            Ok((BYML_TYPE_INT64, off))
+        }
+        BymlValue::UInt64(u) => {
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+            let off = u32::try_from(buf.len()).map_err(|_| Error::Value("BYML file exceeds u32 offset".into()))?;
+            endian.write_u64(*u, buf);
+            Ok((BYML_TYPE_UINT64, off))
+        }
+        BymlValue::Double(d) => {
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+            let off = u32::try_from(buf.len()).map_err(|_| Error::Value("BYML file exceeds u32 offset".into()))?;
+            endian.write_u64(d.to_bits(), buf);
+            Ok((BYML_TYPE_DOUBLE, off))
+        }
+        BymlValue::Array(items) => {
+            if items.len() > 0x00FF_FFFF {
+                return Err(Error::Value("BYML array exceeds 24-bit entry limit".into()));
+            }
+            let mut encoded = Vec::with_capacity(items.len());
+            for item in items {
+                encoded.push(write_byml_node(item, endian, key_map, str_map, buf, depth + 1)?);
+            }
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+            let off = u32::try_from(buf.len()).map_err(|_| Error::Value("BYML file exceeds u32 offset".into()))?;
+            buf.push(BYML_TYPE_ARRAY);
+            endian.write_u24(items.len() as u32, buf);
+            for (ty, _) in &encoded {
+                buf.push(*ty);
+            }
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+            for (_, v) in encoded {
+                endian.write_u32(v, buf);
+            }
+            Ok((BYML_TYPE_ARRAY, off))
+        }
+        BymlValue::Hash(map) => {
+            if map.len() > 0x00FF_FFFF {
+                return Err(Error::Value("BYML hash exceeds 24-bit entry limit".into()));
+            }
+            let mut encoded = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let key_idx = *key_map.get(k).ok_or_else(|| Error::Value(format!("missing BYML hash key {k:?}")))?;
+                let (ty, val_u32) = write_byml_node(v, endian, key_map, str_map, buf, depth + 1)?;
+                encoded.push((key_idx, ty, val_u32));
+            }
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+            let off = u32::try_from(buf.len()).map_err(|_| Error::Value("BYML file exceeds u32 offset".into()))?;
+            buf.push(BYML_TYPE_HASH);
+            endian.write_u24(map.len() as u32, buf);
+            for (key_idx, ty, val_u32) in encoded {
+                endian.write_u24(key_idx, buf);
+                buf.push(ty);
+                endian.write_u32(val_u32, buf);
+            }
+            Ok((BYML_TYPE_HASH, off))
+        }
+    }
+}
+
+fn byml_value_display(v: &BymlValue) -> String {
+    match v {
+        BymlValue::Null => "null".to_string(),
+        BymlValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        BymlValue::Int(i) => i.to_string(),
+        BymlValue::Float(f) => f.to_string(),
+        BymlValue::UInt(u) => u.to_string(),
+        BymlValue::Int64(i) => i.to_string(),
+        BymlValue::UInt64(u) => u.to_string(),
+        BymlValue::Double(d) => d.to_string(),
+        BymlValue::String(s) => s.clone(),
+        BymlValue::Array(items) => {
+            let parts: Vec<String> = items.iter().map(byml_value_display).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        BymlValue::Hash(map) => format!("{{{}}}", map.len()),
+    }
+}
+
+fn flatten_byml_leaves(prefix: &str, value: &BymlValue, out: &mut BTreeMap<String, String>) {
+    match value {
+        BymlValue::Hash(map) if !map.is_empty() => {
+            for (k, v) in map {
+                let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}/{k}") };
+                flatten_byml_leaves(&path, v, out);
+            }
+        }
+        BymlValue::Array(items) if !items.is_empty() => {
+            for (i, v) in items.iter().enumerate() {
+                let path = if prefix.is_empty() { format!("[{i}]") } else { format!("{prefix}[{i}]") };
+                flatten_byml_leaves(&path, v, out);
+            }
+        }
+        _ => {
+            let key = if prefix.is_empty() { "$".to_string() } else { prefix.to_string() };
+            out.insert(key, byml_value_display(value));
+        }
+    }
+}
+
+fn split_byml_path<'a>(root: &BymlValue, path: &'a str) -> (Vec<&'a str>, String) {
+    if path.contains('/') {
+        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let canonical = segs.join("/");
+        return (segs, canonical);
+    }
+    if let BymlValue::Hash(map) = root {
+        if map.contains_key(path) {
+            return (vec![path], path.to_string());
+        }
+    }
+    if path.contains('.') {
+        let segs: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+        let canonical = segs.join("/");
+        return (segs, canonical);
+    }
+    (vec![path], path.to_string())
+}
+
+fn byml_get_path<'a>(root: &'a BymlValue, segs: &[&str]) -> Option<&'a BymlValue> {
+    let mut cur = root;
+    for &seg in segs {
+        cur = match cur {
+            BymlValue::Hash(map) => map.get(seg)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn coerce_byml_patch_value(existing: Option<&BymlValue>, patch: &BymlValue, version: u16) -> Result<BymlValue> {
+    match (existing, patch) {
+        (Some(BymlValue::Float(_)), BymlValue::Double(d)) => {
+            let f = *d as f32;
+            if !f.is_finite() {
+                return Err(Error::Value(format!("float {d} overflows f32 BYML field")));
+            }
+            Ok(BymlValue::Float(f))
+        }
+        (Some(BymlValue::Float(_)), BymlValue::Int(i)) => Ok(BymlValue::Float(*i as f32)),
+        (Some(BymlValue::Float(_)), BymlValue::Int64(i)) => Ok(BymlValue::Float(*i as f32)),
+        (Some(BymlValue::Double(_)), BymlValue::Float(f)) => Ok(BymlValue::Double(f64::from(*f))),
+        (Some(BymlValue::Double(_)), BymlValue::Int(i)) => Ok(BymlValue::Double(f64::from(*i))),
+        (Some(BymlValue::Double(_)), BymlValue::Int64(i)) => Ok(BymlValue::Double(*i as f64)),
+        (Some(BymlValue::UInt(_)), BymlValue::Int(i)) if *i >= 0 => Ok(BymlValue::UInt(*i as u32)),
+        (Some(BymlValue::Int64(_)), BymlValue::Int(i)) => Ok(BymlValue::Int64(i64::from(*i))),
+        (Some(BymlValue::Int64(_)), BymlValue::UInt(u)) => Ok(BymlValue::Int64(i64::from(*u))),
+        (Some(BymlValue::UInt64(_)), BymlValue::Int(i)) if *i >= 0 => Ok(BymlValue::UInt64(*i as u64)),
+        (Some(BymlValue::UInt64(_)), BymlValue::UInt(u)) => Ok(BymlValue::UInt64(u64::from(*u))),
+        (Some(BymlValue::UInt64(_)), BymlValue::Int64(i)) if *i >= 0 => Ok(BymlValue::UInt64(*i as u64)),
+        (None, BymlValue::Double(d)) => {
+            let f = *d as f32;
+            if version == 2 || (f.is_finite() && f64::from(f) == *d) {
+                if !f.is_finite() {
+                    return Err(Error::Value(format!("float {d} overflows BYML v2 f32")));
+                }
+                Ok(BymlValue::Float(f))
+            } else {
+                Ok(BymlValue::Double(*d))
+            }
+        }
+        (_, BymlValue::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(coerce_byml_patch_value(None, item, version)?);
+            }
+            Ok(BymlValue::Array(out))
+        }
+        (_, BymlValue::Hash(map)) => {
+            let mut out = BTreeMap::new();
+            let existing_map = match existing {
+                Some(BymlValue::Hash(m)) => Some(m),
+                _ => None,
+            };
+            for (k, v) in map {
+                let prev = existing_map.and_then(|m| m.get(k));
+                out.insert(k.clone(), coerce_byml_patch_value(prev, v, version)?);
+            }
+            Ok(BymlValue::Hash(out))
+        }
+        (_, other) => Ok(other.clone()),
+    }
+}
+
+fn byml_set_path(root: &mut BymlValue, segs: &[&str], value: BymlValue, version: u16) -> Result<Option<BymlValue>> {
+    if segs.is_empty() {
+        return Err(Error::Value("BYML patch path must not be empty".into()));
+    }
+    if !matches!(root, BymlValue::Hash(_)) {
+        *root = BymlValue::Hash(BTreeMap::new());
+    }
+    let mut cur = root;
+    for &seg in &segs[..segs.len() - 1] {
+        let BymlValue::Hash(map) = cur else {
+            unreachable!();
+        };
+        let next = map.entry(seg.to_string()).or_insert_with(|| BymlValue::Hash(BTreeMap::new()));
+        if !matches!(next, BymlValue::Hash(_)) {
+            *next = BymlValue::Hash(BTreeMap::new());
+        }
+        cur = next;
+    }
+    let last = segs[segs.len() - 1];
+    let BymlValue::Hash(map) = cur else {
+        unreachable!();
+    };
+    let coerced = coerce_byml_patch_value(map.get(last), &value, version)?;
+    Ok(map.insert(last.to_string(), coerced))
+}
+
+fn byml_delete_path(root: &mut BymlValue, segs: &[&str]) -> Option<BymlValue> {
+    if segs.is_empty() {
+        return None;
+    }
+    let mut cur = root;
+    for &seg in &segs[..segs.len() - 1] {
+        cur = match cur {
+            BymlValue::Hash(map) => map.get_mut(seg)?,
+            _ => return None,
+        };
+    }
+    match cur {
+        BymlValue::Hash(map) => map.remove(segs[segs.len() - 1]),
+        _ => None,
+    }
+}
+
+impl BymlFile {
+    /// Creates a new `BYML` file with a Hash root.
+    pub fn new_hash(endian: Endian, version: u16, root: BTreeMap<String, BymlValue>) -> Result<Self> {
+        if !(2..=7).contains(&version) {
+            return Err(Error::Value(format!("unsupported BYML version {version} (expected 2..=7)")));
+        }
+        Ok(Self { endian, version, root: BymlValue::Hash(root) })
+    }
+
+    /// Parses a Nintendo `BYML` (`BY`/`YB`, versions 2..=7) binary from untrusted bytes.
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        if data.len() < 16 {
+            return Err(Error::Value("invalid BYML header (too short)".into()));
+        }
+        let endian = match &data[0..2] {
+            b"BY" => Endian::Big,
+            b"YB" => Endian::Little,
+            _ => return Err(Error::Value("invalid BYML magic (expected BY or YB)".into())),
+        };
+        let version = endian.read_u16(&data[2..4]);
+        if !(2..=7).contains(&version) {
+            return Err(Error::Value(format!("unsupported BYML version {version} (expected 2..=7)")));
+        }
+        let hash_key_off = endian.read_u32(&data[4..8]) as usize;
+        let string_off = endian.read_u32(&data[8..12]) as usize;
+        let root_off = endian.read_u32(&data[12..16]) as usize;
+
+        let hash_keys =
+            if hash_key_off != 0 { parse_byml_string_table(data, hash_key_off, endian)? } else { Vec::new() };
+        let strings = if string_off != 0 { parse_byml_string_table(data, string_off, endian)? } else { Vec::new() };
+
+        let root = if root_off == 0 {
+            BymlValue::Null
+        } else {
+            if root_off >= data.len() {
+                return Err(Error::Value(format!("BYML root offset {root_off:#x} exceeds buffer")));
+            }
+            match data[root_off] {
+                BYML_TYPE_ARRAY => parse_byml_array(data, root_off, endian, &hash_keys, &strings, 0)?,
+                BYML_TYPE_HASH => parse_byml_hash(data, root_off, endian, &hash_keys, &strings, 0)?,
+                other => return Err(Error::Value(format!("unsupported BYML root node type {other:#04x}"))),
+            }
+        };
+
+        Ok(Self { endian, version, root })
+    }
+
+    /// Lists all leaf paths using `/` separators (`"Params/SpeedScale" -> "1.25"`).
+    pub fn list_entries(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        flatten_byml_leaves("", &self.root, &mut out);
+        out
+    }
+
+    /// Serializes the `BYML` document canonically with sorted string tables and 4-byte alignment.
+    pub fn serialize(&self) -> Result<Vec<u8>> {
+        if !(2..=7).contains(&self.version) {
+            return Err(Error::Value(format!("unsupported BYML version {}", self.version)));
+        }
+        let mut key_set = BTreeSet::new();
+        let mut str_set = BTreeSet::new();
+        collect_byml_tables(&self.root, &mut key_set, &mut str_set, 0)?;
+
+        let keys: Vec<String> = key_set.into_iter().collect();
+        let strs: Vec<String> = str_set.into_iter().collect();
+        let key_map: BTreeMap<String, u32> = keys.iter().enumerate().map(|(i, k)| (k.clone(), i as u32)).collect();
+        let str_map: BTreeMap<String, u32> = strs.iter().enumerate().map(|(i, s)| (s.clone(), i as u32)).collect();
+
+        let mut buf = vec![0u8; 16];
+        let hash_key_off = if keys.is_empty() {
+            0u32
+        } else {
+            let off = u32::try_from(buf.len()).map_err(|_| Error::Value("BYML offset exceeds u32".into()))?;
+            buf.extend_from_slice(&serialize_byml_string_table(&keys, self.endian)?);
+            off
+        };
+        let string_off = if strs.is_empty() {
+            0u32
+        } else {
+            let off = u32::try_from(buf.len()).map_err(|_| Error::Value("BYML offset exceeds u32".into()))?;
+            buf.extend_from_slice(&serialize_byml_string_table(&strs, self.endian)?);
+            off
+        };
+
+        let root_off = match &self.root {
+            BymlValue::Null => 0u32,
+            BymlValue::Array(_) | BymlValue::Hash(_) => {
+                let (_, off) = write_byml_node(&self.root, self.endian, &key_map, &str_map, &mut buf, 0)?;
+                off
+            }
+            _ => return Err(Error::Value("BYML root node must be Hash, Array, or Null".into())),
+        };
+
+        let magic = match self.endian {
+            Endian::Big => *b"BY",
+            Endian::Little => *b"YB",
+        };
+        buf[0..2].copy_from_slice(&magic);
+        let mut hdr = Vec::with_capacity(14);
+        self.endian.write_u16(self.version, &mut hdr);
+        self.endian.write_u32(hash_key_off, &mut hdr);
+        self.endian.write_u32(string_off, &mut hdr);
+        self.endian.write_u32(root_off, &mut hdr);
+        buf[2..16].copy_from_slice(&hdr);
+
+        Ok(buf)
+    }
+}
+
+/// Convenience helper: parses a `BYML` byte slice and lists all flattened entries.
+pub fn list_byml_entries(data: &[u8]) -> Result<BTreeMap<String, String>> {
+    Ok(BymlFile::parse(data)?.list_entries())
+}
+
+// ---------------------------------------------------------------------------
 // Structured JSON Merge Patch (RFC 7396 + dot-path keys)
 // ---------------------------------------------------------------------------
 
@@ -1414,6 +2132,7 @@ impl PatchLayer {
 #[serde(rename_all = "snake_case")]
 pub enum PatchKind {
     Msbt,
+    Byml,
     Json,
     Ini,
 }
@@ -1422,6 +2141,7 @@ impl PatchKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Msbt => "msbt",
+            Self::Byml => "byml",
             Self::Json => "json",
             Self::Ini => "ue_ini",
         }
@@ -1430,6 +2150,7 @@ impl PatchKind {
     fn parse(s: &str) -> Option<Self> {
         match s {
             "msbt" => Some(Self::Msbt),
+            "byml" | "bgyml" => Some(Self::Byml),
             "json" => Some(Self::Json),
             "ue_ini" | "ini" => Some(Self::Ini),
             _ => None,
@@ -1444,6 +2165,8 @@ pub enum EntryPatchValue {
     Text(String),
     /// Localized string table, e.g. `{ en = "Peanuts Online", de = "Peanuts Online" }`.
     Localized(BTreeMap<String, String>),
+    /// Typed `BYML` value (scalar, array, or nested hash) for `kind = "byml"`.
+    Byml(BymlValue),
     /// Arbitrary JSON value for `kind = "json"` (RFC 7396 objects, scalars, arrays).
     Json(JsonValue),
     /// INI section table mapping keys to scalar string values.
@@ -1517,6 +2240,47 @@ fn toml_to_json(v: &TomlValue) -> Result<JsonValue> {
     }
 }
 
+fn toml_to_byml(v: &TomlValue) -> Result<BymlValue> {
+    match v {
+        TomlValue::Str(s) => Ok(BymlValue::String(s.clone())),
+        TomlValue::Int(i) => {
+            if let Ok(n) = i32::try_from(*i) {
+                Ok(BymlValue::Int(n))
+            } else if let Ok(u) = u32::try_from(*i) {
+                Ok(BymlValue::UInt(u))
+            } else if let Ok(n) = i64::try_from(*i) {
+                Ok(BymlValue::Int64(n))
+            } else if let Ok(u) = u64::try_from(*i) {
+                Ok(BymlValue::UInt64(u))
+            } else {
+                Err(Error::Value(format!("integer {i} out of BYML 64-bit integer range")))
+            }
+        }
+        TomlValue::Float(f) => {
+            if !f.is_finite() {
+                return Err(Error::Value("non-finite float cannot be represented in BYML".into()));
+            }
+            Ok(BymlValue::Double(*f))
+        }
+        TomlValue::Bool(b) => Ok(BymlValue::Bool(*b)),
+        TomlValue::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(toml_to_byml(item)?);
+            }
+            Ok(BymlValue::Array(out))
+        }
+        TomlValue::Table(tbl) => {
+            let mut map = BTreeMap::new();
+            for (k, val) in tbl.iter() {
+                map.insert(k.to_string(), toml_to_byml(val)?);
+            }
+            Ok(BymlValue::Hash(map))
+        }
+        TomlValue::Datetime(_) => Err(Error::Value("datetime values are not allowed in content recipes".into())),
+    }
+}
+
 fn parse_entries_table(kind: PatchKind, table: &TomlTable, scope: &str) -> Result<BTreeMap<String, EntryPatchValue>> {
     let mut out = BTreeMap::new();
     for (k, v) in table.iter() {
@@ -1540,6 +2304,7 @@ fn parse_entries_table(kind: PatchKind, table: &TomlTable, scope: &str) -> Resul
                     return Err(Error::Value(format!("{scope}: MSBT entry {k:?} must be a string or a locale table")));
                 }
             },
+            PatchKind::Byml => EntryPatchValue::Byml(toml_to_byml(v)?),
             PatchKind::Json => EntryPatchValue::Json(toml_to_json(v)?),
             PatchKind::Ini => match v {
                 TomlValue::Table(sec_tbl) => {
@@ -1679,10 +2444,12 @@ pub fn parse_recipe_bytes(source: &str, bytes: &[u8]) -> Result<ParsedRecipe> {
     }
 
     // Cross-check with `pnk::extra::parse_content_recipe` when every patch uses a `pnk` kind.
-    let uses_alias_ini = doc.get("patch").and_then(TomlValue::as_array).is_some_and(|arr| {
-        arr.iter().any(|item| item.as_table().and_then(|t| t.get("kind")).and_then(TomlValue::as_str) == Some("ini"))
+    let uses_alias_kind = doc.get("patch").and_then(TomlValue::as_array).is_some_and(|arr| {
+        arr.iter().any(|item| {
+            matches!(item.as_table().and_then(|t| t.get("kind")).and_then(TomlValue::as_str), Some("ini" | "bgyml"))
+        })
     });
-    if !uses_alias_ini {
+    if !uses_alias_kind {
         pnk::extra::parse_content_recipe(source, bytes)?;
     }
 
@@ -1885,6 +2652,9 @@ fn detect_inner_format(bytes: &[u8], hint_path: Option<&str>) -> &'static str {
     if is_msbt(bytes) {
         return "msbt";
     }
+    if is_byml(bytes) {
+        return "byml";
+    }
     if let Some(p) = hint_path {
         let lower = p.to_ascii_lowercase();
         if lower.ends_with(".json") {
@@ -1895,6 +2665,9 @@ fn detect_inner_format(bytes: &[u8], hint_path: Option<&str>) -> &'static str {
         }
         if lower.ends_with(".msbt") {
             return "msbt";
+        }
+        if lower.ends_with(".byml") || lower.ends_with(".bgyml") {
+            return "byml";
         }
         if lower.ends_with(".sarc") || lower.ends_with(".szs") {
             return "sarc";
@@ -2023,6 +2796,25 @@ pub fn list_content_bytes(
                 path: display_path.to_string(),
                 inner_path: None,
                 format: "msbt".to_string(),
+                was_yaz0,
+                endian: Some(endian_str.to_string()),
+                sha256,
+                entry_count: entries.len(),
+                entries,
+                archive_members: Vec::new(),
+            })
+        }
+        "byml" => {
+            let byml = BymlFile::parse(&unwrapped)?;
+            let endian_str = match byml.endian {
+                Endian::Little => "little",
+                Endian::Big => "big",
+            };
+            let entries = byml.list_entries();
+            Ok(ContentListReport {
+                path: display_path.to_string(),
+                inner_path: None,
+                format: "byml".to_string(),
                 was_yaz0,
                 endian: Some(endian_str.to_string()),
                 sha256,
@@ -2192,6 +2984,7 @@ fn apply_structured_patches_to_bytes(
         }
         let kind_matches = match patch.kind {
             PatchKind::Msbt => detected == "msbt",
+            PatchKind::Byml => detected == "byml",
             PatchKind::Json => detected == "json",
             PatchKind::Ini => detected == "ini",
         };
@@ -2207,6 +3000,7 @@ fn apply_structured_patches_to_bytes(
             let ef = exp_fmt.to_ascii_lowercase();
             let ok = match detected {
                 "msbt" => ef == "msbt",
+                "byml" => ef == "byml" || ef == "bgyml",
                 "json" => ef == "json",
                 "ini" => ef == "ini" || ef == "ue_ini",
                 _ => false,
@@ -2249,6 +3043,56 @@ fn apply_structured_patches_to_bytes(
                 });
             }
             Ok((msbt.serialize()?, "msbt"))
+        }
+        "byml" => {
+            let mut byml = BymlFile::parse(original_bytes)?;
+            for patch in eligible {
+                let mut count = 0usize;
+                for (key, val) in &patch.entries {
+                    let EntryPatchValue::Byml(bv) = val else {
+                        return Err(Error::Value(format!("BYML patch {} has non-BYML entry {key:?}", patch.id)));
+                    };
+                    if let BymlValue::Hash(map) = bv {
+                        if !map.is_empty() {
+                            let mut leaves = Vec::new();
+                            let (base_segs, base_canon) = split_byml_path(&byml.root, key);
+                            let base_prefix = if base_segs.len() > 1 { base_canon } else { key.clone() };
+                            collect_byml_patch_leaves(&base_prefix, bv, &mut leaves);
+                            for (leaf_path, leaf_val) in leaves {
+                                let (segs, canonical) = split_byml_path(&byml.root, &leaf_path);
+                                let before = byml_get_path(&byml.root, &segs).map(byml_value_display);
+                                byml_set_path(&mut byml.root, &segs, leaf_val, byml.version)?;
+                                let after =
+                                    byml_get_path(&byml.root, &segs).map(byml_value_display).unwrap_or_default();
+                                tracker.record_write(target_label, &canonical, &patch.id, before, after);
+                                count += 1;
+                            }
+                            continue;
+                        }
+                    }
+                    let (segs, canonical) = split_byml_path(&byml.root, key);
+                    let before = byml_get_path(&byml.root, &segs).map(byml_value_display);
+                    byml_set_path(&mut byml.root, &segs, bv.clone(), byml.version)?;
+                    let after = byml_get_path(&byml.root, &segs).map(byml_value_display).unwrap_or_default();
+                    tracker.record_write(target_label, &canonical, &patch.id, before, after);
+                    count += 1;
+                }
+                for del_key in &patch.delete_keys {
+                    let (segs, canonical) = split_byml_path(&byml.root, del_key);
+                    let before = byml_delete_path(&mut byml.root, &segs).as_ref().map(byml_value_display);
+                    tracker.record_write(target_label, &canonical, &patch.id, before, "null".to_string());
+                    count += 1;
+                }
+                tracker.applied.push(AppliedRecipe {
+                    id: patch.id.clone(),
+                    source: patch.source.clone(),
+                    layer: patch.layer.as_str().to_string(),
+                    kind: patch.kind.as_str().to_string(),
+                    target: patch.target.clone(),
+                    entry_count: count,
+                });
+            }
+            Ok((byml.serialize()?, "byml"))
         }
         "json" => {
             let mut doc: JsonValue = serde_json::from_slice(original_bytes)
@@ -2360,6 +3204,18 @@ fn apply_structured_patches_to_bytes(
             Ok((ini.serialize(), "ini"))
         }
         other => Err(Error::Value(format!("unsupported structured content format {other:?}"))),
+    }
+}
+
+fn collect_byml_patch_leaves(prefix: &str, value: &BymlValue, out: &mut Vec<(String, BymlValue)>) {
+    match value {
+        BymlValue::Hash(map) if !map.is_empty() => {
+            for (k, v) in map {
+                let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}/{k}") };
+                collect_byml_patch_leaves(&path, v, out);
+            }
+        }
+        other => out.push((prefix.to_string(), other.clone())),
     }
 }
 
@@ -3093,10 +3949,197 @@ mod tests {
             &b"Yaz0\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xFF"[..],
             &b"SARC\x14\x00\xFF\xFE\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00"[..],
             &b"MsgStdBn\xFF\xFE\x00\x00\x01\x03\x05\x00\x00\x00\x20\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"[..],
+            &b"YB\x03\x00\xFF\xFF\xFF\x00\x00\x00\x00\x00\x10\x00\x00\x00"[..],
+            &b"BY\x00\x07\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x20\xC2\xFF\xFF\xFF"[..],
         ] {
             let _ = decompress_yaz0(bad);
             let _ = SarcArchive::parse(bad);
             let _ = MsbtFile::parse(bad);
+            let _ = BymlFile::parse(bad);
         }
+    }
+
+    fn build_synthetic_byml(endian: Endian, version: u16) -> BymlFile {
+        let mut racing = BTreeMap::new();
+        racing.insert("MaxSpeed".to_string(), BymlValue::Float(100.0));
+        racing.insert("BoostScale".to_string(), BymlValue::Double(1.5));
+        racing.insert("Laps".to_string(), BymlValue::Int(3));
+        racing.insert("Mode".to_string(), BymlValue::String("GrandPrix".to_string()));
+        racing.insert("Enabled".to_string(), BymlValue::Bool(true));
+
+        let mut items = BTreeMap::new();
+        items.insert("Frequency".to_string(), BymlValue::Float(1.0));
+        items.insert("PoolId".to_string(), BymlValue::UInt(42));
+        items.insert("Seed64".to_string(), BymlValue::Int64(-9_000_000_000));
+        items.insert("Mask64".to_string(), BymlValue::UInt64(0x1122_3344_5566_7788));
+
+        let mut root = BTreeMap::new();
+        root.insert("Racing".to_string(), BymlValue::Hash(racing));
+        root.insert("Items".to_string(), BymlValue::Hash(items));
+        root.insert(
+            "Tags".to_string(),
+            BymlValue::Array(vec![BymlValue::String("Stock".to_string()), BymlValue::Null, BymlValue::Int(-7)]),
+        );
+
+        BymlFile::new_hash(endian, version, root).unwrap()
+    }
+
+    #[test]
+    fn byml_roundtrip_le_and_be_preserves_all_node_types() {
+        for (endian, version) in [(Endian::Little, 3), (Endian::Big, 2), (Endian::Little, 7)] {
+            let orig = build_synthetic_byml(endian, version);
+            let raw = orig.serialize().unwrap();
+            assert!(is_byml(&raw));
+            assert_eq!(detect_inner_format(&raw, Some("Params.byml")), "byml");
+
+            let reparsed = BymlFile::parse(&raw).unwrap();
+            assert_eq!(reparsed, orig);
+
+            let listed = reparsed.list_entries();
+            assert_eq!(listed.get("Racing/MaxSpeed").map(String::as_str), Some("100"));
+            assert_eq!(listed.get("Racing/BoostScale").map(String::as_str), Some("1.5"));
+            assert_eq!(listed.get("Racing/Laps").map(String::as_str), Some("3"));
+            assert_eq!(listed.get("Racing/Mode").map(String::as_str), Some("GrandPrix"));
+            assert_eq!(listed.get("Racing/Enabled").map(String::as_str), Some("true"));
+            assert_eq!(listed.get("Items/PoolId").map(String::as_str), Some("42"));
+            assert_eq!(listed.get("Items/Seed64").map(String::as_str), Some("-9000000000"));
+            assert_eq!(
+                listed.get("Items/Mask64").map(String::as_str),
+                Some(0x1122_3344_5566_7788u64.to_string().as_str())
+            );
+            assert_eq!(listed.get("Tags[0]").map(String::as_str), Some("Stock"));
+            assert_eq!(listed.get("Tags[1]").map(String::as_str), Some("null"));
+            assert_eq!(listed.get("Tags[2]").map(String::as_str), Some("-7"));
+        }
+    }
+
+    #[test]
+    fn byml_multi_recipe_conflict_free_merge_inside_szs_and_conflict_diagnostics() {
+        for endian in [Endian::Little, Endian::Big] {
+            let byml_bytes = build_synthetic_byml(endian, 3).serialize().unwrap();
+            let mut sarc = SarcArchive::new(endian);
+            sarc.add_entry("Param/Params.byml", byml_bytes);
+            sarc.add_entry("Other/Keep.bin", b"KEEP_ME_VERBATIM".to_vec());
+            let szs = compress_yaz0(&sarc.serialize().unwrap(), 0x2000, 0).unwrap();
+
+            let szs_list = list_content_bytes("Course.szs", &szs, None, Some("Course.szs")).unwrap();
+            assert_eq!(szs_list.archive_members[0].format, "byml");
+            let member_list =
+                list_content_bytes("Course.szs", &szs, Some("Param/Params.byml"), Some("Course.szs")).unwrap();
+            assert_eq!(member_list.format, "byml");
+            assert_eq!(member_list.entries.get("Racing/MaxSpeed").map(String::as_str), Some("100"));
+
+            let recipe_a = parse_recipe_bytes(
+                "kit_speed.toml",
+                b"format = \"mistel-content-patch/1\"\n\
+                  layer = \"kit_content\"\n\n\
+                  [[patch]]\n\
+                  id = \"racing-speed\"\n\
+                  kind = \"byml\"\n\
+                  target = \"Course.szs!Param/Params.byml\"\n\
+                  expect_format = \"byml\"\n\n\
+                  [patch.entries]\n\
+                  \"Racing/MaxSpeed\" = 125.0\n\
+                  \"Racing/Mode\" = \"PeanutsCup\"\n",
+            )
+            .unwrap();
+
+            let recipe_b = parse_recipe_bytes(
+                "mod_items.toml",
+                b"format = \"mistel-content-patch/1\"\n\
+                  layer = \"mod\"\n\n\
+                  [[patch]]\n\
+                  id = \"items-balance\"\n\
+                  kind = \"byml\"\n\
+                  target = \"Course.szs!Param/Params.byml\"\n\
+                  expect_format = \"byml\"\n\n\
+                  [patch.entries]\n\
+                  \"Items/Frequency\" = 1.25\n\
+                  \"Racing/Enabled\" = false\n",
+            )
+            .unwrap();
+
+            let wrong_sha = "f".repeat(64);
+            let bad_sha_toml = format!(
+                "format = \"mistel-content-patch/1\"\n\n\
+                 [[patch]]\n\
+                 id = \"stale-byml\"\n\
+                 kind = \"byml\"\n\
+                 target = \"Course.szs!Param/Params.byml\"\n\
+                 expect_sha256 = \"{wrong_sha}\"\n\n\
+                 [patch.entries]\n\
+                 \"Racing/Laps\" = 99\n"
+            );
+            let recipe_stale = parse_recipe_bytes("stale.toml", bad_sha_toml.as_bytes()).unwrap();
+
+            let merged = merge_recipes(&szs, &[recipe_b, recipe_a, recipe_stale], &MergeOptions::default()).unwrap();
+            assert!(merged.report.ok);
+            assert!(merged.report.conflicts.is_empty());
+            assert_eq!(merged.report.applied_recipes.len(), 2);
+            assert_eq!(merged.report.skipped_recipes.len(), 1);
+            assert_eq!(merged.report.skipped_recipes[0].reason, "expect-mismatch");
+
+            let (dec_sarc, _) = decompress_yaz0(&merged.bytes).unwrap();
+            let sarc_out = SarcArchive::parse(&dec_sarc).unwrap();
+            assert_eq!(
+                sarc_out.entries[sarc_out.find_entry_index("Other/Keep.bin").unwrap()].data,
+                b"KEEP_ME_VERBATIM"
+            );
+            let byml_out =
+                BymlFile::parse(&sarc_out.entries[sarc_out.find_entry_index("Param/Params.byml").unwrap()].data)
+                    .unwrap();
+            let BymlValue::Hash(root) = &byml_out.root else {
+                panic!("expected Hash root");
+            };
+            let BymlValue::Hash(racing) = &root["Racing"] else {
+                panic!("expected Racing Hash");
+            };
+            let BymlValue::Hash(items) = &root["Items"] else {
+                panic!("expected Items Hash");
+            };
+            // Preserved f32 type on MaxSpeed and Frequency!
+            assert_eq!(racing["MaxSpeed"], BymlValue::Float(125.0));
+            assert_eq!(racing["Mode"], BymlValue::String("PeanutsCup".to_string()));
+            assert_eq!(racing["Enabled"], BymlValue::Bool(false));
+            assert_eq!(racing["Laps"], BymlValue::Int(3));
+            assert_eq!(items["Frequency"], BymlValue::Float(1.25));
+            assert_eq!(items["PoolId"], BymlValue::UInt(42));
+        }
+
+        // Verify KeyConflict reporting when two recipes edit the same BYML dot-path.
+        let standalone = build_synthetic_byml(Endian::Little, 4).serialize().unwrap();
+        let r1 = parse_recipe_bytes(
+            "r1.toml",
+            b"format = \"mistel-content-patch/1\"\n\
+              layer = \"kit_content\"\n\n\
+              [[patch]]\n\
+              id = \"kit-speed\"\n\
+              kind = \"byml\"\n\
+              target = \"Params.byml\"\n\
+              expect_format = \"byml\"\n\n\
+              [patch.entries]\n\
+              \"Racing/MaxSpeed\" = 110.0\n",
+        )
+        .unwrap();
+        let r2 = parse_recipe_bytes(
+            "r2.toml",
+            b"format = \"mistel-content-patch/1\"\n\
+              layer = \"mod\"\n\n\
+              [[patch]]\n\
+              id = \"mod-speed\"\n\
+              kind = \"byml\"\n\
+              target = \"Params.byml\"\n\
+              expect_format = \"byml\"\n\n\
+              [patch.entries.Racing]\n\
+              MaxSpeed = 140.0\n",
+        )
+        .unwrap();
+        let conflict_run = merge_recipes(&standalone, &[r1, r2], &MergeOptions::default()).unwrap();
+        assert_eq!(conflict_run.report.conflicts.len(), 1);
+        assert_eq!(conflict_run.report.conflicts[0].key, "Racing/MaxSpeed");
+        assert_eq!(conflict_run.report.conflicts[0].loser_recipe_id, "kit-speed");
+        assert_eq!(conflict_run.report.conflicts[0].winner_recipe_id, "mod-speed");
+        assert_eq!(conflict_run.report.conflicts[0].previous_value, "110");
+        assert_eq!(conflict_run.report.conflicts[0].new_value, "140");
     }
 }

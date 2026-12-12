@@ -1,9 +1,11 @@
 //! Unified JSON tool registry and dispatcher shared by `mistel-cli` and the local MCP server.
 //!
 //! Security guardrails enforced unconditionally:
-//! - Safe local inspection, verification, diffing, display planning, content preview, and unsigned project/kit export tools only
-//!   (`dump.inspect`, `lab.targets`, `check.file`, `kit.verify`, `kit.export`, `kit.diff`,
-//!   `targets.list`, `project.export`, `artifact.verify`, `display.plan`, `content.list`, `content.preview`).
+//! - Safe local inspection, verification, diffing, display planning, content preview, unsigned project/kit export,
+//!   and allowlisted test-sandbox lab bridge tools only
+//!   (`dump.inspect`, `lab.targets`, `lab.push_artifact`, `lab.pull_seeds`, `check.file`, `kit.verify`,
+//!   `kit.export`, `kit.diff`, `targets.list`, `project.export`, `artifact.verify`, `display.plan`,
+//!   `content.list`, `content.preview`).
 //! - No signing tools, no private-key or OS keychain access, no dump mutation, and no release-package push.
 
 use std::path::{Path, PathBuf};
@@ -109,6 +111,56 @@ pub fn list_tools() -> Vec<ToolDefinition> {
             input_schema: json!({
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "lab.push_artifact".to_string(),
+            description: "Verify a .pnk, .mnmf, or .mncf artifact and stage it into an allowlisted test/dev target sandbox (unconditionally refuses dev.nxnative.android.peanuts).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Target id (for example android-adb:<serial>:dev.nxnative.android.test.peanuts or desktop-local:<id>)."
+                    },
+                    "artifact": {
+                        "type": "string",
+                        "description": "Path to the verified .pnk, .mnmf, or .mncf artifact file."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "When true, validate target and artifact and compute SHA-256 without transferring files."
+                    }
+                },
+                "required": ["target", "artifact"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "lab.pull_seeds".to_string(),
+            description: "Discover and pull .seed / .keys prewarm files for a Title ID from an allowlisted test/dev target with SHA-256 verification (unconditionally refuses dev.nxnative.android.peanuts).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Target id (for example android-adb:<serial>:dev.nxnative.android.test.peanuts or desktop-local:<id>)."
+                    },
+                    "title_id": {
+                        "type": "string",
+                        "description": "16-hex-character Switch Title ID (for example 0100000000ABC000)."
+                    },
+                    "out_dir": {
+                        "type": "string",
+                        "description": "Destination directory for pulled seed files."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "When true, list matching remote seed files without writing locally."
+                    }
+                },
+                "required": ["target", "title_id", "out_dir"],
                 "additionalProperties": false
             }),
         },
@@ -289,6 +341,10 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "panes_json_path": {
                         "type": "string",
                         "description": "Optional path to a JSON file describing 16:9 UI design panes to re-anchor."
+                    },
+                    "blyt_path": {
+                        "type": "string",
+                        "description": "Optional path to a Nintendo .bflyt layout file (or <archive.sarc|.szs>!<member.bflyt>) to extract 16:9 UI design panes."
                     }
                 },
                 "required": ["screen_toml_path", "aspect"],
@@ -297,7 +353,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "content.list".to_string(),
-            description: "List entries inside a local .msbt, .sarc/.szs, .json, or .ini file from a user's dump in strictly read-only mode.".to_string(),
+            description: "List entries inside a local .msbt, .byml/.bgyml, .sarc/.szs, .json, or .ini file from a user's dump in strictly read-only mode.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -474,6 +530,27 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
             let report = ctx.lab.discover();
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
         }
+        "lab.push_artifact" => {
+            let target = required_string(&args, "target")?;
+            let artifact = required_string(&args, "artifact")?;
+            let dry_run = optional_bool(&args, "dry_run", false)?;
+            let report = ctx
+                .lab
+                .push_artifact(target, Path::new(artifact), dry_run)
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "lab.pull_seeds" => {
+            let target = required_string(&args, "target")?;
+            let title_id = required_string(&args, "title_id")?;
+            let out_dir = required_string(&args, "out_dir")?;
+            let dry_run = optional_bool(&args, "dry_run", false)?;
+            let report = ctx
+                .lab
+                .pull_seeds(target, title_id, Path::new(out_dir), dry_run)
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
         "check.file" => {
             let path = required_string(&args, "path")?;
             let (ok, lines) =
@@ -557,12 +634,19 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
             };
             let insets = optional_insets(&args, "insets")?;
             let panes_json_path = optional_string(&args, "panes_json_path")?;
+            let blyt_path = optional_string(&args, "blyt_path")?;
+            if panes_json_path.is_some() && blyt_path.is_some() {
+                return Err(ToolError::InvalidArguments(
+                    "specify either panes_json_path or blyt_path, not both".into(),
+                ));
+            }
             let report = display_plan::plan_display_from_files(
                 Path::new(screen_toml_path),
                 aspect,
                 mode,
                 insets,
                 panes_json_path.map(Path::new),
+                blyt_path.map(Path::new),
             )
             .map_err(|e| ToolError::Execution(e.to_string()))?;
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
@@ -603,6 +687,8 @@ mod tests {
             vec![
                 "dump.inspect",
                 "lab.targets",
+                "lab.push_artifact",
+                "lab.pull_seeds",
                 "check.file",
                 "kit.verify",
                 "kit.export",
@@ -623,5 +709,160 @@ mod tests {
         assert!(matches!(call_tool(&ctx, "kit.sign", json!({})), Err(ToolError::Forbidden(_))));
         assert!(matches!(call_tool(&ctx, "keystore.export", json!({})), Err(ToolError::Forbidden(_))));
         assert!(matches!(call_tool(&ctx, "unknown.tool", json!({})), Err(ToolError::UnknownTool(_))));
+    }
+
+    #[test]
+    fn lab_tools_dispatch_and_refuse_release_package() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use mncf::signature::sha256_hex;
+
+        use crate::lab::{AndroidAdbBackend, CommandOutput, CommandRunner, DesktopLocalBackend, DesktopTargetSpec};
+
+        struct FakeAdb {
+            art_sha: String,
+            seed_sha: String,
+            seed_bytes: Vec<u8>,
+        }
+
+        impl CommandRunner for FakeAdb {
+            fn run(
+                &self,
+                _program: &Path,
+                args: &[&str],
+                _stdin: Option<&[u8]>,
+                _timeout: Duration,
+            ) -> std::result::Result<CommandOutput, String> {
+                let joined = args.join(" ");
+                if joined.contains("devices -l") {
+                    return Ok(CommandOutput {
+                        ok: true,
+                        stdout: b"List of devices attached\nSYNTH0001TEST device model:Test\n".to_vec(),
+                        stderr: String::new(),
+                    });
+                }
+                if joined.contains("getprop") {
+                    return Ok(CommandOutput {
+                        ok: true,
+                        stdout: b"pkg=dev.nxnative.android.peanuts\npkgFlags=[ HAS_CODE ]\n\
+                                  pkg=dev.nxnative.android.test.peanuts\npkgFlags=[ DEBUGGABLE ]\n"
+                            .to_vec(),
+                        stderr: String::new(),
+                    });
+                }
+                if joined.contains("exec-in") {
+                    return Ok(CommandOutput { ok: true, stdout: Vec::new(), stderr: String::new() });
+                }
+                if joined.contains("sha256sum /data/local/tmp/mistel-stage-") {
+                    return Ok(CommandOutput {
+                        ok: true,
+                        stdout: format!("{}  stage\n", self.art_sha).into_bytes(),
+                        stderr: String::new(),
+                    });
+                }
+                if joined.contains("files/incoming/test.mncf") {
+                    return Ok(CommandOutput { ok: true, stdout: b"@@written\n".to_vec(), stderr: String::new() });
+                }
+                if joined.contains("rm -f /data/local/tmp/mistel-stage-") {
+                    return Ok(CommandOutput { ok: true, stdout: Vec::new(), stderr: String::new() });
+                }
+                if joined.contains("ls -1") {
+                    return Ok(CommandOutput {
+                        ok: true,
+                        stdout: format!("{}  files/seeds/0100000000ABC000/pre.seed\n", self.seed_sha).into_bytes(),
+                        stderr: String::new(),
+                    });
+                }
+                if joined.contains("cat files/seeds/0100000000ABC000/pre.seed") {
+                    return Ok(CommandOutput { ok: true, stdout: self.seed_bytes.clone(), stderr: String::new() });
+                }
+                Err(format!("unexpected adb call: {joined}"))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("mistel-agent-lab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mncf_path = dir.join("test.mncf");
+        let mncf_bytes = b"format = \"mncf/1\"\nname = \"Agent Test\"\n[game]\nplatform = \"switch\"\nid = \"0100000000ABC000\"\n[[cheat]]\nid = \"c\"\nname = \"C\"\n[[cheat.write]]\nat = { region = \"heap\", offset = 0x0 }\ntype = \"u32\"\nvalue = 1\n";
+        std::fs::write(&mncf_path, mncf_bytes).unwrap();
+        let art_sha = sha256_hex(mncf_bytes);
+
+        let seed_bytes = b"AGENT_SEED_V1".to_vec();
+        let seed_sha = sha256_hex(&seed_bytes);
+
+        let sandbox = dir.join("sandbox");
+        std::fs::create_dir_all(&sandbox).unwrap();
+        let exe = dir.join("pc.bin");
+        std::fs::write(&exe, b"bin").unwrap();
+
+        let mut reg = LabRegistry::new();
+        reg.register(Box::new(AndroidAdbBackend::with_runner(
+            Some(PathBuf::from("adb")),
+            Arc::new(FakeAdb { art_sha: art_sha.clone(), seed_sha, seed_bytes: seed_bytes.clone() }),
+        )));
+        reg.register(Box::new(DesktopLocalBackend::new(vec![DesktopTargetSpec {
+            id: "pc".to_string(),
+            label: "PC".to_string(),
+            executable: exe,
+            save_sandbox_dir: sandbox.clone(),
+            arch: "x86_64".to_string(),
+            test_only: true,
+        }])));
+        let ctx = AgentContext::with_lab(reg);
+
+        assert!(matches!(
+            call_tool(
+                &ctx,
+                "lab.push_artifact",
+                json!({
+                    "target": "android-adb:SYNTH0001TEST:dev.nxnative.android.peanuts",
+                    "artifact": mncf_path.to_string_lossy()
+                })
+            ),
+            Err(ToolError::Execution(msg)) if msg.contains("release build")
+        ));
+        assert!(matches!(
+            call_tool(
+                &ctx,
+                "lab.pull_seeds",
+                json!({
+                    "target": "dev.nxnative.android.peanuts",
+                    "title_id": "0100000000ABC000",
+                    "out_dir": dir.join("out").to_string_lossy()
+                })
+            ),
+            Err(ToolError::Execution(msg)) if msg.contains("release build")
+        ));
+
+        let push_res = call_tool(
+            &ctx,
+            "lab.push_artifact",
+            json!({
+                "target": "android-adb:SYNTH0001TEST:dev.nxnative.android.test.peanuts",
+                "artifact": mncf_path.to_string_lossy()
+            }),
+        )
+        .unwrap();
+        assert_eq!(push_res["pushed"], true);
+        assert_eq!(push_res["sha256"], art_sha);
+
+        let out_seeds = dir.join("out-seeds");
+        let pull_res = call_tool(
+            &ctx,
+            "lab.pull_seeds",
+            json!({
+                "target": "android-adb:SYNTH0001TEST:dev.nxnative.android.test.peanuts",
+                "title_id": "0100000000ABC000",
+                "out_dir": out_seeds.to_string_lossy()
+            }),
+        )
+        .unwrap();
+        assert_eq!(pull_res["pulledCount"], 1);
+        assert_eq!(std::fs::read(out_seeds.join("pre.seed")).unwrap(), seed_bytes);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
