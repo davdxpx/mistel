@@ -3481,6 +3481,239 @@ pub fn apply_content_recipes(
 }
 
 // ---------------------------------------------------------------------------
+// Content Recipe Draft Renderer & Safe Atomic Saver
+// ---------------------------------------------------------------------------
+
+/// Visual editor draft describing one `[[patch]]` rule in a `mistel-content-patch/1` TOML recipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecipeDraft {
+    pub id: String,
+    pub layer: String,
+    #[serde(default)]
+    pub when: Option<String>,
+    pub kind: String,
+    pub target: String,
+    #[serde(default, alias = "expect_sha256")]
+    pub expect_sha256: Option<String>,
+    #[serde(default, alias = "expect_format")]
+    pub expect_format: Option<String>,
+    #[serde(default)]
+    pub locale: String,
+    pub entries: BTreeMap<String, String>,
+}
+
+/// Summary returned after safely writing a rendered `mistel-content-patch/1` recipe TOML file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecipeSaveReport {
+    pub ok: bool,
+    pub output_path: String,
+    pub patch_id: String,
+    pub entry_count: usize,
+    pub bytes: usize,
+    pub sha256: String,
+    pub toml: String,
+}
+
+fn is_toml_int_literal(s: &str) -> bool {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    digits == "0" || !digits.starts_with('0')
+}
+
+fn is_toml_float_literal(s: &str) -> bool {
+    let body = s.strip_prefix('-').unwrap_or(s);
+    let Some((int_part, frac_part)) = body.split_once('.') else {
+        return false;
+    };
+    if int_part.is_empty()
+        || frac_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    int_part == "0" || !int_part.starts_with('0')
+}
+
+fn render_scalar_or_string_toml(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "true" || trimmed == "false" {
+        return trimmed.to_string();
+    }
+    if is_toml_int_literal(trimmed) && trimmed.parse::<i64>().is_ok() {
+        return trimmed.to_string();
+    }
+    if is_toml_float_literal(trimmed) && trimmed.parse::<f64>().is_ok_and(|f| f.is_finite()) {
+        return trimmed.to_string();
+    }
+    mncf::write::string(raw)
+}
+
+fn render_recipe_entry_value(kind: PatchKind, locale: &str, value: &str) -> String {
+    match kind {
+        PatchKind::Msbt => {
+            if locale.is_empty() {
+                mncf::write::string(value)
+            } else {
+                format!("{{ {} = {} }}", mncf::write::key(locale), mncf::write::string(value))
+            }
+        }
+        PatchKind::Ini => mncf::write::string(value),
+        PatchKind::Byml | PatchKind::Json => render_scalar_or_string_toml(value),
+    }
+}
+
+/// Renders a [`RecipeDraft`] as a validated LF-only `mistel-content-patch/1` TOML recipe.
+///
+/// Immediately round-trip validates the generated TOML against Mistel's recipe parsers so invalid
+/// TOML or malformed patch rules can never be produced.
+pub fn render_content_recipe_toml(draft: &RecipeDraft) -> Result<String> {
+    let id = draft.id.trim();
+    if id.is_empty() {
+        return Err(Error::Value("recipe patch id must not be empty".into()));
+    }
+    let layer = PatchLayer::parse(draft.layer.trim()).ok_or_else(|| {
+        Error::Value(format!("unknown recipe layer {:?} (expected display, kit_content, or mod)", draft.layer))
+    })?;
+    let kind = PatchKind::parse(draft.kind.trim()).ok_or_else(|| {
+        Error::Value(format!("unsupported recipe kind {:?} (expected msbt, byml, json, or ini)", draft.kind))
+    })?;
+    let target = draft.target.trim();
+    if target.is_empty() {
+        return Err(Error::Value("recipe target must not be empty".into()));
+    }
+    if draft.entries.is_empty() {
+        return Err(Error::Value("recipe entries must not be empty".into()));
+    }
+    for k in draft.entries.keys() {
+        if k.trim().is_empty() {
+            return Err(Error::Value("recipe entry key must not be empty".into()));
+        }
+    }
+
+    let when = draft.when.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let expect_sha256 = match draft.expect_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) => {
+            if !is_hex64(s) {
+                return Err(Error::Value("expect_sha256 must be 64 hexadecimal characters".into()));
+            }
+            Some(s.to_ascii_lowercase())
+        }
+    };
+    let expect_format = match draft.expect_format.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(f) => Some(f.to_string()),
+        None if expect_sha256.is_none() => Some(kind.as_str().to_string()),
+        None => None,
+    };
+
+    let mut out = String::new();
+    out.push_str("format = \"mistel-content-patch/1\"\n");
+    out.push_str(&format!("layer = {}\n\n", mncf::write::string(layer.as_str())));
+    out.push_str("[[patch]]\n");
+    out.push_str(&format!("id = {}\n", mncf::write::string(id)));
+    if let Some(w) = when {
+        out.push_str(&format!("when = {}\n", mncf::write::string(w)));
+    }
+    out.push_str(&format!("kind = {}\n", mncf::write::string(kind.as_str())));
+    out.push_str(&format!("target = {}\n", mncf::write::string(target)));
+    if let Some(ref fmt) = expect_format {
+        out.push_str(&format!("expect_format = {}\n", mncf::write::string(fmt)));
+    }
+    if let Some(ref sha) = expect_sha256 {
+        out.push_str(&format!("expect_sha256 = {}\n", mncf::write::string(sha)));
+    }
+    out.push_str("\n[patch.entries]\n");
+
+    let locale = draft.locale.trim();
+    for (k, v) in &draft.entries {
+        let rendered_key = mncf::write::key(k);
+        let rendered_val = render_recipe_entry_value(kind, locale, v);
+        out.push_str(&format!("{rendered_key} = {rendered_val}\n"));
+    }
+
+    if out.contains('\r') {
+        return Err(Error::Value("rendered recipe contains CR bytes".into()));
+    }
+
+    let parsed = parse_recipe_bytes("<draft>", out.as_bytes())?;
+    pnk::extra::parse_content_recipe("<draft>", out.as_bytes())?;
+    if parsed.patches.len() != 1 {
+        return Err(Error::Value("rendered recipe must contain exactly one patch rule".into()));
+    }
+
+    Ok(out)
+}
+
+fn recipe_matches_source_file(source: &Path, output: &Path) -> Result<bool> {
+    if source.exists() {
+        return paths_refer_to_same_file(source, output);
+    }
+    if same_canonical_path(source, output) {
+        return Ok(true);
+    }
+    if let (Some(sp), Some(sf), Some(op), Some(of)) =
+        (source.parent(), source.file_name(), output.parent(), output.file_name())
+    {
+        let sdir = if sp.as_os_str().is_empty() { Path::new(".") } else { sp };
+        let odir = if op.as_os_str().is_empty() { Path::new(".") } else { op };
+        if let (Ok(cs), Ok(co)) = (std::fs::canonicalize(sdir), std::fs::canonicalize(odir)) {
+            return Ok(same_canonical_path(&cs.join(sf), &co.join(of)));
+        }
+    }
+    Ok(false)
+}
+
+/// Safely validates, renders, and atomically writes a `mistel-content-patch/1` recipe TOML file.
+///
+/// Refuses to overwrite `source_file_opt` or write to any forbidden game/key extension.
+pub fn save_content_recipe(
+    output_path: &Path,
+    draft: &RecipeDraft,
+    source_file_opt: Option<&Path>,
+) -> Result<RecipeSaveReport> {
+    if output_path.as_os_str().is_empty() {
+        return Err(Error::Value("recipe output path must not be empty".into()));
+    }
+    let normalized_out = output_path.to_string_lossy().replace('\\', "/");
+    if crate::project::is_forbidden_entry(&normalized_out) {
+        return Err(Error::Value(format!(
+            "refusing to write recipe to forbidden game or key path {}",
+            output_path.display()
+        )));
+    }
+    if let Some(src) = source_file_opt {
+        if !src.as_os_str().is_empty() && recipe_matches_source_file(src, output_path)? {
+            return Err(Error::Value(
+                "refusing to overwrite source content file; choose a separate .toml recipe path".into(),
+            ));
+        }
+    }
+
+    let toml = render_content_recipe_toml(draft)?;
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| io_error(parent, &e))?;
+        }
+    }
+    write_atomic(output_path, toml.as_bytes())?;
+
+    Ok(RecipeSaveReport {
+        ok: true,
+        output_path: output_path.display().to_string(),
+        patch_id: draft.id.trim().to_string(),
+        entry_count: draft.entries.len(),
+        bytes: toml.len(),
+        sha256: sha256_hex(toml.as_bytes()),
+        toml,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Synthetic binary tests (zero real game data)
 // ---------------------------------------------------------------------------
 
@@ -4141,5 +4374,102 @@ mod tests {
         assert_eq!(conflict_run.report.conflicts[0].winner_recipe_id, "mod-speed");
         assert_eq!(conflict_run.report.conflicts[0].previous_value, "110");
         assert_eq!(conflict_run.report.conflicts[0].new_value, "140");
+    }
+
+    #[test]
+    fn render_and_save_recipe_draft_roundtrips_msbt_and_byml_and_rejects_bad_inputs() {
+        let (szs, _, _) = build_synthetic_szs(Endian::Little);
+        let szs_sha = sha256_hex(&szs);
+
+        let mut msbt_entries = BTreeMap::new();
+        msbt_entries.insert("1042".to_string(), "Peanuts \"Online\"\nLine\\2".to_string());
+        msbt_entries.insert("1043".to_string(), "Peanuts Lokal".to_string());
+
+        let msbt_draft = RecipeDraft {
+            id: "online-labels".to_string(),
+            layer: "kit_content".to_string(),
+            when: Some("feature:peanuts_online".to_string()),
+            kind: "msbt".to_string(),
+            target: "romfs:UI/Message/*/Common.szs!Common.msbt".to_string(),
+            expect_sha256: Some(szs_sha.clone()),
+            expect_format: Some("msbt".to_string()),
+            locale: "de".to_string(),
+            entries: msbt_entries,
+        };
+        let msbt_toml = render_content_recipe_toml(&msbt_draft).unwrap();
+        assert!(!msbt_toml.contains('\r'));
+        let parsed_msbt = parse_recipe_bytes("msbt_draft.toml", msbt_toml.as_bytes()).unwrap();
+        let mut opts = MergeOptions::with_features(["peanuts_online"]);
+        opts.locale = "de".to_string();
+        let merged_msbt = merge_recipes(&szs, &[parsed_msbt], &opts).unwrap();
+        assert!(merged_msbt.report.changed);
+        assert_eq!(merged_msbt.report.applied_recipes.len(), 1);
+        let listed_msbt =
+            list_content_bytes("Common.szs", &merged_msbt.bytes, Some("Common.msbt"), Some("Common.szs")).unwrap();
+        assert_eq!(listed_msbt.entries.get("1042").map(String::as_str), Some("Peanuts \"Online\"\nLine\\2"));
+        assert_eq!(listed_msbt.entries.get("1043").map(String::as_str), Some("Peanuts Lokal"));
+
+        // BYML draft round-trip preserves numeric/boolean coercion cleanly.
+        let byml_raw = build_synthetic_byml(Endian::Little, 4).serialize().unwrap();
+        let mut byml_entries = BTreeMap::new();
+        byml_entries.insert("Racing/MaxSpeed".to_string(), "135.5".to_string());
+        byml_entries.insert("Racing/Laps".to_string(), "5".to_string());
+        byml_entries.insert("Racing/Enabled".to_string(), "false".to_string());
+        byml_entries.insert("Racing/Mode".to_string(), "CustomCup".to_string());
+        let byml_draft = RecipeDraft {
+            id: "byml-tune".to_string(),
+            layer: "mod".to_string(),
+            when: None,
+            kind: "byml".to_string(),
+            target: "Params.byml".to_string(),
+            expect_sha256: None,
+            expect_format: None,
+            locale: "en".to_string(),
+            entries: byml_entries,
+        };
+        let byml_toml = render_content_recipe_toml(&byml_draft).unwrap();
+        assert!(!byml_toml.contains('\r'));
+        let parsed_byml = parse_recipe_bytes("byml_draft.toml", byml_toml.as_bytes()).unwrap();
+        let merged_byml = merge_recipes(&byml_raw, &[parsed_byml], &MergeOptions::default()).unwrap();
+        assert!(merged_byml.report.changed);
+        let out_byml = BymlFile::parse(&merged_byml.bytes).unwrap();
+        let out_entries = out_byml.list_entries();
+        assert_eq!(out_entries.get("Racing/MaxSpeed").map(String::as_str), Some("135.5"));
+        assert_eq!(out_entries.get("Racing/Laps").map(String::as_str), Some("5"));
+        assert_eq!(out_entries.get("Racing/Enabled").map(String::as_str), Some("false"));
+        assert_eq!(out_entries.get("Racing/Mode").map(String::as_str), Some("CustomCup"));
+
+        // Invalid fields are rejected before any file is written.
+        assert!(render_content_recipe_toml(&RecipeDraft { id: " ".into(), ..byml_draft.clone() }).is_err());
+        assert!(render_content_recipe_toml(&RecipeDraft { target: "".into(), ..byml_draft.clone() }).is_err());
+        assert!(render_content_recipe_toml(&RecipeDraft { layer: "bogus".into(), ..byml_draft.clone() }).is_err());
+        assert!(render_content_recipe_toml(&RecipeDraft { kind: "exe".into(), ..byml_draft.clone() }).is_err());
+        assert!(render_content_recipe_toml(&RecipeDraft { entries: BTreeMap::new(), ..byml_draft.clone() }).is_err());
+        assert!(render_content_recipe_toml(&RecipeDraft {
+            expect_sha256: Some("badhex".into()),
+            ..byml_draft.clone()
+        })
+        .is_err());
+
+        // Safe atomic saver refuses same-path overwrite and forbidden extensions, and writes cleanly otherwise.
+        let dir = std::env::temp_dir().join(format!("mistel-recipe-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("Params.byml");
+        std::fs::write(&source_path, &byml_raw).unwrap();
+
+        assert!(save_content_recipe(&source_path, &byml_draft, Some(&source_path)).is_err());
+        assert!(save_content_recipe(&dir.join("prod.keys"), &byml_draft, Some(&source_path)).is_err());
+        assert!(save_content_recipe(&dir.join("bad.nsp"), &byml_draft, Some(&source_path)).is_err());
+
+        let out_recipe = dir.join("recipes/custom_byml.toml");
+        let saved = save_content_recipe(&out_recipe, &byml_draft, Some(&source_path)).unwrap();
+        assert!(saved.ok);
+        assert_eq!(saved.patch_id, "byml-tune");
+        assert_eq!(saved.entry_count, 4);
+        assert_eq!(saved.toml, byml_toml);
+        assert_eq!(std::fs::read(&out_recipe).unwrap(), byml_toml.as_bytes());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

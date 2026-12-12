@@ -1,19 +1,30 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildRecipeDraftPreview,
   conflictSummary,
+  diffEditedEntries,
   exportableTargets,
   extractExportModules,
   extractVerifyDetails,
+  filterEntries,
   formatArtifactKind,
   formatBytes,
   impactLabel,
+  inferRecipeKind,
   normalizeInsetsInput,
   parseFeaturesInput,
   signatureBadge,
+  suggestedTargetString,
   targetDisplayLabel,
   trustBadge,
 } from './model';
-import type { ContentMergeReport, TargetInfo, UniversalExportReport, UniversalVerifyReport } from './types';
+import type {
+  ContentListReport,
+  ContentMergeReport,
+  TargetInfo,
+  UniversalExportReport,
+  UniversalVerifyReport,
+} from './types';
 
 describe('studio model helpers', () => {
   it('maps trust tiers and signature statuses to calm labels and tones', () => {
@@ -152,5 +163,79 @@ describe('studio model helpers', () => {
       },
     };
     expect(extractExportModules(exp).map((m) => m.name)).toEqual(['compat', 'profile']);
+  });
+
+  it('diffs, filters, infers recipe kind, and builds live recipe draft previews', () => {
+    const original = {
+      '1000': 'Stock Title',
+      '1042': 'Online Play',
+      '1043': 'Wireless Play',
+    };
+    const edited = {
+      '1000': 'Stock Title',
+      '1042': 'Peanuts Online',
+      '1043': 'Peanuts Local',
+    };
+
+    expect(diffEditedEntries(original, edited)).toEqual({
+      '1042': 'Peanuts Online',
+      '1043': 'Peanuts Local',
+    });
+
+    const filtered = filterEntries(original, edited, 'peanuts');
+    expect(filtered).toEqual([
+      { key: '1042', original: 'Online Play', current: 'Peanuts Online', dirty: true },
+      { key: '1043', original: 'Wireless Play', current: 'Peanuts Local', dirty: true },
+    ]);
+    expect(filterEntries(original, edited, '1000')).toEqual([
+      { key: '1000', original: 'Stock Title', current: 'Stock Title', dirty: false },
+    ]);
+
+    expect(inferRecipeKind('msbt')).toBe('msbt');
+    expect(inferRecipeKind('byml')).toBe('byml');
+    expect(inferRecipeKind('bgyml')).toBe('byml');
+    expect(inferRecipeKind('json')).toBe('json');
+    expect(inferRecipeKind('ini')).toBe('ini');
+    expect(inferRecipeKind('ue_ini')).toBe('ini');
+    expect(inferRecipeKind('szs+sarc')).toBeNull();
+
+    expect(suggestedTargetString('dump/romfs/UI/Message/Common.szs', 'Common.msbt')).toBe(
+      'romfs:UI/Message/Common.szs!Common.msbt',
+    );
+    expect(suggestedTargetString('local/config.json', null)).toBe('config.json');
+
+    const report: ContentListReport = {
+      path: 'dump/romfs/UI/Message/Common.szs',
+      innerPath: 'Common.msbt',
+      format: 'msbt',
+      wasYaz0: true,
+      endian: 'little',
+      sha256: 'a'.repeat(64),
+      entryCount: 3,
+      entries: original,
+      archiveMembers: [],
+    };
+    const preview = buildRecipeDraftPreview(
+      {
+        id: 'online-labels',
+        layer: 'kit_content',
+        when: 'feature:peanuts_online',
+        locale: 'de',
+        pinExpect: true,
+      },
+      report,
+      edited,
+    );
+    expect(preview.error).toBeNull();
+    expect(preview.changedCount).toBe(2);
+    expect(preview.draft?.target).toBe('romfs:UI/Message/Common.szs!Common.msbt');
+    expect(preview.draft?.expectSha256).toBe('a'.repeat(64));
+    expect(preview.draft?.entries).toEqual({
+      '1042': 'Peanuts Online',
+      '1043': 'Peanuts Local',
+    });
+    expect(preview.toml).toContain('format = "mistel-content-patch/1"');
+    expect(preview.toml).toContain('when = "feature:peanuts_online"');
+    expect(preview.toml).toContain('1042 = { de = "Peanuts Online" }');
   });
 });

@@ -839,6 +839,7 @@ pub fn run() {
             studio::studio_content_list,
             studio::studio_content_preview,
             studio::studio_content_apply,
+            studio::studio_content_save_recipe,
             studio::studio_display_plan
         ])
         .build(tauri::generate_context!())

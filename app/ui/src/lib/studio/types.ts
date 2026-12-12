@@ -148,6 +148,40 @@ export interface ContentApplyReport {
   merge: ContentMergeReport;
 }
 
+export type RecipeLayer = 'display' | 'kit_content' | 'mod';
+export type RecipeKind = 'msbt' | 'byml' | 'json' | 'ini';
+
+export interface RecipeDraft {
+  id: string;
+  layer: RecipeLayer;
+  when: string | null;
+  kind: RecipeKind;
+  target: string;
+  expectSha256: string | null;
+  expectFormat: string | null;
+  locale: string;
+  entries: Record<string, string>;
+}
+
+export interface RecipeSaveReport {
+  ok: boolean;
+  outputPath: string;
+  patchId: string;
+  entryCount: number;
+  bytes: number;
+  sha256: string;
+  toml: string;
+}
+
+export interface DisplayPlanArgs {
+  screenTomlPath: string;
+  aspect: string;
+  mode: OperationMode;
+  insets: string | SafeInsets | null;
+  panesJsonPath: string | null;
+  blytPath?: string | null;
+}
+
 export type OperationMode = 'handheld' | 'docked';
 
 export interface SafeInsets {
@@ -320,11 +354,17 @@ export interface StudioBackend {
     features: string[],
     locale: string | null,
   ): Promise<ContentApplyReport>;
+  contentSaveRecipe(
+    outputPath: string,
+    draft: RecipeDraft,
+    sourceFile: string | null,
+  ): Promise<RecipeSaveReport>;
   displayPlan(
     screenTomlPath: string,
     aspect: string,
     mode: OperationMode,
     insets: string | SafeInsets | null,
     panesJsonPath: string | null,
+    blytPath?: string | null,
   ): Promise<DisplayPlanReport>;
 }
