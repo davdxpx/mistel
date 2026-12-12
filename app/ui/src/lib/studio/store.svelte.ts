@@ -4,6 +4,7 @@ import {
   buildRecipeDraftPreview,
   exportableTargets,
   joinPath,
+  kitTargets,
   normalizeInsetsInput,
   parseFeaturesInput,
   parseSmokeSeconds,
@@ -26,6 +27,7 @@ import type {
   SmokeReport,
   StudioAdbStatus,
   StudioBackend,
+  StudioProjectInfo,
   StudioSubView,
   TargetInfo,
   TargetValidation,
@@ -50,19 +52,27 @@ export class StudioStore {
   #displaySeq = 0;
   #dumpSeq = 0;
   #initSeq = 0;
+  #openSeq = 0;
   #labSeq = 0;
   #validateSeq = 0;
   #pushSeq = 0;
   #smokeSeq = 0;
   #pullSeq = 0;
 
-  subView = $state<StudioSubView>('verify');
+  subView = $state<StudioSubView>('init');
 
-  // Init sub-view (Dump inspect -> Universal Project scaffold)
+  // Shared Kit Studio project context across steps
+  activeProject = $state<StudioProjectInfo | null>(null);
+  openProjectBusy = $state(false);
+  openProjectError = $state<string | null>(null);
+  rehearseMode = $state(true);
+
+  // Init sub-view (Dump inspect -> Kit Project scaffold)
   initDumpDir = $state('');
   initProjectDir = $state('');
   initName = $state('');
-  initTargets = $state<string[]>(['peanuts', 'mnmf']);
+  initVersion = $state('1.0.0');
+  initTargets = $state<string[]>(['peanuts']);
   initForce = $state(false);
   dumpBusy = $state(false);
   dumpReport = $state<DumpReport | null>(null);
@@ -84,7 +94,6 @@ export class StudioStore {
   labValidationError = $state<string | null>(null);
 
   labArtifactPath = $state('');
-  labPushDryRun = $state(true);
   labPushing = $state(false);
   labPushReport = $state<LabPushReport | null>(null);
   labPushError = $state<string | null>(null);
@@ -93,13 +102,11 @@ export class StudioStore {
   labSmokeAspects = $state<string[]>(['16:9', '20:9']);
   labSmokeSeconds = $state('20');
   labSmokeOutDir = $state('');
-  labSmokeDryRun = $state(true);
   labSmoking = $state(false);
   labSmokeReport = $state<SmokeReport | null>(null);
   labSmokeError = $state<string | null>(null);
 
   labSeedsOut = $state('');
-  labPullDryRun = $state(true);
   labPulling = $state(false);
   labPullReport = $state<LabPullReport | null>(null);
   labPullError = $state<string | null>(null);
@@ -120,6 +127,7 @@ export class StudioStore {
   // Export & Diff sub-view
   projectDir = $state('');
   exportTarget = $state('');
+  exportKeyId = $state('');
   exportOutput = $state('');
   exporting = $state(false);
   exportReport = $state<UniversalExportReport | null>(null);
@@ -191,7 +199,8 @@ export class StudioStore {
       const list = await this.#api.targets();
       this.targets = list;
       this.targetsError = null;
-      const canExp = exportableTargets(list);
+      const kits = kitTargets(list);
+      const canExp = kits.length ? kits : exportableTargets(list);
       if (!canExp.some((t) => t.id === this.exportTarget)) {
         this.exportTarget = canExp[0]?.id ?? '';
       }
@@ -251,6 +260,50 @@ export class StudioStore {
         toasts.show(`Exported unsigned .${report.extension} archive`, 'ok');
       } else {
         toasts.show(`Project check passed for .${report.extension}`, 'ok');
+      }
+      return report;
+    } catch (e) {
+      if (seq !== this.#exportSeq) return null;
+      this.exportReport = null;
+      this.exportError = studioError(e);
+      return null;
+    } finally {
+      if (seq === this.#exportSeq) this.exporting = false;
+    }
+  }
+
+  async exportSignedProject(dryRun: boolean): Promise<UniversalExportReport | null> {
+    const projectDir = this.projectDir.trim();
+    const target = this.exportTarget.trim();
+    const outputPath = this.exportOutput.trim();
+    const keyId = this.exportKeyId.trim();
+    if (!projectDir) {
+      this.exportError = 'Choose a kit project folder with mistel.toml or kit.toml.';
+      return null;
+    }
+    if (!target) {
+      this.exportError = 'Choose a kit export target.';
+      return null;
+    }
+    if (!keyId) {
+      this.exportError = 'Choose a signing key first (or export unsigned).';
+      return null;
+    }
+    if (!dryRun && !outputPath) {
+      this.exportError = 'Choose an output file path before exporting.';
+      return null;
+    }
+    const seq = ++this.#exportSeq;
+    this.exporting = true;
+    this.exportError = null;
+    try {
+      const report = await this.#api.exportSignedProject(target, projectDir, outputPath, keyId, dryRun);
+      if (seq !== this.#exportSeq) return null;
+      this.exportReport = report;
+      if (report.written) {
+        toasts.show(`Exported signed .${report.extension} archive`, 'ok');
+      } else {
+        toasts.show(`Signed project check passed for .${report.extension}`, 'ok');
       }
       return report;
     } catch (e) {
@@ -557,8 +610,18 @@ export class StudioStore {
       const report = await this.#api.dumpInspect(dumpDir);
       if (seq !== this.#dumpSeq) return null;
       this.dumpReport = report;
+      this.verifyDump = dumpDir;
       if (report.titleId && !this.labTitleId.trim()) {
         this.labTitleId = report.titleId;
+      }
+      if (!this.contentPath.trim() && report.romfs.sampleFiles.length) {
+        const candidate = report.romfs.sampleFiles.find((p) => {
+          const lower = p.toLowerCase();
+          return lower.endsWith('.szs') || lower.endsWith('.msbt') || lower.endsWith('.byml') || lower.endsWith('.bgyml');
+        });
+        if (candidate) {
+          this.contentPath = joinPath(dumpDir, 'romfs', candidate);
+        }
       }
       return report;
     } catch (e) {
@@ -568,6 +631,46 @@ export class StudioStore {
       return null;
     } finally {
       if (seq === this.#dumpSeq) this.dumpBusy = false;
+    }
+  }
+
+  #applyProjectContext(info: StudioProjectInfo): void {
+    this.activeProject = info;
+    this.projectDir = info.projectDir;
+    this.initProjectDir = info.projectDir;
+    if (info.displayConfigPath) {
+      this.screenTomlPath = info.displayConfigPath;
+    }
+    if (info.titleId) {
+      this.labTitleId = info.titleId;
+    }
+    this.labSeedsOut = info.seedsDir;
+    if (info.contentRecipes.length) {
+      this.addRecipes(info.contentRecipes);
+    }
+  }
+
+  async openProject(projectDirOverride?: string): Promise<StudioProjectInfo | null> {
+    const targetDir = (projectDirOverride ?? this.projectDir).trim();
+    if (!targetDir) {
+      this.openProjectError = 'Choose a project folder with mistel.toml or kit.toml.';
+      return null;
+    }
+    const seq = ++this.#openSeq;
+    this.openProjectBusy = true;
+    this.openProjectError = null;
+    try {
+      const info = await this.#api.openProject(targetDir);
+      if (seq !== this.#openSeq) return null;
+      this.#applyProjectContext(info);
+      toasts.show(`Loaded kit project ${info.name} (${info.titleId})`, 'ok');
+      return info;
+    } catch (e) {
+      if (seq !== this.#openSeq) return null;
+      this.openProjectError = studioError(e);
+      return null;
+    } finally {
+      if (seq === this.#openSeq) this.openProjectBusy = false;
     }
   }
 
@@ -583,7 +686,7 @@ export class StudioStore {
       return null;
     }
     if (this.initTargets.length === 0) {
-      this.initError = 'Select at least one target adapter (peanuts or mnmf).';
+      this.initError = 'Select at least one kit target.';
       return null;
     }
     const seq = ++this.#initSeq;
@@ -595,6 +698,7 @@ export class StudioStore {
         projectDir,
         optText(this.initName),
         [...this.initTargets],
+        optText(this.initVersion),
         this.initForce,
       );
       if (seq !== this.#initSeq) return null;
@@ -605,7 +709,13 @@ export class StudioStore {
       this.screenTomlPath = joinPath(resolvedProj, 'display', 'screen.toml');
       if (report.titleId) this.labTitleId = report.titleId;
       this.labSeedsOut = joinPath(resolvedProj, 'seeds');
-      toasts.show(`Initialized Mistel project for ${report.titleId}`, 'ok');
+      try {
+        const info = await this.#api.openProject(resolvedProj);
+        if (seq === this.#initSeq) this.#applyProjectContext(info);
+      } catch {
+        // Fallback context fields are already populated above.
+      }
+      toasts.show(`Initialized Kit Studio project for ${report.titleId}`, 'ok');
       return report;
     } catch (e) {
       if (seq !== this.#initSeq) return null;
@@ -626,7 +736,7 @@ export class StudioStore {
   sendArtifactToVerify(path: string): void {
     const clean = path.trim();
     if (clean) this.verifyPath = clean;
-    this.subView = 'verify';
+    this.subView = 'export';
   }
 
   async refreshAdbStatus(adbOverride: string | null = null): Promise<StudioAdbStatus | null> {
@@ -725,7 +835,7 @@ export class StudioStore {
     this.labPushing = true;
     this.labPushError = null;
     try {
-      const report = await this.#api.labPush(adbOverride, targetId, artifact, this.labPushDryRun);
+      const report = await this.#api.labPush(adbOverride, targetId, artifact, this.rehearseMode);
       if (seq !== this.#pushSeq) return null;
       this.labPushReport = report;
       toasts.show(report.dryRun ? 'Push plan verified (dry run)' : 'Artifact staged to test target', 'ok');
@@ -776,7 +886,7 @@ export class StudioStore {
         [...this.labSmokeAspects],
         parseSmokeSeconds(this.labSmokeSeconds),
         optText(this.labSmokeOutDir),
-        this.labSmokeDryRun,
+        this.rehearseMode,
       );
       if (seq !== this.#smokeSeq) return null;
       this.labSmokeReport = report;
@@ -817,7 +927,7 @@ export class StudioStore {
         targetId,
         titleId,
         outDir,
-        this.labPullDryRun,
+        this.rehearseMode,
       );
       if (seq !== this.#pullSeq) return null;
       this.labPullReport = report;

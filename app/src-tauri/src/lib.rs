@@ -835,6 +835,8 @@ pub fn run() {
             studio::studio_targets,
             studio::studio_verify,
             studio::studio_export,
+            studio::studio_export_signed,
+            studio::studio_project_open,
             studio::studio_diff,
             studio::studio_content_list,
             studio::studio_content_preview,

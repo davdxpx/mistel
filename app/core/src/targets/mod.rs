@@ -23,6 +23,8 @@ pub struct TargetInfo {
     pub id: String,
     pub name: String,
     pub extension: String,
+    /// Ecosystem domain: `"kit"` (game profiles), `"mod"` (`.mnmf`), or `"cheat"` (`.mncf`).
+    pub domain: String,
     pub description: String,
     pub can_export: bool,
     pub can_verify: bool,
@@ -104,6 +106,7 @@ impl MncfVerifier {
             id: "mncf".to_string(),
             name: "Mistel Native Cheat Format".to_string(),
             extension: "mncf".to_string(),
+            domain: "cheat".to_string(),
             description: "Universal runtime-agnostic cheat files (mncf/1)".to_string(),
             can_export: false,
             can_verify: true,
@@ -660,6 +663,75 @@ expect_format = "msbt"
                 assert!(err.to_string().contains("forbidden"), "target={target}: {err}");
             }
         }
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn target_domains_separate_kits_mods_and_cheats_and_mnmf_excludes_kit_layers() {
+        let reg = TargetRegistry::with_defaults();
+        let listed = reg.list_targets();
+        let domains: BTreeMap<&str, &str> = listed.iter().map(|t| (t.id.as_str(), t.domain.as_str())).collect();
+        assert_eq!(domains.get("peanuts"), Some(&"kit"));
+        assert_eq!(domains.get("mnmf"), Some(&"mod"));
+        assert_eq!(domains.get("mncf"), Some(&"cheat"));
+
+        let root = temp_dir("domain-sep");
+        let project = root.join("proj");
+        write_file(
+            &project.join("mistel.toml"),
+            br#"format = "mistel-project/1"
+id = "peanuts/0100000000abc000"
+title_id = "0100000000ABC000"
+name = "Domain Separation Demo"
+version = "1.0.0"
+
+[game]
+platform = "switch"
+engine = "ue4"
+
+[capabilities]
+typed_patches = true
+content_recipes = true
+"#,
+        );
+        write_file(&project.join("profile/game.tsv"), b"title\t0100000000ABC000\nengine\tue4\n");
+        write_file(
+            &project.join("content/kit_only.toml"),
+            br#"format = "mistel-content-patch/1"
+layer = "kit_content"
+
+[[patch]]
+id = "kit-only-label"
+kind = "msbt"
+target = "romfs:UI/Common.msbt"
+expect_format = "msbt"
+"#,
+        );
+        write_file(
+            &project.join("content/mod_custom.toml"),
+            br#"format = "mistel-content-patch/1"
+layer = "mod"
+
+[[patch]]
+id = "mod-label"
+kind = "msbt"
+target = "romfs:UI/Common.msbt"
+expect_format = "msbt"
+"#,
+        );
+
+        let mnmf_out = root.join("mod.mnmf");
+        let exp = reg.export("mnmf", &project, &mnmf_out, false).unwrap();
+        assert!(exp.ok);
+        let rep = verify_artifact(&mnmf_out, None, None).unwrap();
+        assert_eq!(rep.identity.id.as_deref(), Some("mod/0100000000abc000"));
+        assert!(rep.capabilities.is_empty(), "kit capabilities must not leak into mod.toml");
+        let raw = std::fs::read(&mnmf_out).unwrap();
+        let arch = Archive::open(&raw).unwrap();
+        let names: Vec<&str> = arch.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(!names.contains(&"content/kit_only.toml"));
+        assert!(names.contains(&"content/mod_custom.toml"));
 
         std::fs::remove_dir_all(&root).unwrap();
     }

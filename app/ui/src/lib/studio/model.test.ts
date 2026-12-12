@@ -12,6 +12,7 @@ import {
   impactLabel,
   inferRecipeKind,
   joinPath,
+  kitTargets,
   labTargetLabel,
   labTargetTone,
   normalizeInsetsInput,
@@ -21,12 +22,14 @@ import {
   suggestedTargetString,
   targetDisplayLabel,
   trustBadge,
+  validationHeadline,
 } from './model';
 import type {
   ContentListReport,
   ContentMergeReport,
   LabTarget,
   TargetInfo,
+  TargetValidation,
   UniversalExportReport,
   UniversalVerifyReport,
 } from './types';
@@ -49,18 +52,21 @@ describe('studio model helpers', () => {
     expect(impactLabel('none').tone).toBe('mute');
     expect(impactLabel('meta').label).toBe('Metadata');
     expect(impactLabel('play').label).toBe('Play');
+    expect(impactLabel('play').summary).not.toContain('display layout');
     expect(impactLabel('content').tone).toBe('warn');
+    expect(impactLabel('content').summary).toContain('display rules');
     expect(impactLabel('shaders').tone).toBe('warn');
     expect(impactLabel('code').tone).toBe('bad');
   });
 
   it('formats and filters targets dynamically without hardcoding Peanuts', () => {
     const targets: TargetInfo[] = [
-      { id: 'peanuts', name: 'Peanuts Native Kit', extension: 'pnk', description: 'pnk/1', canExport: true, canVerify: true },
-      { id: 'mnmf', name: 'Mistel Native Mod Format', extension: 'mnmf', description: 'mnmf/1', canExport: true, canVerify: true },
-      { id: 'mncf', name: 'Mistel Native Cheat Format', extension: 'mncf', description: 'mncf/1', canExport: false, canVerify: true },
+      { id: 'peanuts', name: 'Peanuts Native Kit', extension: 'pnk', domain: 'kit', description: 'pnk/1', canExport: true, canVerify: true },
+      { id: 'mnmf', name: 'Mistel Native Mod Format', extension: 'mnmf', domain: 'mod', description: 'mnmf/1', canExport: true, canVerify: true },
+      { id: 'mncf', name: 'Mistel Native Cheat Format', extension: 'mncf', domain: 'cheat', description: 'mncf/1', canExport: false, canVerify: true },
     ];
     expect(exportableTargets(targets).map((t) => t.id)).toEqual(['peanuts', 'mnmf']);
+    expect(kitTargets(targets).map((t) => t.id)).toEqual(['peanuts']);
     expect(targetDisplayLabel(targets[0])).toBe('Peanuts Native Kit (.pnk)');
     expect(targetDisplayLabel(targets[1])).toBe('Mistel Native Mod Format (.mnmf)');
     expect(formatArtifactKind('mnmf')).toBe('.mnmf');
@@ -268,5 +274,16 @@ describe('studio model helpers', () => {
     expect(labTargetLabel(readyTarget)).toBe('AYN Thor (Test) (ADB, arm64-v8a)');
     expect(labTargetTone(readyTarget)).toBe('ok');
     expect(labTargetTone(blockedTarget)).toBe('bad');
+
+    const bareVal: TargetValidation = {
+      targetId: 'android-adb:SER1:dev.nxnative.android.test.peanuts',
+      kind: 'android-adb',
+      allowed: true,
+      saveIsolation: readyTarget.saveIsolation,
+      note: 'Package allowlisted',
+    };
+    const devVal: TargetValidation = { ...bareVal, note: 'Verified connected test device serial SER1' };
+    expect(validationHeadline(bareVal)).toContain('allowlisted');
+    expect(validationHeadline(devVal)).toContain('verified on test device');
   });
 });

@@ -6,6 +6,7 @@ import type {
   RecipeKind,
   RecipeLayer,
   TargetInfo,
+  TargetValidation,
   UniversalExportReport,
   UniversalVerifyReport,
   VerifyBuildResolution,
@@ -37,6 +38,10 @@ export interface ExportModuleDigestRow {
 export const ASPECT_PRESETS = ['16:9', '16:10', '20:9', '21:9', '4:3', '1:1'] as const;
 
 export const SMOKE_ASPECT_PRESETS = ['16:9', '20:9', '21:9', '4:3', '1:1'] as const;
+
+export const VERSION_PRESETS = ['1.0.0', '1.0.1', '1.0.2', '1.1.0'] as const;
+
+export const SMOKE_DURATION_PRESETS = [10, 20, 45, 90] as const;
 
 export const COMMON_FEATURE_FLAGS = ['peanuts_online'] as const;
 
@@ -113,9 +118,9 @@ export function impactLabel(impact: string): ImpactInfo {
     case 'meta':
       return { label: 'Metadata', tone: 'ok', summary: 'Manifest or compatibility notes changed' };
     case 'play':
-      return { label: 'Play', tone: 'ok', summary: 'Presets, display layout, or interface rules changed' };
+      return { label: 'Play', tone: 'ok', summary: 'Seeds, presets, or controller/UX layouts changed' };
     case 'content':
-      return { label: 'Content', tone: 'warn', summary: 'Content recipes or mod overlays changed' };
+      return { label: 'Content', tone: 'warn', summary: 'Content recipes or UI display rules changed' };
     case 'shaders':
       return { label: 'Shaders', tone: 'warn', summary: 'Shader maps or shader modules changed' };
     case 'code':
@@ -134,6 +139,11 @@ export function targetDisplayLabel(target: TargetInfo): string {
 /** Filters targets that support project export without hardcoding any target id. */
 export function exportableTargets(targets: TargetInfo[]): TargetInfo[] {
   return targets.filter((t) => t.canExport);
+}
+
+/** Filters exportable targets that belong to the game-profile Kit domain (excluding `.mnmf` / `.mncf`). */
+export function kitTargets(targets: TargetInfo[]): TargetInfo[] {
+  return targets.filter((t) => t.canExport && (t.domain ? t.domain === 'kit' : t.id === 'peanuts'));
 }
 
 /** Formats an artifact format label such as `pnk`, `mnmf`, `mncf`. */
@@ -596,4 +606,13 @@ export function labTargetLabel(target: LabTarget): string {
 /** Semantic status tone for a discovered lab target. */
 export function labTargetTone(target: LabTarget): BadgeTone {
   return target.usable ? 'ok' : 'bad';
+}
+
+/** Accurate headline distinguishing a synthetic package allowlist check from a device-verified target. */
+export function validationHeadline(v: TargetValidation): string {
+  const note = v.note.toLowerCase();
+  if (note.includes('device') || note.includes('serial') || note.includes('sandbox')) {
+    return 'Target verified on test device';
+  }
+  return 'Target allowlisted (device check runs on push/smoke)';
 }

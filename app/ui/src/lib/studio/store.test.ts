@@ -6,9 +6,9 @@ import { StudioStore } from './store.svelte';
 function makeBackend(over: Partial<StudioBackend> = {}): StudioBackend {
   return {
     targets: vi.fn(async () => [
-      { id: 'peanuts', name: 'Peanuts Native Kit', extension: 'pnk', description: 'pnk/1', canExport: true, canVerify: true },
-      { id: 'mnmf', name: 'Mistel Native Mod Format', extension: 'mnmf', description: 'mnmf/1', canExport: true, canVerify: true },
-      { id: 'mncf', name: 'Mistel Native Cheat Format', extension: 'mncf', description: 'mncf/1', canExport: false, canVerify: true },
+      { id: 'peanuts', name: 'Peanuts Native Kit', extension: 'pnk', domain: 'kit', description: 'pnk/1', canExport: true, canVerify: true },
+      { id: 'mnmf', name: 'Mistel Native Mod Format', extension: 'mnmf', domain: 'mod', description: 'mnmf/1', canExport: true, canVerify: true },
+      { id: 'mncf', name: 'Mistel Native Cheat Format', extension: 'mncf', domain: 'cheat', description: 'mncf/1', canExport: false, canVerify: true },
     ]),
     verify: vi.fn(async (path) => ({
       ok: true,
@@ -66,6 +66,60 @@ function makeBackend(over: Partial<StudioBackend> = {}): StudioBackend {
       },
       details: {},
     })),
+    exportSignedProject: vi.fn(async (target, projectDir, outputPath, _keyId, dryRun) => ({
+      ok: true,
+      targetId: target,
+      extension: 'pnk',
+      projectFormat: 'mistel-project/1',
+      projectDir,
+      outputPath,
+      dryRun,
+      written: !dryRun,
+      signed: true,
+      archiveBytes: 2300,
+      entryCount: 4,
+      verifyReport: {
+        ok: true,
+        artifactKind: 'pnk',
+        targetId: target,
+        identity: {
+          format: 'pnk/1',
+          id: 'peanuts/0100000000abc000',
+          titleId: '0100000000ABC000',
+          name: 'Example Kit',
+          version: '1.0.0',
+          authors: [],
+          license: null,
+          source: null,
+          summary: null,
+        },
+        trustTier: 'trusted_creator',
+        capabilities: {},
+        details: {},
+        warnings: [],
+        errors: [],
+      },
+      details: {},
+    })),
+    openProject: vi.fn(async (projectDir) => {
+      const sep = projectDir.includes('\\') && !projectDir.includes('/') ? '\\' : '/';
+      return {
+        projectDir,
+        manifestPath: `${projectDir}${sep}mistel.toml`,
+        sourceFormat: 'mistel-project/1',
+        id: 'peanuts/0100000000abc000',
+        titleId: '0100000000ABC000',
+        name: 'Opened Kit',
+        version: '1.0.2',
+        engine: 'ue4',
+        romfsMarker: 'Example/Content/Paks/Example-Switch.pak',
+        builds: ['1.0.2'],
+        hasDisplayConfig: true,
+        displayConfigPath: `${projectDir}${sep}display${sep}screen.toml`,
+        seedsDir: `${projectDir}${sep}seeds`,
+        contentRecipes: [`${projectDir}${sep}content${sep}online.toml`],
+      };
+    }),
     diff: vi.fn(async () => ({
       oldId: 'example/kit',
       newId: 'example/kit',
@@ -515,32 +569,42 @@ describe('StudioStore', () => {
     expect(s.verifyReport?.identity.name).toBe('Second');
   });
 
-  it('inspects a dump, initializes a project, and prefills Export, Display, and Lab state', async () => {
+  it('inspects a dump, initializes or opens a project, and shares context across all tabs', async () => {
     const api = makeBackend();
     const s = new StudioStore(api);
+    expect(s.subView).toBe('init');
+    expect(s.rehearseMode).toBe(true);
+
     s.initDumpDir = 'D:\\dumps\\0100000000ABC000';
     const dump = await s.inspectDump();
     expect(dump?.titleId).toBe('0100000000ABC000');
     expect(s.labTitleId).toBe('0100000000ABC000');
 
     s.initProjectDir = 'D:\\projects\\demo';
-    s.toggleInitTarget('mnmf');
-    expect(s.initTargets).toEqual(['peanuts']);
-    s.toggleInitTarget('mnmf');
-
+    s.initVersion = '1.0.2';
     const init = await s.initProject();
     expect(init?.ok).toBe(true);
     expect(s.projectDir).toBe('D:\\projects\\demo');
+    expect(s.activeProject?.name).toBe('Opened Kit');
     expect(s.verifyDump).toBe('D:\\dumps\\0100000000ABC000');
     expect(s.screenTomlPath).toBe('D:\\projects\\demo\\display\\screen.toml');
     expect(s.labSeedsOut).toBe('D:\\projects\\demo\\seeds');
+    expect(s.recipePaths).toContain('D:\\projects\\demo\\content\\online.toml');
+
+    await s.loadTargets();
+    expect(s.exportTarget).toBe('peanuts');
+    s.exportKeyId = 'abc12345';
+    s.exportOutput = 'dist/signed.pnk';
+    const signed = await s.exportSignedProject(false);
+    expect(signed?.signed).toBe(true);
+    expect(signed?.verifyReport.trustTier).toBe('trusted_creator');
 
     s.sendArtifactToLab('dist/demo.pnk');
     expect(s.labArtifactPath).toBe('dist/demo.pnk');
     expect(s.subView).toBe('lab');
   });
 
-  it('discovers ADB/lab targets, enforces release guard, and plans push, smoke, and seed pull', async () => {
+  it('discovers ADB/lab targets, enforces release guard, and uses unified rehearseMode', async () => {
     const api = makeBackend();
     const s = new StudioStore(api);
     await s.discoverLab('/managed/adb');
@@ -563,7 +627,7 @@ describe('StudioStore', () => {
     expect(pushRep?.ok).toBe(true);
     expect(pushRep?.dryRun).toBe(true);
 
-    s.labSmokeDryRun = false;
+    s.rehearseMode = false;
     s.labSmokeSeconds = '25';
     const smokeRep = await s.runLabSmoke('/managed/adb');
     expect(smokeRep?.saveIsolated).toBe(true);

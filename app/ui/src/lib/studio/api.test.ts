@@ -20,6 +20,8 @@ describe('tauriStudio IPC bindings', () => {
     await tauriStudio.targets();
     await tauriStudio.verify('a.mnmf', 'dump', 'trusted.toml');
     await tauriStudio.exportProject('mnmf', 'proj', 'out.mnmf', true);
+    await tauriStudio.exportSignedProject('peanuts', 'proj', 'out.pnk', 'key123', true);
+    await tauriStudio.openProject('proj');
     await tauriStudio.diff('old.pnk', 'new.pnk');
     await tauriStudio.contentList('Common.szs', 'Common.msbt');
     await tauriStudio.contentPreview('Common.szs', ['r1.toml'], ['peanuts_online'], 'en');
@@ -41,7 +43,7 @@ describe('tauriStudio IPC bindings', () => {
     );
     await tauriStudio.displayPlan('screen.toml', '20:9', 'docked', '0.02,0,0.02,0', 'panes.json', 'Hud.bflyt');
     await tauriStudio.dumpInspect('dump/0100000000ABC000');
-    await tauriStudio.initProject('dump/0100000000ABC000', 'proj', 'Demo Game', ['peanuts', 'mnmf'], true);
+    await tauriStudio.initProject('dump/0100000000ABC000', 'proj', 'Demo Game', ['peanuts'], '1.0.2', true);
     await tauriStudio.adbStatus('/managed/adb');
     await tauriStudio.labDiscover('/managed/adb');
     await tauriStudio.labValidateTarget('/managed/adb', 'android-adb:SER1:dev.nxnative.android.test.peanuts');
@@ -56,6 +58,11 @@ describe('tauriStudio IPC bindings', () => {
         cmd: 'studio_export',
         args: { target: 'mnmf', projectDir: 'proj', outputPath: 'out.mnmf', dryRun: true },
       },
+      {
+        cmd: 'studio_export_signed',
+        args: { target: 'peanuts', projectDir: 'proj', outputPath: 'out.pnk', keyId: 'key123', dryRun: true },
+      },
+      { cmd: 'studio_project_open', args: { projectDir: 'proj' } },
       { cmd: 'studio_diff', args: { oldPath: 'old.pnk', newPath: 'new.pnk' } },
       { cmd: 'studio_content_list', args: { path: 'Common.szs', inner: 'Common.msbt' } },
       {
@@ -102,7 +109,8 @@ describe('tauriStudio IPC bindings', () => {
           dumpDir: 'dump/0100000000ABC000',
           projectDir: 'proj',
           name: 'Demo Game',
-          targets: ['peanuts', 'mnmf'],
+          targets: ['peanuts'],
+          version: '1.0.2',
           force: true,
         },
       },

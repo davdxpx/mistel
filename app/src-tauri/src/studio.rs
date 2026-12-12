@@ -15,22 +15,47 @@ use mistel_core::display_plan::{
     plan_display_from_files, DisplayPlanReport, OperationMode, SafeInsets,
 };
 use mistel_core::dump::{inspect_dump, DumpReport};
+use mistel_core::keystore::Keys;
 use mistel_core::kit_verify::{diff_kits, load_trust_list_file, KitDiffReport};
 use mistel_core::lab::{
     LabPullReport, LabPushReport, LabRegistry, LabTarget, SmokeOptions, SmokeReport,
     TargetValidation,
 };
-use mistel_core::project::{init_from_dump, ProjectInitOptions, ProjectInitReport};
+use mistel_core::project::{
+    init_from_dump, validate_project_tree, ProjectInitOptions, ProjectInitReport,
+};
 use mistel_core::targets::{
-    TargetInfo, TargetRegistry, UniversalExportReport, UniversalVerifyReport,
+    peanuts::PeanutsTarget, TargetInfo, TargetRegistry, UniversalExportReport,
+    UniversalVerifyReport,
 };
 use mistel_core::trust::{everyone, TrustFile};
 use mistel_core::{Error, Result as CoreResult};
 use mncf::signature::TrustList;
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
+use zeroize::Zeroizing;
 
 use crate::{blocking_core, config_dir, settings};
+
+/// Summary of an opened Kit Studio project used to share context across Studio steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioProjectInfo {
+    pub project_dir: String,
+    pub manifest_path: String,
+    pub source_format: String,
+    pub id: String,
+    pub title_id: String,
+    pub name: String,
+    pub version: String,
+    pub engine: String,
+    pub romfs_marker: Option<String>,
+    pub builds: Vec<String>,
+    pub has_display_config: bool,
+    pub display_config_path: Option<String>,
+    pub seeds_dir: String,
+    pub content_recipes: Vec<String>,
+}
 
 /// ADB availability reported to the Studio UI (`found`, resolved path, managed vs system, searched paths).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +150,7 @@ pub fn init_project_from_dump(
     project_dir: &Path,
     name: Option<String>,
     targets: Vec<String>,
+    version: Option<String>,
     force: bool,
 ) -> CoreResult<ProjectInitReport> {
     let opts = ProjectInitOptions {
@@ -134,9 +160,88 @@ pub fn init_project_from_dump(
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
             .collect(),
+        version: clean_opt_str(version),
         force,
     };
     init_from_dump(dump_dir, project_dir, &opts)
+}
+
+/// Validates and loads an existing Mistel kit project folder into a shared Studio context.
+pub fn open_studio_project(project_dir: &Path) -> CoreResult<StudioProjectInfo> {
+    let tree = validate_project_tree(project_dir)?;
+    let proj = &tree.project;
+    let manifest_path = if project_dir.join("mistel.toml").is_file() {
+        project_dir.join("mistel.toml")
+    } else {
+        project_dir.join("kit.toml")
+    };
+    let has_display_config = tree.files.contains_key("display/screen.toml");
+    let display_config_path = has_display_config.then(|| {
+        project_dir
+            .join("display/screen.toml")
+            .display()
+            .to_string()
+    });
+    let content_recipes: Vec<String> = tree
+        .files
+        .keys()
+        .filter(|rel| rel.starts_with("content/") && rel.ends_with(".toml"))
+        .map(|rel| project_dir.join(rel).display().to_string())
+        .collect();
+
+    Ok(StudioProjectInfo {
+        project_dir: project_dir.display().to_string(),
+        manifest_path: manifest_path.display().to_string(),
+        source_format: proj.source_format.as_str().to_string(),
+        id: proj.id.clone(),
+        title_id: proj.title_id.clone(),
+        name: proj.name.clone(),
+        version: proj.version.clone(),
+        engine: proj.game.engine.clone(),
+        romfs_marker: proj.game.romfs_marker.clone(),
+        builds: proj.builds.keys().cloned().collect(),
+        has_display_config,
+        display_config_path,
+        seeds_dir: project_dir.join("seeds").display().to_string(),
+        content_recipes,
+    })
+}
+
+/// Exports and signs a kit project archive using a Mistel signing key (plus any active handover key).
+pub fn export_signed_project(
+    target: &str,
+    project_dir: &Path,
+    output_path: &Path,
+    dry_run: bool,
+    keys: &Keys,
+    key_id: &str,
+    trust: Option<&TrustList>,
+) -> CoreResult<UniversalExportReport> {
+    if !target.trim().eq_ignore_ascii_case("peanuts") {
+        return Err(Error::Value(
+            "signed Kit Studio export currently supports the Peanuts Native (.pnk) target".into(),
+        ));
+    }
+    let clean_kid = key_id.trim();
+    if clean_kid.is_empty() {
+        return Err(Error::Value(
+            "choose a signing key before exporting a signed .pnk".into(),
+        ));
+    }
+    let effective_output = if dry_run && output_path.as_os_str().is_empty() {
+        PathBuf::from("dry-run.pnk")
+    } else if !dry_run && output_path.as_os_str().is_empty() {
+        return Err(Error::Value(
+            "outputPath is required when dryRun is false".into(),
+        ));
+    } else {
+        output_path.to_path_buf()
+    };
+
+    let key_chain = keys.signing_keys(clean_kid)?;
+    let raw_seeds: Zeroizing<Vec<[u8; 32]>> =
+        Zeroizing::new(key_chain.into_iter().map(|(_, seed)| *seed).collect());
+    PeanutsTarget::export_signed(project_dir, &effective_output, dry_run, &raw_seeds, trust)
 }
 
 /// Resolves ADB using Mistel's managed platform-tools directory and optional user override path.
@@ -362,6 +467,37 @@ pub async fn studio_export(
 }
 
 #[tauri::command]
+pub async fn studio_export_signed(
+    app: AppHandle,
+    target: String,
+    project_dir: PathBuf,
+    output_path: PathBuf,
+    key_id: String,
+    dry_run: bool,
+) -> CoreResult<UniversalExportReport> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || {
+        let keys = settings::app_keys(&dir);
+        let trust = everyone(&keys, &TrustFile::new(&dir)).ok();
+        export_signed_project(
+            &target,
+            &project_dir,
+            &output_path,
+            dry_run,
+            &keys,
+            &key_id,
+            trust.as_ref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn studio_project_open(project_dir: PathBuf) -> CoreResult<StudioProjectInfo> {
+    blocking_core(move || open_studio_project(&project_dir)).await
+}
+
+#[tauri::command]
 pub async fn studio_diff(old_path: PathBuf, new_path: PathBuf) -> CoreResult<KitDiffReport> {
     blocking_core(move || diff_pnk_artifacts(&old_path, &new_path)).await
 }
@@ -443,11 +579,14 @@ pub async fn studio_init_project(
     project_dir: PathBuf,
     name: Option<String>,
     targets: Option<Vec<String>>,
+    version: Option<String>,
     force: bool,
 ) -> CoreResult<ProjectInitReport> {
     let targets = targets.unwrap_or_default();
-    blocking_core(move || init_project_from_dump(&dump_dir, &project_dir, name, targets, force))
-        .await
+    blocking_core(move || {
+        init_project_from_dump(&dump_dir, &project_dir, name, targets, version, force)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1022,16 +1161,59 @@ expect_format = "json"
             &project_dir,
             Some("Studio Smoke Demo".to_string()),
             vec!["peanuts".to_string(), "mnmf".to_string()],
+            Some("1.0.2".to_string()),
             false,
         )
         .unwrap();
         assert!(init.ok);
         assert_eq!(init.title_id, "0100000000ABC000");
+        assert_eq!(init.builds, vec!["1.0.2".to_string()]);
         assert!(project_dir.join("mistel.toml").is_file());
 
         let out_pnk = root.join("demo.pnk");
         let exp = export_project("peanuts", &project_dir, &out_pnk, false).unwrap();
         assert!(exp.ok && exp.written);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn studio_project_open_loads_shared_context_and_signed_export_verifies_creator() {
+        let root = temp_dir("open-and-sign");
+        let project = root.join("proj");
+        create_universal_project(&project);
+
+        let info = open_studio_project(&project).unwrap();
+        assert_eq!(info.title_id, "0100000000ABC000");
+        assert_eq!(info.builds, vec!["1.0.0".to_string()]);
+        assert!(info.has_display_config);
+        assert_eq!(info.content_recipes.len(), 1);
+
+        let key_dir = root.join("keys");
+        let keys = Keys::new(
+            &key_dir,
+            Box::new(mistel_core::keystore::MemoryStore::default()),
+        );
+        let key_info = keys.create("Studio Tester").unwrap();
+        let trust = everyone(&keys, &TrustFile::new(&key_dir)).unwrap();
+
+        let signed_out = root.join("signed.pnk");
+        let exp = export_signed_project(
+            "peanuts",
+            &project,
+            &signed_out,
+            false,
+            &keys,
+            &key_info.key_id,
+            Some(&trust),
+        )
+        .unwrap();
+        assert!(exp.ok && exp.written && exp.signed);
+        assert_eq!(exp.verify_report.trust_tier, "trusted_creator");
+        assert_eq!(
+            exp.verify_report.details["signature"]["status"],
+            serde_json::json!("verified")
+        );
 
         std::fs::remove_dir_all(&root).unwrap();
     }

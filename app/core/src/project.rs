@@ -136,6 +136,8 @@ pub struct ProjectInitOptions {
     #[serde(default)]
     pub targets: Vec<String>,
     #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
     pub force: bool,
 }
 
@@ -556,11 +558,14 @@ impl MistelProject {
         out.into_bytes()
     }
 
-    /// Emits a runtime-agnostic `mod.toml` (`mnmf/1`) for the `.mnmf` target.
+    /// Emits a runtime-agnostic `mod.toml` (`mnmf/1`) for the `.mnmf` target without leaking
+    /// kit-only capabilities or `peanuts/` kit namespaces.
     pub fn to_mnmf_mod_toml(&self) -> Vec<u8> {
+        let mod_id =
+            if let Some(rest) = self.id.strip_prefix("peanuts/") { format!("mod/{rest}") } else { self.id.clone() };
         let mut out = String::new();
         out.push_str("format = \"mnmf/1\"\n");
-        out.push_str(&format!("id = {}\n", string(&self.id)));
+        out.push_str(&format!("id = {}\n", string(&mod_id)));
         out.push_str(&format!("title_id = {}\n", string(&self.title_id)));
         out.push_str(&format!("name = {}\n", string(&self.name)));
         out.push_str(&format!("version = {}\n", string(&self.version)));
@@ -586,7 +591,6 @@ impl MistelProject {
         push_kv_opt(&mut out, "romfs_marker", self.game.romfs_marker.as_deref());
 
         push_builds_section(&mut out, &self.builds, false);
-        push_capabilities_section(&mut out, &self.capabilities);
 
         out.into_bytes()
     }
@@ -716,7 +720,7 @@ pub fn load_project(project_dir: &Path) -> Result<MistelProject> {
 
 fn normalize_init_targets(raw: &[String]) -> Result<Vec<String>> {
     if raw.is_empty() {
-        return Ok(vec!["peanuts".to_string(), "mnmf".to_string()]);
+        return Ok(vec!["peanuts".to_string()]);
     }
     let mut out = Vec::new();
     for item in raw {
@@ -812,11 +816,12 @@ pub fn init_from_dump(dump_dir: &Path, project_dir: &Path, opts: &ProjectInitOpt
     push_kv_opt(&mut mistel_toml, "romfs_marker", romfs_marker.as_deref());
 
     if let Some(main_bid) = main_build_id {
+        let ver_label = opts.version.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("1.0.0").to_string();
         let mut builds_map = BTreeMap::new();
         builds_map.insert(
-            "1.0.0".to_string(),
+            ver_label.clone(),
             ProjectBuild {
-                version: "1.0.0".to_string(),
+                version: ver_label,
                 main: main_bid,
                 sdk: sdk_build_id,
                 status: "experimental".to_string(),
@@ -881,13 +886,11 @@ taller_fov_mode = \"maintain_x_fov\"\n\
 unconstrain_aspect = true\n\
 movies = \"aspect_fit\"\n";
 
-    let mut files_to_write: Vec<(&str, Vec<u8>)> = vec![
-        ("mistel.toml", mistel_toml.into_bytes()),
-        ("compat.toml", compat_toml.as_bytes().to_vec()),
-        ("display/screen.toml", screen_toml.as_bytes().to_vec()),
-    ];
+    let mut files_to_write: Vec<(&str, Vec<u8>)> =
+        vec![("mistel.toml", mistel_toml.into_bytes()), ("compat.toml", compat_toml.as_bytes().to_vec())];
     if has_peanuts {
         let game_tsv = format!("title\t{title_id}\nengine\t{engine}\n");
+        files_to_write.push(("display/screen.toml", screen_toml.as_bytes().to_vec()));
         files_to_write.push(("profile/game.tsv", game_tsv.into_bytes()));
     }
 
@@ -899,8 +902,8 @@ movies = \"aspect_fit\"\n";
 
     std::fs::create_dir_all(project_dir).map_err(|e| io_error(project_dir, &e))?;
     std::fs::create_dir_all(project_dir.join("content")).map_err(|e| io_error(&project_dir.join("content"), &e))?;
-    std::fs::create_dir_all(project_dir.join("display")).map_err(|e| io_error(&project_dir.join("display"), &e))?;
     if has_peanuts {
+        std::fs::create_dir_all(project_dir.join("display")).map_err(|e| io_error(&project_dir.join("display"), &e))?;
         std::fs::create_dir_all(project_dir.join("profile")).map_err(|e| io_error(&project_dir.join("profile"), &e))?;
     }
 
@@ -916,7 +919,9 @@ movies = \"aspect_fit\"\n";
     let loaded = load_project(project_dir)?;
     let tree = validate_project_tree(project_dir)?;
     pnk::parse_compat_report(compat_toml.as_bytes())?;
-    pnk::parse_screen_config(screen_toml.as_bytes())?;
+    if has_peanuts {
+        pnk::parse_screen_config(screen_toml.as_bytes())?;
+    }
 
     Ok(ProjectInitReport {
         ok: true,
@@ -1175,7 +1180,22 @@ runtime_tuning = true
         let dump = create_synthetic_dump_dir(&root);
         let project_dir = root.join("scaffolded-project");
 
-        let report = init_from_dump(&dump, &project_dir, &ProjectInitOptions::default()).unwrap();
+        let kit_default =
+            init_from_dump(&dump, &project_dir.join("kit-default"), &ProjectInitOptions::default()).unwrap();
+        assert_eq!(kit_default.targets, vec!["peanuts"]);
+        let _ = std::fs::remove_dir_all(project_dir.join("kit-default"));
+
+        let report = init_from_dump(
+            &dump,
+            &project_dir,
+            &ProjectInitOptions {
+                name: None,
+                targets: vec!["peanuts".to_string(), "mnmf".to_string()],
+                version: Some("1.0.0".to_string()),
+                force: false,
+            },
+        )
+        .unwrap();
         assert!(report.ok);
         assert_eq!(report.title_id, "0100000000ABC000");
         assert_eq!(report.builds, vec!["1.0.0"]);
@@ -1243,12 +1263,15 @@ runtime_tuning = true
             &ProjectInitOptions {
                 name: Some("Custom Quest".to_string()),
                 targets: vec!["mnmf".to_string()],
+                version: Some("1.2.0".to_string()),
                 force: true,
             },
         )
         .unwrap();
         assert!(forced.ok);
         assert_eq!(forced.targets, vec!["mnmf"]);
+        assert_eq!(forced.builds, vec!["1.2.0"]);
+        assert!(!forced.created_files.contains(&"display/screen.toml".to_string()));
         let reloaded = load_project(&project_dir).unwrap();
         assert_eq!(reloaded.name, "Custom Quest");
         assert!(reloaded.peanuts.is_none());

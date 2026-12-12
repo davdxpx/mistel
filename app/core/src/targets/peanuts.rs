@@ -6,7 +6,7 @@ use mncf::signature::TrustList;
 use serde_json::json;
 
 use crate::error::Result;
-use crate::kit_export::{export_peanuts_kit, ExportOptions};
+use crate::kit_export::{export_peanuts_kit, export_signed_peanuts_kit, ExportOptions, KitExportReport};
 use crate::kit_verify::{verify_kit_bytes, KitVerifyReport};
 use crate::project::validate_project_tree;
 use crate::targets::{
@@ -22,10 +22,46 @@ impl PeanutsTarget {
             id: "peanuts".to_string(),
             name: "Peanuts Native Kit".to_string(),
             extension: "pnk".to_string(),
+            domain: "kit".to_string(),
             description: "Peanuts Native runtime kit archive (pnk/1)".to_string(),
             can_export: true,
             can_verify: true,
         }
+    }
+
+    /// Exports and signs a `.pnk` kit archive using one or more Ed25519 private seeds.
+    pub fn export_signed(
+        project_dir: &Path,
+        output_path: &Path,
+        dry_run: bool,
+        seeds: &[[u8; 32]],
+        trust: Option<&TrustList>,
+    ) -> Result<UniversalExportReport> {
+        let tree = validate_project_tree(project_dir)?;
+        let project_format = tree.project.source_format.as_str().to_string();
+        let rep = export_signed_peanuts_kit(project_dir, output_path, ExportOptions { dry_run }, seeds, trust)?;
+        Ok(kit_export_to_universal(rep, project_format))
+    }
+}
+
+fn kit_export_to_universal(rep: KitExportReport, project_format: String) -> UniversalExportReport {
+    let verify_report = kit_report_to_universal(&rep.verification);
+    UniversalExportReport {
+        ok: rep.ok,
+        target_id: "peanuts".to_string(),
+        extension: "pnk".to_string(),
+        project_format,
+        project_dir: rep.project_dir,
+        output_path: rep.output_path,
+        dry_run: rep.dry_run,
+        written: rep.written,
+        signed: rep.signed,
+        archive_bytes: rep.archive_bytes,
+        entry_count: rep.entry_count,
+        verify_report,
+        details: json!({
+            "modules": rep.modules,
+        }),
     }
 }
 
@@ -74,24 +110,7 @@ impl TargetExporter for PeanutsTarget {
         let tree = validate_project_tree(project_dir)?;
         let project_format = tree.project.source_format.as_str().to_string();
         let rep = export_peanuts_kit(project_dir, output_path, ExportOptions { dry_run })?;
-        let verify_report = kit_report_to_universal(&rep.verification);
-        Ok(UniversalExportReport {
-            ok: rep.ok,
-            target_id: "peanuts".to_string(),
-            extension: "pnk".to_string(),
-            project_format,
-            project_dir: rep.project_dir,
-            output_path: rep.output_path,
-            dry_run: rep.dry_run,
-            written: rep.written,
-            signed: rep.signed,
-            archive_bytes: rep.archive_bytes,
-            entry_count: rep.entry_count,
-            verify_report,
-            details: json!({
-                "modules": rep.modules,
-            }),
-        })
+        Ok(kit_export_to_universal(rep, project_format))
     }
 }
 

@@ -12,10 +12,13 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use mncf::base64;
+use mncf::signature::{public_key, TrustList};
 use mncf::value::Value;
+use mncf::write::string;
 use pnk::container::module_for_path;
 use pnk::diff::default_module_impact;
-use pnk::{canonical_module_digest, TrustPolicy, UpdateImpact, MAX_ARCHIVE_BYTES, MAX_MANIFEST_BYTES};
+use pnk::{canonical_module_digest, sign_kit_toml, TrustPolicy, UpdateImpact, MAX_ARCHIVE_BYTES, MAX_MANIFEST_BYTES};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{io_error, write_atomic, Error, Result};
@@ -114,9 +117,60 @@ fn extract_impact_overrides(doc: &mncf::Table) -> Result<BTreeMap<String, Update
     Ok(overrides)
 }
 
+fn display_module_impact(files: &[(&str, &[u8])]) -> UpdateImpact {
+    for &(rel, data) in files {
+        if rel == "display/screen.toml" {
+            if let Ok(text) = mncf::decode(data) {
+                if let Ok(doc) = mncf::parse_toml(&text) {
+                    if doc.get("resolution").is_some() || doc.get("camera").is_some() {
+                        return UpdateImpact::Code;
+                    }
+                }
+            }
+        }
+    }
+    default_module_impact("display")
+}
+
+fn with_signers(text: &str, signer_pubkeys: &[[u8; 32]]) -> String {
+    let mut top: Vec<String> = Vec::new();
+    let mut rest: Vec<&str> = Vec::new();
+    let mut seen_table = false;
+
+    for (_, line, outside) in lines(text) {
+        if !seen_table && outside && header_name(line).is_some() {
+            seen_table = true;
+        }
+        if !seen_table {
+            let trimmed = line.trim_start();
+            if outside && (trimmed.starts_with("signers ") || trimmed.starts_with("signers=")) {
+                continue;
+            }
+            top.push(line.to_string());
+        } else {
+            rest.push(line);
+        }
+    }
+
+    while top.last().is_some_and(|l| l.trim().is_empty()) {
+        top.pop();
+    }
+    if !signer_pubkeys.is_empty() {
+        let encoded: Vec<String> = signer_pubkeys.iter().map(|k| string(&base64::encode(k))).collect();
+        top.push(format!("signers = [{}]", encoded.join(", ")));
+    }
+    let mut joined = top.join("\n");
+    if !rest.is_empty() {
+        joined.push_str("\n\n");
+        joined.push_str(&rest.join("\n"));
+    }
+    joined
+}
+
 fn emit_canonical_kit_toml(
     raw_kit_toml: &[u8],
     module_entries: &BTreeMap<String, Vec<(&str, &[u8])>>,
+    signer_pubkeys: &[[u8; 32]],
 ) -> Result<(Vec<u8>, BTreeMap<String, ExportedModuleDigest>)> {
     let text = mncf::decode(raw_kit_toml)?;
     let doc = mncf::parse_toml(&text)?;
@@ -133,14 +187,21 @@ fn emit_canonical_kit_toml(
         let mut sorted = files.clone();
         sorted.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
         let sha256 = canonical_module_digest(&sorted);
-        let impact = impact_overrides.get(module).copied().unwrap_or_else(|| default_module_impact(module));
+        let impact = impact_overrides.get(module).copied().unwrap_or_else(|| {
+            if module == "display" {
+                display_module_impact(&sorted)
+            } else {
+                default_module_impact(module)
+            }
+        });
         digests.insert(
             module.clone(),
             ExportedModuleDigest { sha256, impact: impact.as_str().to_string(), file_count: sorted.len() },
         );
     }
 
-    let mut out = strip_modules_section(&text);
+    let stripped = strip_modules_section(&text);
+    let mut out = if signer_pubkeys.is_empty() { stripped } else { with_signers(&stripped, signer_pubkeys) };
     out.push_str("\n\n[modules]\n");
     for (module, info) in &digests {
         out.push_str(&format!("{module} = {{ sha256 = \"{}\", impact = \"{}\" }}\n", info.sha256, info.impact));
@@ -156,12 +217,21 @@ fn emit_canonical_kit_toml(
 
 /// Writes a deterministic `.pnk` ZIP archive:
 /// - `kit.toml` first, stored uncompressed (`method 0`) at offset 0
-/// - `compat.toml` second when present, stored uncompressed (`method 0`)
+/// - `kit.sig` second when signed, stored uncompressed (`method 0`)
+/// - `compat.toml` next when present, stored uncompressed (`method 0`)
 /// - remaining entries in deterministic lexicographical order, using Deflate (`method 8`) when it
 ///   shrinks the entry and Store (`method 0`) otherwise.
-fn write_pnk_zip(kit_toml: &[u8], compat_toml: Option<&[u8]>, module_files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
-    let mut ordered: Vec<(&str, &[u8], bool)> = Vec::with_capacity(module_files.len() + 2);
+fn write_pnk_zip(
+    kit_toml: &[u8],
+    kit_sig: Option<&[u8]>,
+    compat_toml: Option<&[u8]>,
+    module_files: &[(&str, &[u8])],
+) -> Result<Vec<u8>> {
+    let mut ordered: Vec<(&str, &[u8], bool)> = Vec::with_capacity(module_files.len() + 3);
     ordered.push(("kit.toml", kit_toml, false));
+    if let Some(sig) = kit_sig {
+        ordered.push(("kit.sig", sig, false));
+    }
     if let Some(compat) = compat_toml {
         ordered.push(("compat.toml", compat, false));
     }
@@ -171,9 +241,10 @@ fn write_pnk_zip(kit_toml: &[u8], compat_toml: Option<&[u8]>, module_files: &[(&
     write_deterministic_zip(&ordered, MAX_ARCHIVE_BYTES)
 }
 
-/// Builds and validates an unsigned `.pnk` archive in memory from a Mistel kit project folder.
-pub fn build_peanuts_kit_bytes(
+fn build_peanuts_kit_bytes_inner(
     project_dir: &Path,
+    seeds: &[[u8; 32]],
+    trust: Option<&TrustList>,
 ) -> Result<(Vec<u8>, BTreeMap<String, ExportedModuleDigest>, KitVerifyReport)> {
     let tree = validate_project_tree(project_dir)?;
     let raw_kit_toml = tree.project.to_peanuts_kit_toml_base();
@@ -194,12 +265,25 @@ pub fn build_peanuts_kit_bytes(
     }
     other_files.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
 
-    let (canonical_kit_toml, digests) = emit_canonical_kit_toml(&raw_kit_toml, &module_entries)?;
-    let pnk_bytes = write_pnk_zip(&canonical_kit_toml, compat_toml, &other_files)?;
+    let signer_pubkeys: Vec<[u8; 32]> = seeds.iter().map(public_key).collect();
+    let (canonical_kit_toml, digests) = emit_canonical_kit_toml(&raw_kit_toml, &module_entries, &signer_pubkeys)?;
+
+    let kit_sig_bytes: Option<Vec<u8>> = if seeds.is_empty() {
+        None
+    } else {
+        let mut combined = Vec::new();
+        for seed in seeds {
+            combined.extend_from_slice(&sign_kit_toml(seed, &canonical_kit_toml));
+        }
+        Some(combined)
+    };
+
+    let pnk_bytes = write_pnk_zip(&canonical_kit_toml, kit_sig_bytes.as_deref(), compat_toml, &other_files)?;
 
     // Immediately re-read and validate through the `pnk` crate before trusting the output.
-    let _loaded = pnk::load(&pnk_bytes, &TrustPolicy::default())?;
-    let verification = verify_kit_bytes(&pnk_bytes, None, None)?;
+    let policy = TrustPolicy::new(TrustList::default(), trust.cloned().unwrap_or_default());
+    let _loaded = pnk::load(&pnk_bytes, &policy)?;
+    let verification = verify_kit_bytes(&pnk_bytes, None, trust)?;
     if !verification.ok {
         return Err(Error::Value(format!(
             "exported .pnk failed self-verification: {}",
@@ -210,13 +294,34 @@ pub fn build_peanuts_kit_bytes(
     Ok((pnk_bytes, digests, verification))
 }
 
-/// Exports a Mistel kit project folder into an unsigned, spec-verified `.pnk` archive.
-pub fn export_peanuts_kit(project_dir: &Path, output_path: &Path, opts: ExportOptions) -> Result<KitExportReport> {
-    if !opts.dry_run {
-        ensure_output_outside_project(project_dir, output_path)?;
-    }
+/// Builds and validates an unsigned `.pnk` archive in memory from a Mistel kit project folder.
+pub fn build_peanuts_kit_bytes(
+    project_dir: &Path,
+) -> Result<(Vec<u8>, BTreeMap<String, ExportedModuleDigest>, KitVerifyReport)> {
+    build_peanuts_kit_bytes_inner(project_dir, &[], None)
+}
 
-    let (pnk_bytes, modules, verification) = build_peanuts_kit_bytes(project_dir)?;
+/// Builds, signs with one or more Ed25519 private seeds, and self-verifies a `.pnk` archive in memory.
+pub fn build_signed_peanuts_kit_bytes(
+    project_dir: &Path,
+    seeds: &[[u8; 32]],
+    trust: Option<&TrustList>,
+) -> Result<(Vec<u8>, BTreeMap<String, ExportedModuleDigest>, KitVerifyReport)> {
+    if seeds.is_empty() {
+        return Err(Error::Value("at least one signing key seed is required for signed .pnk export".into()));
+    }
+    build_peanuts_kit_bytes_inner(project_dir, seeds, trust)
+}
+
+fn finish_export(
+    project_dir: &Path,
+    output_path: &Path,
+    opts: ExportOptions,
+    pnk_bytes: Vec<u8>,
+    modules: BTreeMap<String, ExportedModuleDigest>,
+    verification: KitVerifyReport,
+    signed: bool,
+) -> Result<KitExportReport> {
     let entry_count = verification.container.entry_count;
     let archive_bytes = pnk_bytes.len();
 
@@ -236,12 +341,36 @@ pub fn export_peanuts_kit(project_dir: &Path, output_path: &Path, opts: ExportOp
         output_path: output_path.display().to_string(),
         dry_run: opts.dry_run,
         written: !opts.dry_run,
-        signed: false,
+        signed,
         archive_bytes,
         entry_count,
         modules,
         verification,
     })
+}
+
+/// Exports a Mistel kit project folder into an unsigned, spec-verified `.pnk` archive.
+pub fn export_peanuts_kit(project_dir: &Path, output_path: &Path, opts: ExportOptions) -> Result<KitExportReport> {
+    if !opts.dry_run {
+        ensure_output_outside_project(project_dir, output_path)?;
+    }
+    let (pnk_bytes, modules, verification) = build_peanuts_kit_bytes(project_dir)?;
+    finish_export(project_dir, output_path, opts, pnk_bytes, modules, verification, false)
+}
+
+/// Exports and signs a Mistel kit project folder into a `.pnk` archive verified against `trust`.
+pub fn export_signed_peanuts_kit(
+    project_dir: &Path,
+    output_path: &Path,
+    opts: ExportOptions,
+    seeds: &[[u8; 32]],
+    trust: Option<&TrustList>,
+) -> Result<KitExportReport> {
+    if !opts.dry_run {
+        ensure_output_outside_project(project_dir, output_path)?;
+    }
+    let (pnk_bytes, modules, verification) = build_signed_peanuts_kit_bytes(project_dir, seeds, trust)?;
+    finish_export(project_dir, output_path, opts, pnk_bytes, modules, verification, true)
 }
 
 #[cfg(test)]
@@ -507,6 +636,43 @@ mod tests {
         let d_code = diff_kits(&pnk_v1, &pnk_code).unwrap();
         assert_eq!(d_code.impact, "code");
         assert_eq!(d_code.modified_modules, vec!["profile"]);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn signed_export_roundtrips_as_trusted_creator_and_screen_resolution_triggers_code_impact() {
+        let root = temp_dir("signed-display-impact");
+        let project = root.join("project");
+        create_full_synthetic_project(&project, "1.0.0");
+
+        // [support]-only screen.toml stays content impact
+        let unsigned =
+            export_peanuts_kit(&project, &root.join("unsigned.pnk"), ExportOptions { dry_run: true }).unwrap();
+        assert_eq!(unsigned.modules["display"].impact, "content");
+
+        // Adding [resolution] elevates display module update impact to code
+        write_file(
+            &project.join("display/screen.toml"),
+            b"format = \"pnk-display/1\"\n\n[support]\nmin_aspect = 1.0\nmax_aspect = 2.4\nmodes = [\"native_fill\", \"16:9\"]\ngrade = \"full\"\n\n[resolution]\nstrategy = \"hor_plus_vert_plus\"\nbase_handheld = [1280, 720]\nbase_docked = [1920, 1080]\nalign = 8\n",
+        );
+
+        let seed = [0x42u8; 32];
+        let pubkey = public_key(&seed);
+        let mut trust = TrustList::new();
+        trust.trust("Demo Creator", pubkey);
+
+        let signed_pnk = root.join("signed.pnk");
+        let rep =
+            export_signed_peanuts_kit(&project, &signed_pnk, ExportOptions::default(), &[seed], Some(&trust)).unwrap();
+        assert!(rep.ok && rep.written && rep.signed);
+        assert_eq!(rep.modules["display"].impact, "code");
+        assert_eq!(rep.verification.trust_tier, "trusted_creator");
+        assert!(rep.verification.signature.present);
+        assert!(rep.verification.signature.second_entry);
+        assert!(rep.verification.signature.stored_uncompressed);
+        assert_eq!(rep.verification.signature.status, "verified");
+        assert_eq!(rep.verification.signature.signers, vec!["Demo Creator".to_string()]);
 
         std::fs::remove_dir_all(&root).unwrap();
     }

@@ -16,6 +16,7 @@ import type {
   StudioAdbStatus,
   StudioBackend,
   StudioLabDiscoveryReport,
+  StudioProjectInfo,
   TargetInfo,
   TargetValidation,
   UniversalExportReport,
@@ -40,6 +41,15 @@ export const tauriStudio: StudioBackend = {
   verify: (path, dump, trust) => invoke<UniversalVerifyReport>('studio_verify', { path, dump, trust }),
   exportProject: (target, projectDir, outputPath, dryRun) =>
     invoke<UniversalExportReport>('studio_export', { target, projectDir, outputPath, dryRun }),
+  exportSignedProject: (target, projectDir, outputPath, keyId, dryRun) =>
+    invoke<UniversalExportReport>('studio_export_signed', {
+      target,
+      projectDir,
+      outputPath,
+      keyId,
+      dryRun,
+    }),
+  openProject: (projectDir) => invoke<StudioProjectInfo>('studio_project_open', { projectDir }),
   diff: (oldPath, newPath) => invoke<KitDiffReport>('studio_diff', { oldPath, newPath }),
   contentList: (path, inner) => invoke<ContentListReport>('studio_content_list', { path, inner }),
   contentPreview: (target, recipes, features, locale) =>
@@ -65,8 +75,15 @@ export const tauriStudio: StudioBackend = {
       blytPath,
     }),
   dumpInspect: (dumpDir) => invoke<DumpReport>('studio_dump_inspect', { dumpDir }),
-  initProject: (dumpDir, projectDir, name, targets, force) =>
-    invoke<ProjectInitReport>('studio_init_project', { dumpDir, projectDir, name, targets, force }),
+  initProject: (dumpDir, projectDir, name, targets, version, force) =>
+    invoke<ProjectInitReport>('studio_init_project', {
+      dumpDir,
+      projectDir,
+      name,
+      targets,
+      version,
+      force,
+    }),
   adbStatus: (adb) => invoke<StudioAdbStatus>('studio_adb_status', { adb }),
   labDiscover: (adb) => invoke<StudioLabDiscoveryReport>('studio_lab_discover', { adb }),
   labValidateTarget: (adb, targetId) =>

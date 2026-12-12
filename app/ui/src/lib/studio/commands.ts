@@ -11,10 +11,10 @@ function openSubView(view: StudioSubView): void {
 /** Registers command palette shortcuts for the universal Studio workspace. */
 export function registerStudioCommands(): void {
   commands.add(
-    { id: 'studio.init', label: 'Studio: Initialize project from dump', run: () => openSubView('init') },
-    { id: 'studio.content', label: 'Studio: Content and display', run: () => openSubView('content') },
-    { id: 'studio.lab', label: 'Studio: Device lab and smoke', run: () => openSubView('lab') },
-    { id: 'studio.export', label: 'Studio: Export and diff', run: () => openSubView('export') },
-    { id: 'studio.verify', label: 'Studio: Verify artifact', run: () => openSubView('verify') },
+    { id: 'studio.init', label: 'Kit Studio: Initialize or open project', run: () => openSubView('init') },
+    { id: 'studio.content', label: 'Kit Studio: Content recipes (MSBT / BYML)', run: () => openSubView('content') },
+    { id: 'studio.display', label: 'Kit Studio: Native Screen Fill', run: () => openSubView('display') },
+    { id: 'studio.lab', label: 'Kit Studio: Device lab and smoke', run: () => openSubView('lab') },
+    { id: 'studio.export', label: 'Kit Studio: Export, sign, verify, and diff', run: () => openSubView('export') },
   );
 }

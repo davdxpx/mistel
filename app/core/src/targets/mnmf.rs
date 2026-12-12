@@ -33,6 +33,7 @@ impl MnmfTarget {
             id: "mnmf".to_string(),
             name: "Mistel Native Mod Format".to_string(),
             extension: "mnmf".to_string(),
+            domain: "mod".to_string(),
             description: "Runtime-agnostic mod and content recipe archive (mnmf/1)".to_string(),
             can_export: true,
             can_verify: true,
@@ -72,6 +73,15 @@ fn detect_expect_label(rel_path: &str, bytes: &[u8]) -> Result<String> {
     Ok("data".to_string())
 }
 
+fn content_recipe_belongs_to_mod(bytes: &[u8]) -> Result<bool> {
+    let text = mncf::decode(bytes)?;
+    let doc = mncf::parse_toml(&text)?;
+    let Some(layer) = doc.get("layer").and_then(Value::as_str) else {
+        return Ok(true);
+    };
+    Ok(matches!(layer.trim(), "" | "mod"))
+}
+
 /// Builds and self-verifies an unsigned `.mnmf` (`mnmf/1`) archive in memory from a project directory.
 pub fn build_mnmf_bytes(project_dir: &Path) -> Result<(Vec<u8>, UniversalVerifyReport, usize, String)> {
     let tree = validate_project_tree(project_dir)?;
@@ -80,7 +90,13 @@ pub fn build_mnmf_bytes(project_dir: &Path) -> Result<(Vec<u8>, UniversalVerifyR
 
     let mut payload_files: Vec<(&str, &[u8], String)> = Vec::new();
     for (rel, data) in &tree.files {
-        if rel == "compat.toml" || rel.starts_with("content/") {
+        if rel == "compat.toml" {
+            let expect = detect_expect_label(rel, data)?;
+            payload_files.push((rel.as_str(), data.as_slice(), expect));
+        } else if rel.starts_with("content/") {
+            if rel.ends_with(".toml") && !content_recipe_belongs_to_mod(data)? {
+                continue;
+            }
             let expect = detect_expect_label(rel, data)?;
             payload_files.push((rel.as_str(), data.as_slice(), expect));
         }

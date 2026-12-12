@@ -1,12 +1,30 @@
-export type StudioSubView = 'init' | 'content' | 'lab' | 'export' | 'verify';
+export type StudioSubView = 'init' | 'content' | 'display' | 'lab' | 'export';
 
 export interface TargetInfo {
   id: string;
   name: string;
   extension: string;
+  domain?: string;
   description: string;
   canExport: boolean;
   canVerify: boolean;
+}
+
+export interface StudioProjectInfo {
+  projectDir: string;
+  manifestPath: string;
+  sourceFormat: string;
+  id: string;
+  titleId: string;
+  name: string;
+  version: string;
+  engine: string;
+  romfsMarker: string | null;
+  builds: string[];
+  hasDisplayConfig: boolean;
+  displayConfigPath: string | null;
+  seedsDir: string;
+  contentRecipes: string[];
 }
 
 export interface ArtifactIdentity {
@@ -339,6 +357,14 @@ export interface StudioBackend {
     outputPath: string,
     dryRun: boolean,
   ): Promise<UniversalExportReport>;
+  exportSignedProject(
+    target: string,
+    projectDir: string,
+    outputPath: string,
+    keyId: string,
+    dryRun: boolean,
+  ): Promise<UniversalExportReport>;
+  openProject(projectDir: string): Promise<StudioProjectInfo>;
   diff(oldPath: string, newPath: string): Promise<KitDiffReport>;
   contentList(path: string, inner: string | null): Promise<ContentListReport>;
   contentPreview(
@@ -373,6 +399,7 @@ export interface StudioBackend {
     projectDir: string,
     name: string | null,
     targets: string[],
+    version: string | null,
     force: boolean,
   ): Promise<ProjectInitReport>;
   adbStatus(adb: string | null): Promise<StudioAdbStatus>;
