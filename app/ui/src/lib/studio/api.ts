@@ -5,6 +5,8 @@ import type {
   DisplayPlanReport,
   KitDiffReport,
   OperationMode,
+  RecipeDraft,
+  RecipeSaveReport,
   SafeInsets,
   StudioBackend,
   TargetInfo,
@@ -36,6 +38,22 @@ export const tauriStudio: StudioBackend = {
     invoke<ContentMergeReport>('studio_content_preview', { target, recipes, features, locale }),
   contentApply: (input, output, recipes, features, locale) =>
     invoke<ContentApplyReport>('studio_content_apply', { input, output, recipes, features, locale }),
-  displayPlan: (screenTomlPath, aspect, mode: OperationMode, insets: string | SafeInsets | null, panesJsonPath) =>
-    invoke<DisplayPlanReport>('studio_display_plan', { screenTomlPath, aspect, mode, insets, panesJsonPath }),
+  contentSaveRecipe: (outputPath, draft: RecipeDraft, sourceFile) =>
+    invoke<RecipeSaveReport>('studio_content_save_recipe', { outputPath, draft, sourceFile }),
+  displayPlan: (
+    screenTomlPath,
+    aspect,
+    mode: OperationMode,
+    insets: string | SafeInsets | null,
+    panesJsonPath,
+    blytPath = null,
+  ) =>
+    invoke<DisplayPlanReport>('studio_display_plan', {
+      screenTomlPath,
+      aspect,
+      mode,
+      insets,
+      panesJsonPath,
+      blytPath,
+    }),
 };

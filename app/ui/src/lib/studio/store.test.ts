@@ -128,6 +128,15 @@ function makeBackend(over: Partial<StudioBackend> = {}): StudioBackend {
         warnings: [],
       },
     })),
+    contentSaveRecipe: vi.fn(async (outputPath, draft) => ({
+      ok: true,
+      outputPath,
+      patchId: draft.id,
+      entryCount: Object.keys(draft.entries).length,
+      bytes: 180,
+      sha256: 'c'.repeat(64),
+      toml: 'format = "mistel-content-patch/1"\n',
+    })),
     displayPlan: vi.fn(async (_screen, aspect, mode) => ({
       ok: true,
       grade: 'full',
@@ -269,7 +278,60 @@ describe('StudioStore', () => {
       'docked',
       '0.02,0,0.02,0',
       null,
+      null,
     );
+
+    s.displayBlytPath = 'dump/Hud.szs!blyt/HudMain.bflyt';
+    await s.planDisplay();
+    expect(api.displayPlan).toHaveBeenLastCalledWith(
+      'proj/display/screen.toml',
+      '20:9',
+      'docked',
+      '0.02,0,0.02,0',
+      null,
+      'dump/Hud.szs!blyt/HudMain.bflyt',
+    );
+
+    s.panesJsonPath = 'panes.json';
+    expect(await s.planDisplay()).toBeNull();
+    expect(s.displayError).toContain('not both');
+  });
+
+  it('tracks inline edits, resets entries, saves recipes, and auto-adds them to preview recipes', async () => {
+    const api = makeBackend();
+    const s = new StudioStore(api);
+    s.contentPath = 'dump/Common.szs';
+    await s.inspectContent('Common.msbt');
+
+    s.setEntryEdit('1042', 'Peanuts Online');
+    expect(s.contentEdits['1042']).toBe('Peanuts Online');
+    expect(s.recipePreview.changedCount).toBe(1);
+
+    // Setting back to original clears dirty state cleanly.
+    s.setEntryEdit('1042', 'Online Play');
+    expect(s.contentEdits).toEqual({});
+
+    s.setEntryEdit('1042', 'Peanuts Online');
+    s.resetEntryEdit('1042');
+    expect(s.contentEdits).toEqual({});
+
+    s.setEntryEdit('1042', 'Peanuts Online');
+    s.draftId = 'online-labels';
+    s.draftWhen = 'feature:peanuts_online';
+    const saved = await s.saveContentRecipe('recipes/online.toml');
+    expect(saved?.ok).toBe(true);
+    expect(api.contentSaveRecipe).toHaveBeenCalledWith(
+      'recipes/online.toml',
+      expect.objectContaining({
+        id: 'online-labels',
+        layer: 'kit_content',
+        when: 'feature:peanuts_online',
+        kind: 'msbt',
+        entries: { '1042': 'Peanuts Online' },
+      }),
+      'dump/Common.szs',
+    );
+    expect(s.recipePaths).toContain('recipes/online.toml');
   });
 
   it('ignores stale verify responses when a newer request finishes first', async () => {

@@ -1,5 +1,9 @@
 import type {
+  ContentListReport,
   ContentMergeReport,
+  RecipeDraft,
+  RecipeKind,
+  RecipeLayer,
   TargetInfo,
   UniversalExportReport,
   UniversalVerifyReport,
@@ -32,6 +36,35 @@ export interface ExportModuleDigestRow {
 export const ASPECT_PRESETS = ['16:9', '16:10', '20:9', '21:9', '4:3', '1:1'] as const;
 
 export const COMMON_FEATURE_FLAGS = ['peanuts_online'] as const;
+
+export const RECIPE_LAYERS: { value: RecipeLayer; label: string }[] = [
+  { value: 'kit_content', label: 'kit_content (Kit layer)' },
+  { value: 'mod', label: 'mod (Mod override layer)' },
+  { value: 'display', label: 'display (Screen Fill layer)' },
+];
+
+export interface ContentEntryRow {
+  key: string;
+  original: string;
+  current: string;
+  dirty: boolean;
+}
+
+export interface RecipeDraftMeta {
+  id: string;
+  layer: RecipeLayer;
+  when: string;
+  locale: string;
+  pinExpect: boolean;
+  target?: string;
+}
+
+export interface RecipeDraftPreview {
+  draft: RecipeDraft | null;
+  error: string | null;
+  toml: string;
+  changedCount: number;
+}
 
 /** Maps a verification trust tier into calm display text and semantic tone. */
 export function trustBadge(tier: string): BadgeInfo {
@@ -166,6 +199,224 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+/** Returns only entries whose edited value differs from the original value, sorted by key. */
+export function diffEditedEntries(
+  original: Record<string, string>,
+  edited: Record<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of Object.keys(edited).sort()) {
+    const nextVal = edited[key];
+    if (nextVal !== undefined && nextVal !== original[key]) {
+      out[key] = nextVal;
+    }
+  }
+  return out;
+}
+
+/** Filters inspected content entries by key or value substring, merging active inline edits. */
+export function filterEntries(
+  entries: Record<string, string>,
+  edits: Record<string, string>,
+  query: string,
+): ContentEntryRow[] {
+  const q = query.trim().toLowerCase();
+  const rows: ContentEntryRow[] = [];
+  for (const [key, original] of Object.entries(entries)) {
+    const hasEdit = Object.prototype.hasOwnProperty.call(edits, key);
+    const current = hasEdit ? edits[key] : original;
+    const dirty = current !== original;
+    if (
+      q.length === 0 ||
+      key.toLowerCase().includes(q) ||
+      original.toLowerCase().includes(q) ||
+      current.toLowerCase().includes(q)
+    ) {
+      rows.push({ key, original, current, dirty });
+    }
+  }
+  return rows;
+}
+
+/** Maps a `content.list` format string into an editable recipe kind, or null for archives/binaries. */
+export function inferRecipeKind(format: string): RecipeKind | null {
+  switch (format.trim().toLowerCase()) {
+    case 'msbt':
+      return 'msbt';
+    case 'byml':
+    case 'bgyml':
+      return 'byml';
+    case 'json':
+      return 'json';
+    case 'ini':
+    case 'ue_ini':
+      return 'ini';
+    default:
+      return null;
+  }
+}
+
+/** Derives a portable recipe target string without leaking local machine directory prefixes. */
+export function suggestedTargetString(path: string, inner: string | null): string {
+  const normalized = path.trim().replace(/\\/g, '/');
+  if (!normalized) return '';
+
+  const lower = normalized.toLowerCase();
+  const romfsMarker = '/romfs/';
+  const markerIdx = lower.lastIndexOf(romfsMarker);
+  let base: string;
+  if (markerIdx >= 0) {
+    base = `romfs:${normalized.slice(markerIdx + romfsMarker.length)}`;
+  } else if (lower.startsWith('romfs/')) {
+    base = `romfs:${normalized.slice('romfs/'.length)}`;
+  } else {
+    const parts = normalized.split('/').filter(Boolean);
+    base = parts[parts.length - 1] ?? normalized;
+  }
+
+  const cleanInner = inner
+    ? inner
+        .trim()
+        .replace(/\\/g, '/')
+        .replace(/^\.\//, '')
+        .replace(/^\/+/, '')
+    : '';
+  return cleanInner ? `${base}!${cleanInner}` : base;
+}
+
+function tomlQuoteString(value: string): string {
+  let out = '"';
+  for (const ch of value) {
+    if (ch === '"' || ch === '\\') {
+      out += `\\${ch}`;
+    } else if (ch === '\n') {
+      out += '\\n';
+    } else if (ch === '\t') {
+      out += '\\t';
+    } else {
+      const code = ch.codePointAt(0) ?? 0;
+      if (code < 0x20 || code === 0x7f) {
+        out += `\\u${code.toString(16).toUpperCase().padStart(4, '0')}`;
+      } else {
+        out += ch;
+      }
+    }
+  }
+  out += '"';
+  return out;
+}
+
+function tomlQuoteKey(key: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(key) ? key : tomlQuoteString(key);
+}
+
+function tomlRenderScalarOrString(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === 'true' || trimmed === 'false') {
+    return trimmed;
+  }
+  if (/^-?(?:0|[1-9][0-9]*)$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isSafeInteger(n)) {
+      return trimmed;
+    }
+  }
+  if (/^-?(?:0|[1-9][0-9]*)\.[0-9]+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isFinite(n)) {
+      return trimmed;
+    }
+  }
+  return tomlQuoteString(raw);
+}
+
+function renderPreviewEntryValue(kind: RecipeKind, locale: string, value: string): string {
+  if (kind === 'msbt') {
+    return locale ? `{ ${tomlQuoteKey(locale)} = ${tomlQuoteString(value)} }` : tomlQuoteString(value);
+  }
+  if (kind === 'ini') {
+    return tomlQuoteString(value);
+  }
+  return tomlRenderScalarOrString(value);
+}
+
+/** Builds a validated RecipeDraft and live TOML preview from inspected metadata and inline edits. */
+export function buildRecipeDraftPreview(
+  meta: RecipeDraftMeta,
+  listReport: ContentListReport | null,
+  edits: Record<string, string>,
+): RecipeDraftPreview {
+  if (!listReport) {
+    return { draft: null, error: 'Inspect a content file first.', toml: '', changedCount: 0 };
+  }
+  const kind = inferRecipeKind(listReport.format);
+  if (!kind) {
+    return {
+      draft: null,
+      error: 'Open an MSBT, BYML, JSON, or INI file or archive member to edit entries.',
+      toml: '',
+      changedCount: 0,
+    };
+  }
+
+  const entries = diffEditedEntries(listReport.entries, edits);
+  const changedCount = Object.keys(entries).length;
+  const id = meta.id.trim();
+  const target = (meta.target?.trim() || suggestedTargetString(listReport.path, listReport.innerPath)).trim();
+  const when = meta.when.trim() || null;
+  const locale = meta.locale.trim();
+  const expectSha256 = meta.pinExpect ? listReport.sha256 : null;
+  const expectFormat = kind === 'ini' ? 'ue_ini' : kind;
+
+  const lines: string[] = [
+    'format = "mistel-content-patch/1"',
+    `layer = ${tomlQuoteString(meta.layer)}`,
+    '',
+    '[[patch]]',
+    `id = ${tomlQuoteString(id || 'custom-content-patch')}`,
+  ];
+  if (when) {
+    lines.push(`when = ${tomlQuoteString(when)}`);
+  }
+  lines.push(`kind = ${tomlQuoteString(expectFormat)}`);
+  lines.push(`target = ${tomlQuoteString(target)}`);
+  lines.push(`expect_format = ${tomlQuoteString(expectFormat)}`);
+  if (expectSha256) {
+    lines.push(`expect_sha256 = ${tomlQuoteString(expectSha256)}`);
+  }
+  lines.push('', '[patch.entries]');
+  for (const [k, v] of Object.entries(entries)) {
+    lines.push(`${tomlQuoteKey(k)} = ${renderPreviewEntryValue(kind, locale, v)}`);
+  }
+  const toml = `${lines.join('\n')}\n`;
+
+  let error: string | null = null;
+  if (!id) {
+    error = 'Enter a recipe patch id.';
+  } else if (!target) {
+    error = 'Target path is required.';
+  } else if (changedCount === 0) {
+    error = 'Edit at least one entry above to build a recipe.';
+  }
+
+  const draft: RecipeDraft | null =
+    error === null
+      ? {
+          id,
+          layer: meta.layer,
+          when,
+          kind,
+          target,
+          expectSha256,
+          expectFormat,
+          locale,
+          entries,
+        }
+      : null;
+
+  return { draft, error, toml, changedCount };
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

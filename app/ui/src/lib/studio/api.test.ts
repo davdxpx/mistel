@@ -16,7 +16,7 @@ beforeEach(() => {
 });
 
 describe('tauriStudio IPC bindings', () => {
-  it('invokes all eight studio backend commands with camelCase keys', async () => {
+  it('invokes all studio backend commands with camelCase keys', async () => {
     await tauriStudio.targets();
     await tauriStudio.verify('a.mnmf', 'dump', 'trusted.toml');
     await tauriStudio.exportProject('mnmf', 'proj', 'out.mnmf', true);
@@ -24,7 +24,22 @@ describe('tauriStudio IPC bindings', () => {
     await tauriStudio.contentList('Common.szs', 'Common.msbt');
     await tauriStudio.contentPreview('Common.szs', ['r1.toml'], ['peanuts_online'], 'en');
     await tauriStudio.contentApply('Common.szs', 'out.szs', ['r1.toml'], [], null);
-    await tauriStudio.displayPlan('screen.toml', '20:9', 'docked', '0.02,0,0.02,0', 'panes.json');
+    await tauriStudio.contentSaveRecipe(
+      'recipes/online.toml',
+      {
+        id: 'online-labels',
+        layer: 'kit_content',
+        when: 'feature:peanuts_online',
+        kind: 'msbt',
+        target: 'Common.szs!Common.msbt',
+        expectSha256: null,
+        expectFormat: 'msbt',
+        locale: 'en',
+        entries: { '1042': 'Peanuts Online' },
+      },
+      'Common.szs',
+    );
+    await tauriStudio.displayPlan('screen.toml', '20:9', 'docked', '0.02,0,0.02,0', 'panes.json', 'Hud.bflyt');
 
     expect(invoked).toEqual([
       { cmd: 'studio_targets', args: {} },
@@ -44,6 +59,24 @@ describe('tauriStudio IPC bindings', () => {
         args: { input: 'Common.szs', output: 'out.szs', recipes: ['r1.toml'], features: [], locale: null },
       },
       {
+        cmd: 'studio_content_save_recipe',
+        args: {
+          outputPath: 'recipes/online.toml',
+          draft: {
+            id: 'online-labels',
+            layer: 'kit_content',
+            when: 'feature:peanuts_online',
+            kind: 'msbt',
+            target: 'Common.szs!Common.msbt',
+            expectSha256: null,
+            expectFormat: 'msbt',
+            locale: 'en',
+            entries: { '1042': 'Peanuts Online' },
+          },
+          sourceFile: 'Common.szs',
+        },
+      },
+      {
         cmd: 'studio_display_plan',
         args: {
           screenTomlPath: 'screen.toml',
@@ -51,6 +84,7 @@ describe('tauriStudio IPC bindings', () => {
           mode: 'docked',
           insets: '0.02,0,0.02,0',
           panesJsonPath: 'panes.json',
+          blytPath: 'Hud.bflyt',
         },
       },
     ]);

@@ -13,13 +13,16 @@
   import {
     ASPECT_PRESETS,
     COMMON_FEATURE_FLAGS,
+    RECIPE_LAYERS,
     conflictSummary,
     exportableTargets,
     extractExportModules,
     extractVerifyDetails,
+    filterEntries,
     formatArtifactKind,
     formatBytes,
     impactLabel,
+    inferRecipeKind,
     signatureBadge,
     targetDisplayLabel,
     trustBadge,
@@ -69,9 +72,23 @@
   const contentConflict = $derived(
     studio.contentMergeReport ? conflictSummary(studio.contentMergeReport) : null,
   );
-  const contentEntries = $derived(
-    studio.contentListReport ? Object.entries(studio.contentListReport.entries) : [],
+  const contentEntryCount = $derived(
+    studio.contentListReport ? Object.keys(studio.contentListReport.entries).length : 0,
   );
+  const filteredContentRows = $derived(
+    studio.contentListReport
+      ? filterEntries(studio.contentListReport.entries, studio.contentEdits, studio.contentSearch)
+      : [],
+  );
+  const editableKind = $derived(
+    studio.contentListReport ? inferRecipeKind(studio.contentListReport.format) : null,
+  );
+  const recipePreview = $derived(studio.recipePreview);
+  const bothDisplayLayoutsSet = $derived(
+    Boolean(studio.panesJsonPath.trim() && studio.displayBlytPath.trim()),
+  );
+
+  let recipeOutputPath = $state('');
 
   onMount(() => {
     void studio.loadTargets();
@@ -154,9 +171,34 @@
     const picked = await d?.open({
       multiple: false,
       title: 'Select a local dump content file',
-      filters: [{ name: 'Content files', extensions: ['msbt', 'sarc', 'szs', 'json', 'ini', 'cfg'] }],
+      filters: [{ name: 'Content files', extensions: ['msbt', 'byml', 'bgyml', 'sarc', 'szs', 'json', 'ini', 'cfg'] }],
     });
     if (typeof picked === 'string') studio.contentPath = picked;
+  }
+
+  async function pickRecipeOutput(): Promise<string | null> {
+    const d = await pickDialog();
+    const baseName = (studio.draftId.trim() || 'content_patch').replace(/[^A-Za-z0-9_-]+/g, '_');
+    const picked = await d?.save({
+      title: 'Save content recipe (.toml)',
+      defaultPath: `${baseName}.toml`,
+      filters: [{ name: 'Content recipes', extensions: ['toml'] }],
+    });
+    if (typeof picked === 'string') {
+      recipeOutputPath = picked;
+      return picked;
+    }
+    return null;
+  }
+
+  async function handleSaveRecipe() {
+    let targetPath = recipeOutputPath.trim();
+    if (!targetPath) {
+      const picked = await pickRecipeOutput();
+      if (!picked) return;
+      targetPath = picked;
+    }
+    await studio.saveContentRecipe(targetPath);
   }
 
   async function pickContentRecipes() {
@@ -196,6 +238,16 @@
       filters: [{ name: 'JSON layout', extensions: ['json'] }],
     });
     if (typeof picked === 'string') studio.panesJsonPath = picked;
+  }
+
+  async function pickBlytLayout() {
+    const d = await pickDialog();
+    const picked = await d?.open({
+      multiple: false,
+      title: 'Select a Nintendo .bflyt layout or .szs/.sarc archive',
+      filters: [{ name: 'Nintendo layout', extensions: ['bflyt', 'szs', 'sarc'] }],
+    });
+    if (typeof picked === 'string') studio.displayBlytPath = picked;
   }
 
   function formatRect(r: { x: number; y: number; w: number; h: number }): string {
@@ -591,30 +643,141 @@
               <Tag mono>{cl.format}</Tag>
               {#if cl.wasYaz0}<Tag mono>Yaz0</Tag>{/if}
               {#if cl.endian}<Tag mono>{cl.endian}-endian</Tag>{/if}
+              {#if cl.innerPath}<Tag mono>{cl.innerPath}</Tag>{/if}
               <span class="meta">{cl.entryCount} {cl.archiveMembers.length ? 'members' : 'entries'}</span>
+              {#if cl.innerPath}
+                <Button class="push" onclick={() => void studio.inspectContent('')}>Back to archive</Button>
+              {/if}
             </div>
             <span class="meta mono hash">SHA-256: {cl.sha256}</span>
             {#if cl.archiveMembers.length}
               <div class="members">
-                {#each cl.archiveMembers.slice(0, 40) as m (m.name)}
+                {#each cl.archiveMembers.slice(0, 80) as m (m.name)}
                   <button type="button" class="mem" onclick={() => void studio.inspectContent(m.name)}>
                     <span class="mono">{m.name}</span>
-                    <span class="meta mono">{m.format} ({formatBytes(m.size)})</span>
+                    <span class="mem-right">
+                      <span class="meta mono">{m.format} ({formatBytes(m.size)})</span>
+                      <span class="mem-act">Open member</span>
+                    </span>
                   </button>
                 {/each}
               </div>
-            {:else if contentEntries.length}
-              <div class="entries">
-                {#each contentEntries.slice(0, 30) as [k, v] (k)}
-                  <div class="erow">
-                    <span class="mono ekey">{k}</span>
-                    <span class="eval">{v}</span>
-                  </div>
-                {/each}
-                {#if contentEntries.length > 30}
-                  <span class="meta">Showing first 30 of {contentEntries.length} entries.</span>
+              {#if cl.archiveMembers.length > 80}
+                <span class="meta">Showing first 80 of {cl.archiveMembers.length} archive members.</span>
+              {/if}
+            {:else if editableKind}
+              <div class="editorbar">
+                <Field
+                  aria-label="Filter entries"
+                  placeholder="Filter keys or values..."
+                  bind:value={studio.contentSearch}
+                />
+                <span class="meta">
+                  {filteredContentRows.length} / {contentEntryCount} entries
+                  ({recipePreview.changedCount} edited)
+                </span>
+                {#if recipePreview.changedCount > 0}
+                  <Button onclick={() => studio.resetAllEdits()}>Reset all</Button>
                 {/if}
               </div>
+
+              {#if filteredContentRows.length}
+                <div class="tblwrap edwrap">
+                  <table class="tbl">
+                    <thead>
+                      <tr><th>Key</th><th>Original Value</th><th>Edited Value</th><th>Action</th></tr>
+                    </thead>
+                    <tbody>
+                      {#each filteredContentRows.slice(0, 200) as row (row.key)}
+                        <tr class:dirty={row.dirty}>
+                          <td class="mono ekey">{row.key}</td>
+                          <td class="mono eval">{row.original}</td>
+                          <td>
+                            <input
+                              type="text"
+                              class="fld mono cellinp"
+                              aria-label="Edit value for {row.key}"
+                              value={row.current}
+                              oninput={(e) => studio.setEntryEdit(row.key, e.currentTarget.value)}
+                            />
+                          </td>
+                          <td>
+                            <Button disabled={!row.dirty} onclick={() => studio.resetEntryEdit(row.key)}>
+                              Reset
+                            </Button>
+                          </td>
+                        </tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                </div>
+                {#if filteredContentRows.length > 200}
+                  <span class="meta">Showing first 200 of {filteredContentRows.length} matching entries. Narrow the filter to view others.</span>
+                {/if}
+              {:else}
+                <span class="note">No entries match the current filter.</span>
+              {/if}
+
+              <div class="draftbox">
+                <div class="subhead">
+                  <span class="h3">Recipe Draft &amp; Live TOML</span>
+                  <span class="meta">
+                    {recipePreview.changedCount} {recipePreview.changedCount === 1 ? 'changed entry' : 'changed entries'}
+                  </span>
+                </div>
+
+                <div class="two">
+                  <Field label="Patch id" mono placeholder="custom-content-patch" bind:value={studio.draftId} />
+                  <Select label="Layer" options={RECIPE_LAYERS} bind:value={studio.draftLayer} />
+                </div>
+
+                <div class="two">
+                  <Field
+                    label="Feature flag (when, optional)"
+                    mono
+                    placeholder="feature:peanuts_online"
+                    bind:value={studio.draftWhen}
+                  />
+                  <Field label="Locale" mono placeholder="en" bind:value={studio.draftLocale} />
+                </div>
+
+                <Checkbox bind:checked={studio.draftPinExpect}>
+                  <span>Pin original SHA-256 (<span class="mono">expect_sha256</span>)</span>
+                </Checkbox>
+
+                <div class="pickrow">
+                  <Field
+                    label="Recipe output path (.toml)"
+                    mono
+                    placeholder="content/custom_patch.toml"
+                    bind:value={recipeOutputPath}
+                  />
+                  <Button onclick={() => void pickRecipeOutput()}>Save as</Button>
+                </div>
+
+                <div class="btns">
+                  <Button
+                    variant="pri"
+                    disabled={studio.saveBusy || !recipePreview.draft}
+                    onclick={() => void handleSaveRecipe()}
+                  >
+                    {studio.saveBusy ? 'Saving...' : 'Save recipe (.toml)'}
+                  </Button>
+                </div>
+
+                {#if studio.saveError}<p class="msg badbox">{studio.saveError}</p>{/if}
+                {#if studio.lastSavedRecipe}
+                  <p class="msg okbox">
+                    Saved <span class="mono">{studio.lastSavedRecipe.patchId}</span> ({formatBytes(studio.lastSavedRecipe.bytes)}) to <span class="mono">{studio.lastSavedRecipe.outputPath}</span> and added it to Recipes.
+                  </p>
+                {/if}
+
+                {#if recipePreview.toml}
+                  <pre class="tomlpreview mono">{recipePreview.toml}</pre>
+                {/if}
+              </div>
+            {:else}
+              <span class="note">No editable entries in this file.</span>
             {/if}
           </div>
         {/if}
@@ -736,16 +899,43 @@
           <Select label="Operation mode" options={MODE_OPTIONS} bind:value={studio.displayMode} />
         </div>
 
+        <Field label="Safe insets (left,top,right,bottom)" mono placeholder="0.02,0,0.02,0" bind:value={studio.insetsText} />
+
         <div class="two">
-          <Field label="Safe insets (left,top,right,bottom)" mono placeholder="0.02,0,0.02,0" bind:value={studio.insetsText} />
           <div class="pickrow">
-            <Field label="UI panes JSON (optional)" mono placeholder="panes.json" bind:value={studio.panesJsonPath} />
-            <Button onclick={() => void pickPanesJson()}>Browse</Button>
+            <Field
+              label="UI panes JSON (optional)"
+              mono
+              placeholder="panes.json"
+              disabled={Boolean(studio.displayBlytPath.trim())}
+              bind:value={studio.panesJsonPath}
+            />
+            <Button disabled={Boolean(studio.displayBlytPath.trim())} onclick={() => void pickPanesJson()}>
+              Browse
+            </Button>
             {#if studio.panesJsonPath}<Button onclick={() => (studio.panesJsonPath = '')}>Clear</Button>{/if}
           </div>
+          <div class="pickrow">
+            <Field
+              label="Nintendo .bflyt layout (optional)"
+              mono
+              placeholder="Hud.bflyt or Hud.szs!blyt/HudMain.bflyt"
+              disabled={Boolean(studio.panesJsonPath.trim())}
+              bind:value={studio.displayBlytPath}
+            />
+            <Button disabled={Boolean(studio.panesJsonPath.trim())} onclick={() => void pickBlytLayout()}>
+              Browse
+            </Button>
+            {#if studio.displayBlytPath}<Button onclick={() => (studio.displayBlytPath = '')}>Clear</Button>{/if}
+          </div>
         </div>
+        {#if bothDisplayLayoutsSet}
+          <p class="msg warnbox">Choose either UI panes JSON or a Nintendo .bflyt layout, not both.</p>
+        {:else if studio.panesJsonPath.trim() || studio.displayBlytPath.trim()}
+          <span class="note">Clear the active layout field to switch between panes.json and .bflyt.</span>
+        {/if}
 
-        <Button variant="pri" disabled={studio.displayBusy} onclick={() => void studio.planDisplay()}>
+        <Button variant="pri" disabled={studio.displayBusy || bothDisplayLayoutsSet} onclick={() => void studio.planDisplay()}>
           {studio.displayBusy ? 'Planning...' : 'Compute display plan'}
         </Button>
         {#if studio.displayError}<p class="msg badbox">{studio.displayError}</p>{/if}
@@ -834,6 +1024,7 @@
   .msg { margin: 0; padding: 8px 10px; border-radius: var(--radius); font-size: 13px; border: 1px solid var(--rule); }
   .badbox { background: var(--badbg); color: var(--bad); border-color: #e9b5aa; }
   .warnbox { background: var(--warnbg); color: var(--warn); border-color: #ecd19e; }
+  .okbox { background: var(--okbg, #eef6ee); color: var(--ok, #245c2a); border-color: #b7d7ba; }
   .tags { display: flex; flex-wrap: wrap; gap: 6px; }
   .cap { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border: 1px solid var(--rule); border-radius: var(--radius); font-size: 12px; background: var(--wash); }
   .cap.off { color: var(--ink3); }
@@ -845,8 +1036,17 @@
   .hash { font-size: 12px; color: var(--ink2); word-break: break-all; }
   .box { border: 1px solid var(--rule); border-radius: var(--radius); padding: 12px; background: var(--wash); display: flex; flex-direction: column; gap: 8px; }
   .members, .entries { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow: auto; }
-  .mem { display: flex; justify-content: space-between; gap: 8px; padding: 5px 8px; border: 1px solid var(--rule); border-radius: var(--radius); background: var(--paper); cursor: pointer; text-align: left; }
+  .mem { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 5px 8px; border: 1px solid var(--rule); border-radius: var(--radius); background: var(--paper); cursor: pointer; text-align: left; }
   .mem:hover { background: var(--sel); }
+  .mem-right { display: inline-flex; align-items: center; gap: 10px; }
+  .mem-act { font-size: 12px; color: var(--ink); font-weight: 500; }
+  .editorbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .editorbar > :global(.fld) { flex: 1; min-width: 180px; }
+  .edwrap { max-height: 280px; background: var(--paper); }
+  .cellinp { width: 100%; min-width: 140px; }
+  tr.dirty td { background: var(--sel, #f4f7f1); }
+  .draftbox { border-top: 1px solid var(--rule); padding-top: 10px; margin-top: 4px; display: flex; flex-direction: column; gap: 8px; }
+  .tomlpreview { margin: 0; padding: 8px 10px; border: 1px solid var(--rule); border-radius: var(--radius); background: var(--paper); font-size: 12px; max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
   .erow { display: grid; grid-template-columns: minmax(110px, auto) minmax(0, 1fr); gap: 8px; padding: 4px 6px; background: var(--paper); border-radius: var(--radius); font-size: 12px; }
   .ekey { font-weight: 500; overflow-wrap: anywhere; }
   .eval { color: var(--ink2); overflow-wrap: anywhere; }

@@ -1,6 +1,12 @@
 import { toasts } from '$lib/toasts.svelte';
 import { studioError, tauriStudio } from './api';
-import { exportableTargets, normalizeInsetsInput, parseFeaturesInput } from './model';
+import {
+  buildRecipeDraftPreview,
+  exportableTargets,
+  normalizeInsetsInput,
+  parseFeaturesInput,
+  type RecipeDraftPreview,
+} from './model';
 import type {
   ContentApplyReport,
   ContentListReport,
@@ -8,6 +14,8 @@ import type {
   DisplayPlanReport,
   KitDiffReport,
   OperationMode,
+  RecipeLayer,
+  RecipeSaveReport,
   StudioBackend,
   StudioSubView,
   TargetInfo,
@@ -28,6 +36,7 @@ export class StudioStore {
   #diffSeq = 0;
   #listSeq = 0;
   #contentSeq = 0;
+  #saveSeq = 0;
   #displaySeq = 0;
 
   subView = $state<StudioSubView>('verify');
@@ -76,12 +85,25 @@ export class StudioStore {
   contentApplyReport = $state<ContentApplyReport | null>(null);
   contentError = $state<string | null>(null);
 
+  // Content & Display sub-view: Visual content editor & recipe draft
+  contentSearch = $state('');
+  contentEdits = $state<Record<string, string>>({});
+  draftId = $state('custom-content-patch');
+  draftLayer = $state<RecipeLayer>('kit_content');
+  draftWhen = $state('');
+  draftLocale = $state('en');
+  draftPinExpect = $state(true);
+  saveBusy = $state(false);
+  saveError = $state<string | null>(null);
+  lastSavedRecipe = $state<RecipeSaveReport | null>(null);
+
   // Content & Display sub-view: Native Screen Fill
   screenTomlPath = $state('');
   aspect = $state('20:9');
   displayMode = $state<OperationMode>('handheld');
   insetsText = $state('');
   panesJsonPath = $state('');
+  displayBlytPath = $state('');
   displayBusy = $state(false);
   displayReport = $state<DisplayPlanReport | null>(null);
   displayError = $state<string | null>(null);
@@ -219,6 +241,9 @@ export class StudioStore {
       const report = await this.#api.contentList(path, optText(this.contentInner));
       if (seq !== this.#listSeq) return null;
       this.contentListReport = report;
+      this.contentEdits = {};
+      this.contentSearch = '';
+      this.saveError = null;
       return report;
     } catch (e) {
       if (seq !== this.#listSeq) return null;
@@ -227,6 +252,78 @@ export class StudioStore {
       return null;
     } finally {
       if (seq === this.#listSeq) this.contentListing = false;
+    }
+  }
+
+  setEntryEdit(key: string, value: string): void {
+    const original = this.contentListReport?.entries[key];
+    const next = { ...this.contentEdits };
+    if (original !== undefined && value === original) {
+      delete next[key];
+    } else {
+      next[key] = value;
+    }
+    this.contentEdits = next;
+    this.saveError = null;
+  }
+
+  resetEntryEdit(key: string): void {
+    if (!Object.prototype.hasOwnProperty.call(this.contentEdits, key)) return;
+    const next = { ...this.contentEdits };
+    delete next[key];
+    this.contentEdits = next;
+    this.saveError = null;
+  }
+
+  resetAllEdits(): void {
+    this.contentEdits = {};
+    this.saveError = null;
+  }
+
+  get recipePreview(): RecipeDraftPreview {
+    return buildRecipeDraftPreview(
+      {
+        id: this.draftId,
+        layer: this.draftLayer,
+        when: this.draftWhen,
+        locale: this.draftLocale,
+        pinExpect: this.draftPinExpect,
+      },
+      this.contentListReport,
+      this.contentEdits,
+    );
+  }
+
+  async saveContentRecipe(outputPath: string): Promise<RecipeSaveReport | null> {
+    const cleanOut = outputPath.trim();
+    if (!cleanOut) {
+      this.saveError = 'Choose a .toml output path for the recipe.';
+      return null;
+    }
+    const preview = this.recipePreview;
+    if (!preview.draft) {
+      this.saveError = preview.error ?? 'Edit at least one entry before saving a recipe.';
+      return null;
+    }
+    const seq = ++this.#saveSeq;
+    this.saveBusy = true;
+    this.saveError = null;
+    try {
+      const report = await this.#api.contentSaveRecipe(cleanOut, preview.draft, optText(this.contentPath));
+      if (seq !== this.#saveSeq) return null;
+      this.lastSavedRecipe = report;
+      this.addRecipes([report.outputPath || cleanOut]);
+      toasts.show(
+        `Saved recipe (${report.entryCount} ${report.entryCount === 1 ? 'entry' : 'entries'})`,
+        'ok',
+      );
+      return report;
+    } catch (e) {
+      if (seq !== this.#saveSeq) return null;
+      this.saveError = studioError(e);
+      return null;
+    } finally {
+      if (seq === this.#saveSeq) this.saveBusy = false;
     }
   }
 
@@ -335,12 +432,18 @@ export class StudioStore {
   async planDisplay(): Promise<DisplayPlanReport | null> {
     const screenTomlPath = this.screenTomlPath.trim();
     const aspect = this.aspect.trim();
+    const panes = optText(this.panesJsonPath);
+    const blyt = optText(this.displayBlytPath);
     if (!screenTomlPath) {
       this.displayError = 'Choose a display/screen.toml file.';
       return null;
     }
     if (!aspect) {
       this.displayError = 'Enter or select a target aspect ratio.';
+      return null;
+    }
+    if (panes && blyt) {
+      this.displayError = 'Choose either UI panes JSON or a .bflyt layout, not both.';
       return null;
     }
     const seq = ++this.#displaySeq;
@@ -352,7 +455,8 @@ export class StudioStore {
         aspect,
         this.displayMode,
         normalizeInsetsInput(this.insetsText),
-        optText(this.panesJsonPath),
+        panes,
+        blyt,
       );
       if (seq !== this.#displaySeq) return null;
       this.displayReport = report;

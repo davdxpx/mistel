@@ -7,8 +7,9 @@
 use std::path::{Path, PathBuf};
 
 use mistel_core::content_patch::{
-    apply_content_recipes, list_content_file, preview_content_recipes, ContentApplyReport,
-    ContentListReport, ContentMergeReport, MergeOptions,
+    apply_content_recipes, list_content_file, preview_content_recipes, save_content_recipe,
+    ContentApplyReport, ContentListReport, ContentMergeReport, MergeOptions, RecipeDraft,
+    RecipeSaveReport,
 };
 use mistel_core::display_plan::{
     plan_display_from_files, DisplayPlanReport, OperationMode, SafeInsets,
@@ -158,12 +159,21 @@ pub fn apply_content(
     apply_content_recipes(input, output, recipes, &opts)
 }
 
+pub fn save_recipe(
+    output_path: &Path,
+    draft: &RecipeDraft,
+    source_file: Option<&Path>,
+) -> CoreResult<RecipeSaveReport> {
+    save_content_recipe(output_path, draft, source_file)
+}
+
 pub fn plan_display(
     screen_toml_path: &Path,
     aspect: &str,
     mode: Option<&str>,
     insets: Option<&InsetsParam>,
     panes_json_path: Option<&Path>,
+    blyt_path: Option<&Path>,
 ) -> CoreResult<DisplayPlanReport> {
     let op_mode = match mode.map(str::trim).filter(|s| !s.is_empty()) {
         Some(m) => OperationMode::parse(m)?,
@@ -176,7 +186,7 @@ pub fn plan_display(
         op_mode,
         parsed_insets,
         panes_json_path,
-        None,
+        blyt_path,
     )
 }
 
@@ -249,14 +259,26 @@ pub async fn studio_content_apply(
 }
 
 #[tauri::command]
+pub async fn studio_content_save_recipe(
+    output_path: PathBuf,
+    draft: RecipeDraft,
+    source_file: Option<PathBuf>,
+) -> CoreResult<RecipeSaveReport> {
+    let source_file = clean_opt_path(source_file);
+    blocking_core(move || save_recipe(&output_path, &draft, source_file.as_deref())).await
+}
+
+#[tauri::command]
 pub async fn studio_display_plan(
     screen_toml_path: PathBuf,
     aspect: String,
     mode: Option<String>,
     insets: Option<InsetsParam>,
     panes_json_path: Option<PathBuf>,
+    blyt_path: Option<PathBuf>,
 ) -> CoreResult<DisplayPlanReport> {
     let panes = clean_opt_path(panes_json_path);
+    let blyt = clean_opt_path(blyt_path);
     blocking_core(move || {
         plan_display(
             &screen_toml_path,
@@ -264,6 +286,7 @@ pub async fn studio_display_plan(
             mode.as_deref(),
             insets.as_ref(),
             panes.as_deref(),
+            blyt.as_deref(),
         )
     })
     .await
@@ -579,6 +602,7 @@ expect_format = "json"
             Some("docked"),
             Some(&insets),
             Some(&panes_json),
+            None,
         )
         .unwrap();
         assert!(report.ok);
@@ -590,6 +614,111 @@ expect_format = "json"
         let ui = report.ui.unwrap();
         assert_eq!(ui.panes.len(), 1);
         assert_eq!(ui.panes[0].anchor, "top_right");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn build_synthetic_le_flyt(canvas_w: f32, canvas_h: f32) -> Vec<u8> {
+        let mut lyt1 = Vec::new();
+        lyt1.extend_from_slice(b"lyt1");
+        lyt1.extend_from_slice(&20u32.to_le_bytes());
+        lyt1.push(1); // drawn_from_center = true
+        lyt1.extend_from_slice(&[0u8; 3]);
+        lyt1.extend_from_slice(&canvas_w.to_bits().to_le_bytes());
+        lyt1.extend_from_slice(&canvas_h.to_bits().to_le_bytes());
+
+        let mut pic1 = Vec::with_capacity(0x54);
+        pic1.extend_from_slice(b"pic1");
+        pic1.extend_from_slice(&0x54u32.to_le_bytes());
+        pic1.push(1); // flags
+        pic1.push(0); // origin center
+        pic1.push(255); // alpha
+        pic1.push(0);
+        let mut name_buf = [0u8; 24];
+        let name = b"P_HudTopLeft";
+        name_buf[..name.len()].copy_from_slice(name);
+        pic1.extend_from_slice(&name_buf);
+        pic1.extend_from_slice(&[0u8; 8]); // userdata
+        let tx = (32.0f32 + 160.0f32) - canvas_w / 2.0;
+        let ty = canvas_h / 2.0 - (24.0f32 + 32.0f32);
+        for v in [
+            tx, ty, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 320.0f32, 64.0f32,
+        ] {
+            pic1.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+
+        let total_size = (20 + lyt1.len() + pic1.len()) as u32;
+        let mut out = Vec::with_capacity(total_size as usize);
+        out.extend_from_slice(b"FLYT");
+        out.extend_from_slice(&[0xFF, 0xFE]);
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0x0502_0000u32.to_le_bytes());
+        out.extend_from_slice(&total_size.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&lyt1);
+        out.extend_from_slice(&pic1);
+        out
+    }
+
+    #[test]
+    fn studio_content_save_recipe_and_blyt_display_plan_work_end_to_end() {
+        let root = temp_dir("save-and-blyt");
+        let project = root.join("proj");
+        create_universal_project(&project);
+
+        let src_json = root.join("config.json");
+        write_file(
+            &src_json,
+            b"{\n  \"network\": {\n    \"mode\": \"stock\"\n  }\n}\n",
+        );
+
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert("network.mode".to_string(), "peanuts_online".to_string());
+        let draft = RecipeDraft {
+            id: "visual-online".to_string(),
+            layer: "kit_content".to_string(),
+            when: Some("feature:peanuts_online".to_string()),
+            kind: "json".to_string(),
+            target: "config.json".to_string(),
+            expect_sha256: None,
+            expect_format: Some("json".to_string()),
+            locale: "en".to_string(),
+            entries,
+        };
+        let recipe_out = root.join("recipes/visual_online.toml");
+        let saved = save_recipe(&recipe_out, &draft, Some(&src_json)).unwrap();
+        assert!(saved.ok && recipe_out.exists());
+
+        let preview = preview_content(
+            &src_json,
+            &[recipe_out],
+            vec!["peanuts_online".to_string()],
+            Some("en".to_string()),
+        )
+        .unwrap();
+        assert!(preview.changed);
+        assert_eq!(preview.diffs[0].after, "peanuts_online");
+
+        // Synthetic LE FLYT layout extracts panes cleanly via studio display planner.
+        let blyt_path = root.join("Hud.bflyt");
+        write_file(&blyt_path, &build_synthetic_le_flyt(1280.0, 720.0));
+        let screen_toml = project.join("display/screen.toml");
+        let plan = plan_display(
+            &screen_toml,
+            "20:9",
+            Some("docked"),
+            None,
+            None,
+            Some(&blyt_path),
+        )
+        .unwrap();
+        let ui = plan.ui.unwrap();
+        assert_eq!(ui.design_width, 1280.0);
+        assert_eq!(ui.design_height, 720.0);
+        assert_eq!(ui.panes.len(), 1);
+        assert_eq!(ui.panes[0].id, "P_HudTopLeft");
+        assert_eq!(ui.panes[0].anchor, "top_left");
 
         std::fs::remove_dir_all(&root).unwrap();
     }
