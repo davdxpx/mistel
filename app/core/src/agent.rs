@@ -1,8 +1,8 @@
 //! Unified JSON tool registry and dispatcher shared by `mistel-cli` and the local MCP server.
 //!
 //! Security guardrails enforced unconditionally:
-//! - Safe local inspection, verification, diffing, and unsigned kit export tools only
-//!   (`dump.inspect`, `lab.targets`, `check.file`, `kit.verify`, `kit.export`, `kit.diff`).
+//! - Safe local inspection, verification, diffing, display planning, and unsigned kit export tools only
+//!   (`dump.inspect`, `lab.targets`, `check.file`, `kit.verify`, `kit.export`, `kit.diff`, `display.plan`).
 //! - No signing tools, no private-key or OS keychain access, and no release-package push.
 
 use std::path::Path;
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::check;
+use crate::display_plan::{self, OperationMode, SafeInsets};
 use crate::dump;
 use crate::kit_export::{self, ExportOptions};
 use crate::kit_verify;
@@ -187,6 +188,50 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "display.plan".to_string(),
+            description: "Plan runtime-parameterized Native Screen Fill resolution, camera FOV, movie fit rectangle, and optional UI pane re-anchoring from a pnk-display/1 display/screen.toml.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "screen_toml_path": {
+                        "type": "string",
+                        "description": "Path to a pnk-display/1 display/screen.toml file."
+                    },
+                    "aspect": {
+                        "type": "string",
+                        "description": "Target display aspect ratio such as \"20:9\", \"16:10\", \"19.5:9\", \"4:3\", \"1:1\", or decimal \"2.222\"."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["handheld", "docked"],
+                        "description": "Optional Switch operation mode selecting the base reference resolution (default: \"handheld\")."
+                    },
+                    "insets": {
+                        "description": "Optional Android normalized safe insets as \"left,top,right,bottom\" or { left, top, right, bottom } (each in 0.0..=0.25).",
+                        "oneOf": [
+                            { "type": "string" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "left": { "type": "number" },
+                                    "top": { "type": "number" },
+                                    "right": { "type": "number" },
+                                    "bottom": { "type": "number" }
+                                },
+                                "additionalProperties": false
+                            }
+                        ]
+                    },
+                    "panes_json_path": {
+                        "type": "string",
+                        "description": "Optional path to a JSON file describing 16:9 UI design panes to re-anchor."
+                    }
+                },
+                "required": ["screen_toml_path", "aspect"],
+                "additionalProperties": false
+            }),
+        },
     ];
     debug_assert!(tools.iter().all(|t| !is_forbidden_tool_name(&t.name)));
     tools
@@ -228,6 +273,31 @@ fn optional_bool(args: &Value, field: &str, default: bool) -> std::result::Resul
         None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(ToolError::InvalidArguments(format!("field {field:?} must be a boolean"))),
+    }
+}
+
+fn optional_insets(args: &Value, field: &str) -> std::result::Result<SafeInsets, ToolError> {
+    let obj =
+        args.as_object().ok_or_else(|| ToolError::InvalidArguments("tool arguments must be a JSON object".into()))?;
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(SafeInsets::default()),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(SafeInsets::default())
+            } else {
+                SafeInsets::parse_csv(trimmed).map_err(|e| ToolError::InvalidArguments(e.to_string()))
+            }
+        }
+        Some(Value::Object(_)) => {
+            let insets: SafeInsets = serde_json::from_value(obj[field].clone())
+                .map_err(|e| ToolError::InvalidArguments(format!("invalid {field:?} object: {e}")))?;
+            insets.validate().map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
+            Ok(insets)
+        }
+        Some(_) => Err(ToolError::InvalidArguments(format!(
+            "field {field:?} must be a \"left,top,right,bottom\" string or an insets object"
+        ))),
     }
 }
 
@@ -292,6 +362,25 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
                 .map_err(|e| ToolError::Execution(e.to_string()))?;
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
         }
+        "display.plan" => {
+            let screen_toml_path = required_string(&args, "screen_toml_path")?;
+            let aspect = required_string(&args, "aspect")?;
+            let mode = match optional_string(&args, "mode")? {
+                Some(m) => OperationMode::parse(m).map_err(|e| ToolError::InvalidArguments(e.to_string()))?,
+                None => OperationMode::Handheld,
+            };
+            let insets = optional_insets(&args, "insets")?;
+            let panes_json_path = optional_string(&args, "panes_json_path")?;
+            let report = display_plan::plan_display_from_files(
+                Path::new(screen_toml_path),
+                aspect,
+                mode,
+                insets,
+                panes_json_path.map(Path::new),
+            )
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
         _ => Err(ToolError::UnknownTool(format!("unknown tool {name:?}"))),
     }
 }
@@ -304,7 +393,10 @@ mod tests {
     fn registry_excludes_signing_and_key_tools() {
         let tools = list_tools();
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, vec!["dump.inspect", "lab.targets", "check.file", "kit.verify", "kit.export", "kit.diff"]);
+        assert_eq!(
+            names,
+            vec!["dump.inspect", "lab.targets", "check.file", "kit.verify", "kit.export", "kit.diff", "display.plan"]
+        );
         for name in &names {
             assert!(!is_forbidden_tool_name(name));
         }

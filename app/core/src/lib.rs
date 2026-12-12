@@ -10,6 +10,7 @@
 
 pub mod agent;
 pub mod check;
+pub mod display_plan;
 pub mod dump;
 pub mod error;
 pub mod keys;

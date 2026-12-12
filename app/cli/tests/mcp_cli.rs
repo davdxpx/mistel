@@ -294,7 +294,8 @@ fn mcp_stdio_roundtrip_and_guardrails() {
             "check.file",
             "kit.verify",
             "kit.export",
-            "kit.diff"
+            "kit.diff",
+            "display.plan"
         ]
     );
     for name in &names {
@@ -459,13 +460,88 @@ fn mcp_stdio_roundtrip_and_guardrails() {
     assert_eq!(lab_resp["result"]["isError"], false);
     assert!(lab_resp["result"]["structuredContent"]["targets"].is_array());
 
-    // 9. Forbidden signing tool call is rejected cleanly
-    let sign_resp = send_and_recv(
+    // 9. tools/call display.plan (20:9 with cutout insets and UI panes)
+    let screen_toml = root.join("screen.toml");
+    write_file(
+        &screen_toml,
+        b"format = \"pnk-display/1\"\n\n\
+          [support]\n\
+          min_aspect = 1.0\n\
+          max_aspect = 2.4\n\
+          modes = [\"native_fill\", \"16:9\", \"20:9\", \"4:3\"]\n\
+          grade = \"full\"\n\
+          respect_safe_insets = true\n\n\
+          [resolution]\n\
+          strategy = \"hor_plus_vert_plus\"\n\
+          base_handheld = [1280, 720]\n\
+          base_docked = [1920, 1080]\n\
+          align = 8\n\n\
+          [camera]\n\
+          wider_fov_mode = \"maintain_y_fov\"\n\
+          taller_fov_mode = \"maintain_x_fov\"\n\
+          movies = \"aspect_fit\"\n\n\
+          [ui]\n\
+          mode = \"reanchor\"\n\
+          safe_area_margin_pct = 1.5\n",
+    );
+    let panes_json = root.join("panes.json");
+    write_file(
+        &panes_json,
+        br#"{
+          "designWidth": 1920,
+          "designHeight": 1080,
+          "panes": [
+            { "id": "bg", "x": 0, "y": 0, "w": 1920, "h": 1080, "role": "backdrop_cover" },
+            { "id": "hp", "x": 40, "y": 30, "w": 420, "h": 64, "role": "auto" },
+            { "id": "hp_badge", "x": 20, "y": 34, "w": 48, "h": 48, "role": "linked:hp" }
+          ]
+        }"#,
+    );
+    let disp_resp = send_and_recv(
         &mut stdin,
         &mut reader,
         json!({
             "jsonrpc": "2.0",
             "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "display.plan",
+                "arguments": {
+                    "screen_toml_path": screen_toml.to_string_lossy(),
+                    "aspect": "20:9",
+                    "mode": "docked",
+                    "insets": { "left": 0.05, "top": 0.0, "right": 0.02, "bottom": 0.02 },
+                    "panes_json_path": panes_json.to_string_lossy()
+                }
+            }
+        }),
+    );
+    assert_eq!(disp_resp["result"]["isError"], false);
+    assert_eq!(disp_resp["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        disp_resp["result"]["structuredContent"]["resolution"]["width"],
+        2400
+    );
+    assert_eq!(
+        disp_resp["result"]["structuredContent"]["resolution"]["height"],
+        1080
+    );
+    assert_eq!(
+        disp_resp["result"]["structuredContent"]["camera"]["fovMode"],
+        "maintain_y_fov"
+    );
+    assert_eq!(
+        disp_resp["result"]["structuredContent"]["ui"]["panes"][1]["safeAreaClamped"],
+        true
+    );
+
+    // 10. Forbidden signing tool call is rejected cleanly
+    let sign_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
             "method": "tools/call",
             "params": {
                 "name": "kit.sign",
@@ -624,6 +700,47 @@ fn cli_subcommands_emit_expected_json() {
     assert!(out.status.success());
     let lab_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(lab_json["targets"].is_array());
+
+    // display plan (CLI)
+    let screen_toml = project_v1.join("display/screen.toml");
+    let panes_json = root.join("cli-panes.json");
+    write_file(
+        &panes_json,
+        br#"[
+          { "id": "hud_tl", "x": 32, "y": 24, "w": 320, "h": 64 },
+          { "id": "dialog", "x": 660, "y": 390, "w": 600, "h": 300, "role": "center" }
+        ]"#,
+    );
+    let out = Command::new(cli_bin())
+        .args([
+            "display",
+            "plan",
+            &screen_toml.to_string_lossy(),
+            "--aspect",
+            "4:3",
+            "--mode",
+            "handheld",
+            "--insets",
+            "0.02,0.02,0.02,0.02",
+            "--panes",
+            &panes_json.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let disp_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(disp_json["ok"], true);
+    assert_eq!(disp_json["resolution"]["width"], 1280);
+    assert_eq!(disp_json["resolution"]["height"], 960);
+    assert_eq!(disp_json["camera"]["fovMode"], "maintain_x_fov");
+    assert_eq!(disp_json["camera"]["movie"]["fitKind"], "letterbox");
+    assert_eq!(disp_json["ui"]["panes"][0]["anchor"], "top_left");
+    assert_eq!(disp_json["ui"]["panes"][1]["anchor"], "center");
 
     std::fs::remove_dir_all(&root).unwrap();
 }

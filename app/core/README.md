@@ -15,6 +15,7 @@ The crate `mistel-core`: what the Mistel desktop app does without its window. Th
 | `dump` | Inspects local Switch dump folders in read-only mode (Title ID, NSO0 Build IDs, RomFS summary) without reading keys |
 | `kit_verify` | Verifies `.pnk` v1 kit archives via `pnk` (container layout, manifest schema, capability gates, `patch-ops/1`, `compat.toml`, canonical module SHA-256 digests, 3-tier trust, and multi-version dump build resolution) and computes granular update impact diffs (`diff_kits`) |
 | `kit_export` | Exports a Mistel kit project folder into a deterministic, unsigned, spec-verified Peanuts `.pnk` archive with computed canonical module SHA-256 digests and zero-game-data enforcement |
+| `display_plan` | Evaluates `pnk-display/1` (`display/screen.toml`) against a target display aspect, Android safe insets, operation mode, and optional 16:9 UI design panes (Hor+/Vert+ resolution alignment, camera FOV, movie fit, and safe-area HUD re-anchoring) |
 | `lab` | Pluggable `LabBackend` registry for Android ADB test/dev builds (`dev.nxnative.android.test.peanuts`, `dev.nxnative.android.peanutsdev`, refusing release `dev.nxnative.android.peanuts`) and local PC-native test targets with `DM_SAVE` isolation |
 | `agent` | Unified JSON tool registry and dispatcher shared by `mistel-cli` and the local MCP server |
 

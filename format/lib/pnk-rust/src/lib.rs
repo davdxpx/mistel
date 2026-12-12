@@ -22,7 +22,8 @@ pub use container::{
 pub use diff::{diff_impact, diff_kits, ChangeKind, KitDiff, ModuleChange};
 pub use error::PnkError;
 pub use extra::{
-    AnchorEntry, AnchorKind, AnchorsManifest, ContentPatch, ContentRecipeFile, ScreenConfig, ScreenFillGrade,
+    parse_anchors_with_capabilities, parse_content_recipe, parse_screen_config, AnchorEntry, AnchorKind,
+    AnchorsManifest, ContentPatch, ContentRecipeFile, ReplayRule, ScreenConfig, ScreenFillGrade,
 };
 pub use kit::{load, PnkKit};
 pub use manifest::{

@@ -8,6 +8,7 @@ use std::io;
 use std::process::ExitCode;
 
 use mistel_core::agent::{call_tool, AgentContext};
+use mistel_core::display_plan::DisplayPlanReport;
 use mistel_core::dump::DumpReport;
 use mistel_core::kit_export::KitExportReport;
 use mistel_core::kit_verify::{KitDiffReport, KitVerifyReport};
@@ -24,6 +25,7 @@ Usage:
   mistel-cli verify-kit <file.pnk> [--dump <dir>] [--trust <file>] [--json]
   mistel-cli export peanuts <project-dir> -o <out.pnk> [--dry-run] [--json]
   mistel-cli diff-kit <old.pnk> <new.pnk> [--json]
+  mistel-cli display plan <screen.toml> --aspect <ratio> [--mode handheld|docked] [--insets l,t,r,b] [--panes <panes.json>] [--json]
   mistel-cli mcp
   mistel-cli --help
   mistel-cli --version";
@@ -206,6 +208,73 @@ fn print_diff_text(report: &KitDiffReport) {
         for ch in &report.changes {
             println!("  module {}: {} (impact={})", ch.module, ch.kind, ch.impact);
         }
+    }
+}
+
+fn print_display_plan_text(report: &DisplayPlanReport) {
+    println!(
+        "target: {} -> {}x{} ({}, mode={}, align={})",
+        report.target_spec,
+        report.resolution.width,
+        report.resolution.height,
+        report.resolution.orientation,
+        report.resolution.mode,
+        report.resolution.align
+    );
+    println!(
+        "aspect: requested={:.4}, effective={:.4}, actual={:.4}, clamped={}, fallback_16_9={}",
+        report.resolution.requested_aspect,
+        report.resolution.effective_aspect,
+        report.resolution.actual_aspect,
+        report.resolution.clamped,
+        report.resolution.fallback_to_16_9
+    );
+    println!(
+        "camera: fov={}, unconstrain={}, scale=({:.4}, {:.4}), movie={} ({} {:.1}x{:.1} @ {:.1},{:.1})",
+        report.camera.fov_mode,
+        report.camera.unconstrain_aspect,
+        report.camera.aspect_scale_x,
+        report.camera.aspect_scale_y,
+        report.camera.movie.mode,
+        report.camera.movie.fit_kind,
+        report.camera.movie.pixels.w,
+        report.camera.movie.pixels.h,
+        report.camera.movie.pixels.x,
+        report.camera.movie.pixels.y
+    );
+    if let Some(ui) = &report.ui {
+        println!(
+            "ui: mode={}, design={:.0}x{:.0}, live={:.1}x{:.1}, safe=({:.1},{:.1} {:.1}x{:.1})",
+            ui.ui_mode,
+            ui.design_width,
+            ui.design_height,
+            ui.live_width,
+            ui.live_height,
+            ui.safe_rect.x,
+            ui.safe_rect.y,
+            ui.safe_rect.w,
+            ui.safe_rect.h
+        );
+        for p in &ui.panes {
+            println!(
+                "  pane {}: anchor={}, placed=({:.1},{:.1} {:.1}x{:.1}), delta=({:+.1},{:+.1}), clamped={}",
+                p.id,
+                p.anchor,
+                p.placed.x,
+                p.placed.y,
+                p.placed.w,
+                p.placed.h,
+                p.delta_x,
+                p.delta_y,
+                p.safe_area_clamped
+            );
+        }
+        for w in &ui.warnings {
+            println!("ui_warning [{}]: {} ({})", w.pane_id, w.code, w.message);
+        }
+    }
+    for w in &report.warnings {
+        println!("warning: {w}");
     }
 }
 
@@ -495,6 +564,90 @@ fn run(args: &[String]) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("mistel-cli diff-kit: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["display", "plan", rest @ ..] => {
+            let mut screen_toml: Option<&str> = None;
+            let mut aspect: Option<&str> = None;
+            let mut mode: Option<&str> = None;
+            let mut insets: Option<&str> = None;
+            let mut panes: Option<&str> = None;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--aspect" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli display plan: --aspect requires <ratio>");
+                        return ExitCode::from(2);
+                    }
+                    aspect = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--mode" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli display plan: --mode requires handheld|docked");
+                        return ExitCode::from(2);
+                    }
+                    mode = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--insets" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli display plan: --insets requires l,t,r,b");
+                        return ExitCode::from(2);
+                    }
+                    insets = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--panes" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli display plan: --panes requires <panes.json>");
+                        return ExitCode::from(2);
+                    }
+                    panes = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg.starts_with('-') || screen_toml.is_some() {
+                    eprintln!("mistel-cli display plan: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    screen_toml = Some(arg);
+                    i += 1;
+                }
+            }
+            let Some(screen_toml) = screen_toml else {
+                eprintln!("mistel-cli display plan: missing <screen.toml>");
+                return ExitCode::from(2);
+            };
+            let Some(aspect) = aspect else {
+                eprintln!("mistel-cli display plan: missing --aspect <ratio>");
+                return ExitCode::from(2);
+            };
+            let mut params = serde_json::Map::new();
+            params.insert("screen_toml_path".to_string(), json!(screen_toml));
+            params.insert("aspect".to_string(), json!(aspect));
+            if let Some(m) = mode {
+                params.insert("mode".to_string(), json!(m));
+            }
+            if let Some(ins) = insets {
+                params.insert("insets".to_string(), json!(ins));
+            }
+            if let Some(p) = panes {
+                params.insert("panes_json_path".to_string(), json!(p));
+            }
+            match call_tool(&ctx, "display.plan", Value::Object(params)) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<DisplayPlanReport>(val) {
+                        print_display_plan_text(&rep);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli display plan: {e}");
                     ExitCode::from(1)
                 }
             }
