@@ -1,36 +1,39 @@
-//! Read-only `.pnk` v1 (Peanuts Native Kit) archive verifier.
+//! Read-only `.pnk` v1 (Peanuts Native Kit) archive verifier and granular update differ.
 //!
-//! Aligns with the `pnk/1` container and manifest draft specification (`01-pnk-format.md`):
-//! - Offset-0 uncompressed `kit.toml` (`method == 0`)
-//! - Strict path validation and size limits (64 MiB archive, 256 MiB unpacked, 16 MiB manifest/TSV)
-//! - Zero-game-data guardrail (refuses console binaries, RomFS dumps, keys, `.nup`)
-//! - Per-module canonical SHA-256 verification against `[modules]`
-//! - `kit.sig` and `compat.toml` inspection, plus optional local dump compatibility match
-//!
-//! Once the MIT-licensed `pnk` format crate lands from `ag-pnk-format`, container and manifest parsing
-//! here can delegate directly to `pnk` while keeping `mistel-core`'s dump comparison and report types.
+//! Delegates container parsing, manifest validation, capability enforcement, `patch-ops/1`,
+//! `compat.toml`, canonical per-module SHA-256 verification, 3-tier trust evaluation,
+//! multi-version build resolution, and granular update impact calculation to the MIT `pnk`
+//! crate, while adding Mistel's zero-game-data guardrail and local dump comparison.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use mncf::signature::{self, sha256_hex, TrustList};
-use mncf::value::Value;
-use mncf::zip::{Archive, Entry};
+use mncf::base64;
+use mncf::signature::TrustList;
+use pnk::container::{module_for_path, MAX_PATH_BYTES};
+use pnk::extra::{parse_anchors_with_capabilities, parse_content_recipe, parse_screen_config};
+use pnk::{
+    canonical_module_digest, evaluate_capabilities, is_valid_entry_path, open_container, parse_compat_report,
+    parse_kit_manifest, parse_patches_with_capabilities, resolve_build_in, verify_kit_signature, BuildMatchKind,
+    BuildStatus, Capabilities, CapabilityDecision, CapabilityGate, ChangeKind, CompatConfidence, CompatStatus,
+    GameEngine, ShaderResolutionMode, TrustPolicy, TrustTier, TypedPatchOp,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::dump::inspect_dump;
-use crate::error::{read, Error, Result};
+use crate::error::{io_error, read, Error, Result};
+use crate::trust::{parse_keys, read_key_file};
 
 /// Maximum compressed `.pnk` archive size (64 MiB).
-pub const MAX_PNK_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_PNK_ARCHIVE_BYTES: u64 = pnk::MAX_ARCHIVE_BYTES as u64;
 /// Maximum total unpacked bytes across all `.pnk` entries (256 MiB).
-pub const MAX_PNK_UNPACKED_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_PNK_UNPACKED_BYTES: usize = pnk::MAX_UNPACKED_BYTES;
 /// Maximum size of a single manifest or TSV file (16 MiB).
-pub const MAX_PNK_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PNK_MANIFEST_BYTES: usize = pnk::MAX_MANIFEST_BYTES;
 /// Maximum ZIP entry count in a `.pnk` archive.
-pub const MAX_PNK_ENTRIES: usize = 4096;
+pub const MAX_PNK_ENTRIES: usize = pnk::MAX_ENTRIES;
 /// Maximum ZIP entry path byte length.
-pub const MAX_PNK_PATH_BYTES: usize = 512;
+pub const MAX_PNK_PATH_BYTES: usize = MAX_PATH_BYTES;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,8 +56,10 @@ pub struct KitIdentity {
     pub title_id: Option<String>,
     pub name: Option<String>,
     pub version: Option<String>,
+    pub released: Option<String>,
     pub authors: Vec<String>,
     pub license: Option<String>,
+    pub source: Option<String>,
     pub summary: Option<String>,
 }
 
@@ -86,6 +91,7 @@ pub struct BuildEntry {
     pub sdk: Option<String>,
     pub status: Option<String>,
     pub shaders: Option<String>,
+    pub seeds: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,7 +112,7 @@ pub struct SignatureCheck {
     pub present: bool,
     pub second_entry: bool,
     pub stored_uncompressed: bool,
-    /// `unsigned`, `present`, `verified`, `unknown-key`, `invalid`, or `revoked`.
+    /// `unsigned`, `verified`, `unknown-key`, `invalid`, or `revoked`.
     pub status: String,
     pub signers: Vec<String>,
     pub key_ids: Vec<String>,
@@ -122,6 +128,22 @@ pub struct CompatSummary {
     pub tested_versions: Vec<String>,
     pub recommended_version: Option<String>,
     pub summary: Option<String>,
+    pub features: BTreeMap<String, String>,
+    pub device_report_count: usize,
+    pub known_issue_count: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchSummary {
+    pub present: bool,
+    pub typed_op_count: usize,
+    pub raw_cut_count: usize,
+    pub op_kinds: BTreeMap<String, usize>,
+    pub anchor_count: usize,
+    pub content_recipe_count: usize,
+    pub content_patch_count: usize,
+    pub has_screen_config: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,35 +157,83 @@ pub struct DumpMatchReport {
     pub romfs_marker_found: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildResolutionReport {
+    pub version: Option<String>,
+    pub build_id: String,
+    pub status: String,
+    /// `exact`, `prefix`, or `unlisted_fallback`.
+    pub match_kind: String,
+    pub shader_mode: String,
+    pub shader_files: Vec<String>,
+    pub seeds_index: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KitVerifyReport {
     pub ok: bool,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
+    /// `official`, `trusted_creator`, or `local_unsigned`.
+    pub trust_tier: String,
     pub container: ContainerReport,
     pub identity: KitIdentity,
     pub abi: AbiInfo,
     pub game: GameInfo,
     pub capabilities_present: bool,
     pub capabilities: BTreeMap<String, bool>,
+    pub capability_gates: BTreeMap<String, String>,
     pub builds: Vec<BuildEntry>,
     pub modules: Vec<ModuleCheck>,
     pub signature: SignatureCheck,
     pub compat: CompatSummary,
+    pub patches: PatchSummary,
     pub dump_match: Option<DumpMatchReport>,
+    pub build_resolution: Option<BuildResolutionReport>,
+}
+
+/// One changed module reported by [`diff_kits`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KitDiffChange {
+    pub module: String,
+    /// `added`, `removed`, or `modified`.
+    pub kind: String,
+    /// `meta`, `play`, `content`, `shaders`, or `code`.
+    pub impact: String,
+    pub old_sha256: Option<String>,
+    pub new_sha256: Option<String>,
+}
+
+/// Granular update impact report between two `.pnk` archives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KitDiffReport {
+    pub old_id: String,
+    pub new_id: String,
+    pub old_title_id: String,
+    pub new_title_id: String,
+    pub same_game: bool,
+    pub old_version: String,
+    pub new_version: String,
+    pub version_changed: bool,
+    pub metadata_changed: bool,
+    /// `none`, `meta`, `play`, `content`, `shaders`, or `code`.
+    pub impact: String,
+    pub changes: Vec<KitDiffChange>,
+    pub added_modules: Vec<String>,
+    pub removed_modules: Vec<String>,
+    pub modified_modules: Vec<String>,
 }
 
 /// Validates a `.pnk` ZIP entry path per `pnk/1` container rules.
 pub fn valid_pnk_path(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= MAX_PNK_PATH_BYTES
-        && !path.starts_with('/')
-        && !path.contains('\\')
-        && path.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+    is_valid_entry_path(path, false)
 }
 
-/// Rejects game binaries, RomFS dumps, keys, and `.nup` files inside `.pnk` archives.
+/// Rejects game binaries, RomFS dumps, keys, and `.nup` files inside `.pnk` archives and kit projects.
 pub fn is_forbidden_pnk_entry(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
@@ -189,103 +259,171 @@ pub fn is_forbidden_pnk_entry(path: &str) -> bool {
     BAD_EXTS.iter().any(|ext| lower.ends_with(ext))
 }
 
-/// Computes the canonical SHA-256 digest of a module's `(path, bytes)` entries.
-///
-/// Aligns with `pnk/1` canonical sorted file list hashing: entries are sorted lexicographically by
-/// archive path and each contributes `"<path>\0<file_sha256_hex>\n"` to the module digest input.
+/// Computes the canonical SHA-256 digest of a module's `(path, bytes)` entries via `pnk::canonical_module_digest`.
 pub fn compute_module_sha256<'a, I>(entries: I) -> String
 where
     I: IntoIterator<Item = (&'a str, &'a [u8])>,
 {
     let mut items: Vec<(&str, &[u8])> = entries.into_iter().collect();
-    items.sort_by(|a, b| a.0.cmp(b.0));
-    let mut canonical = Vec::new();
-    for (path, data) in items {
-        canonical.extend_from_slice(path.as_bytes());
-        canonical.push(0);
-        canonical.extend_from_slice(sha256_hex(data).as_bytes());
-        canonical.push(b'\n');
-    }
-    sha256_hex(&canonical)
+    items.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
+    canonical_module_digest(&items)
 }
 
-fn decode_utf8_lf(data: &[u8], name: &str) -> std::result::Result<String, String> {
-    if data.starts_with(b"\xEF\xBB\xBF") {
-        return Err(format!("{name} starts with a UTF-8 byte order mark"));
+/// Reads an `mncf-keys/1` trust list file (such as Mistel's `trusted.toml`) or `.pub` key file into a [`TrustList`].
+pub fn load_trust_list_file(path: &Path) -> Result<TrustList> {
+    let text = read_key_file(path)?;
+    if let Ok(list) = pnk::read_trust_list(&text) {
+        return Ok(list);
     }
-    let text = std::str::from_utf8(data).map_err(|_| format!("{name} is not valid UTF-8"))?;
-    if text.contains('\r') {
-        return Err(format!("{name} uses CR line endings; LF only is required"));
+    let trusted = parse_keys(&text, None)?;
+    let mut list = TrustList::new();
+    for k in &trusted.keys {
+        let decoded = base64::decode_canonical(&k.public)
+            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+            .ok_or_else(|| Error::Key("a public key is 32 bytes in base64".into()))?;
+        list.trust(&k.name, decoded);
     }
-    Ok(text.to_string())
+    for r in &trusted.revoked {
+        list.revoke(r);
+    }
+    Ok(list)
 }
 
-fn str_list(val: Option<&Value>) -> Vec<String> {
-    val.and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-        .unwrap_or_default()
+/// Builds a [`TrustPolicy`] from an optional official Ed25519 public key and an optional creator [`TrustList`].
+pub fn trust_policy_with_official_key(
+    official_pubkey: Option<&[u8; 32]>,
+    official_name: &str,
+    trusted: Option<&TrustList>,
+) -> TrustPolicy {
+    let mut official = TrustList::new();
+    if let Some(key) = official_pubkey {
+        official.trust(official_name, *key);
+    }
+    TrustPolicy::new(official, trusted.cloned().unwrap_or_default())
 }
 
-fn read_pnk_entry(archive: &Archive, entry: &Entry, budget: &mut usize) -> std::result::Result<Vec<u8>, String> {
-    if entry.flags & 1 != 0 {
-        return Err(format!("{}: encrypted entries are forbidden", entry.name));
-    }
-    if entry.method == 93 {
-        return Err(format!("{}: zstd compression (method 93) is not supported yet in this verifier", entry.name));
-    }
-    if !entry.readable() {
-        return Err(format!("{}: unsupported compression method {}", entry.name, entry.method));
-    }
-    let is_manifest_or_tsv = entry.name.ends_with(".toml") || entry.name.ends_with(".tsv");
-    let per_file_limit = if is_manifest_or_tsv { MAX_PNK_MANIFEST_BYTES } else { MAX_PNK_UNPACKED_BYTES };
-    if entry.size > per_file_limit as u64 {
-        return Err(format!("{}: unpacked size exceeds {} bytes limit", entry.name, per_file_limit));
-    }
-    let data = archive.read(entry, per_file_limit + 1).map_err(|e| format!("{}: {}", entry.name, e.0))?;
-    if data.len() > per_file_limit {
-        return Err(format!("{}: unpacked size exceeds {} bytes limit", entry.name, per_file_limit));
-    }
-    *budget = budget.saturating_add(data.len());
-    if *budget > MAX_PNK_UNPACKED_BYTES {
-        return Err(format!("archive unpacked total exceeds {MAX_PNK_UNPACKED_BYTES} bytes"));
-    }
-    Ok(data)
-}
-
-fn module_bucket(path: &str) -> Option<&str> {
-    if path == "compat.toml" {
-        return Some("compat");
-    }
-    let (top, _) = path.split_once('/')?;
-    match top {
-        "profile" | "shaders" | "seeds" | "display" | "presets" | "ux" | "content" | "mods" | "readers" => Some(top),
-        _ => None,
+fn trust_tier_str(tier: TrustTier) -> &'static str {
+    match tier {
+        TrustTier::Official => "official",
+        TrustTier::TrustedCreator => "trusted_creator",
+        TrustTier::LocalUnsigned => "local_unsigned",
     }
 }
 
-fn build_id_matches(declared: &str, dump_short: Option<&str>, dump_16: Option<&str>, dump_32: Option<&str>) -> bool {
-    let decl = declared.trim();
-    if decl.is_empty() {
-        return false;
+fn capability_gate_str(gate: CapabilityGate) -> &'static str {
+    match gate {
+        CapabilityGate::AutoAllowed => "auto_allowed",
+        CapabilityGate::NoticeRequired => "notice_required",
+        CapabilityGate::OptInOffByDefault => "opt_in_off_by_default",
+        CapabilityGate::NotRequested => "not_requested",
     }
-    for candidate in [dump_short, dump_16, dump_32].into_iter().flatten() {
-        if decl.eq_ignore_ascii_case(candidate) {
-            return true;
-        }
-        if candidate.len() >= 16
-            && decl.len() >= 16
-            && (candidate.to_ascii_uppercase().starts_with(&decl.to_ascii_uppercase())
-                || decl.to_ascii_uppercase().starts_with(&candidate.to_ascii_uppercase()))
-        {
-            return true;
-        }
-    }
-    false
 }
 
-/// Verifies a `.pnk` file on disk, optionally checking compatibility against a local dump folder.
-pub fn verify_kit_file(path: &Path, dump_dir: Option<&Path>, trust: Option<&TrustList>) -> Result<KitVerifyReport> {
-    let meta = std::fs::metadata(path).map_err(|e| crate::error::io_error(path, &e))?;
+fn engine_str(engine: GameEngine) -> &'static str {
+    match engine {
+        GameEngine::Nintendo => "nintendo",
+        GameEngine::Ue4 => "ue4",
+        GameEngine::Ue5 => "ue5",
+        GameEngine::Unity => "unity",
+        GameEngine::Custom => "custom",
+        GameEngine::Unknown => "unknown",
+    }
+}
+
+fn build_status_str(status: BuildStatus) -> &'static str {
+    match status {
+        BuildStatus::Verified => "verified",
+        BuildStatus::Supported => "supported",
+        BuildStatus::Experimental => "experimental",
+        BuildStatus::Untested => "untested",
+    }
+}
+
+fn shader_mode_str(mode: &ShaderResolutionMode) -> String {
+    match mode {
+        ShaderResolutionMode::Base => "base".to_string(),
+        ShaderResolutionMode::BasePlus(dir) => format!("base+{dir}"),
+        ShaderResolutionMode::Standalone(dir) => format!("standalone:{dir}"),
+    }
+}
+
+fn match_kind_str(kind: BuildMatchKind) -> &'static str {
+    match kind {
+        BuildMatchKind::Exact => "exact",
+        BuildMatchKind::Prefix => "prefix",
+        BuildMatchKind::UnlistedFallback => "unlisted_fallback",
+    }
+}
+
+fn compat_status_str(status: CompatStatus) -> &'static str {
+    match status {
+        CompatStatus::Perfect => "perfect",
+        CompatStatus::Playable => "playable",
+        CompatStatus::Ingame => "ingame",
+        CompatStatus::Menus => "menus",
+        CompatStatus::Boots => "boots",
+        CompatStatus::Broken => "broken",
+    }
+}
+
+fn compat_confidence_str(conf: CompatConfidence) -> &'static str {
+    match conf {
+        CompatConfidence::DeviceVerified => "device-verified",
+        CompatConfidence::CommunityTested => "community-tested",
+        CompatConfidence::Experimental => "experimental",
+    }
+}
+
+fn typed_op_kind(op: &TypedPatchOp) -> &'static str {
+    match op {
+        TypedPatchOp::Nop { .. } => "nop",
+        TypedPatchOp::RetConst { .. } => "ret_const",
+        TypedPatchOp::MovImm { .. } => "mov_imm",
+        TypedPatchOp::FmovConst { .. } => "fmov_const",
+        TypedPatchOp::BranchSkip { .. } => "branch_skip",
+        TypedPatchOp::FpsInterval { .. } => "fps_interval",
+        TypedPatchOp::FpsStep { .. } => "fps_step",
+        TypedPatchOp::AspectFloat { .. } => "aspect_float",
+        TypedPatchOp::DrsBound { .. } => "drs_bound",
+        TypedPatchOp::ObsAnchor { .. } => "obs_anchor",
+        TypedPatchOp::EngineRule { .. } => "engine_rule",
+    }
+}
+
+fn change_kind_str(kind: ChangeKind) -> &'static str {
+    match kind {
+        ChangeKind::Added => "added",
+        ChangeKind::Removed => "removed",
+        ChangeKind::Modified => "modified",
+    }
+}
+
+fn capabilities_map(caps: &Capabilities) -> BTreeMap<String, bool> {
+    let mut map = BTreeMap::new();
+    map.insert("anchors".to_string(), caps.anchors);
+    map.insert("content_recipes".to_string(), caps.content_recipes);
+    map.insert("custom_readers".to_string(), caps.custom_readers);
+    map.insert("native_screen_fill".to_string(), caps.native_screen_fill);
+    map.insert("raw_code_cuts".to_string(), caps.raw_code_cuts);
+    map.insert("runtime_tuning".to_string(), caps.runtime_tuning);
+    map.insert("typed_patches".to_string(), caps.typed_patches);
+    map
+}
+
+fn capability_gates_map(decision: &CapabilityDecision) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    map.insert("anchors".to_string(), capability_gate_str(decision.anchors).to_string());
+    map.insert("content_recipes".to_string(), capability_gate_str(decision.content_recipes).to_string());
+    map.insert("custom_readers".to_string(), capability_gate_str(decision.custom_readers).to_string());
+    map.insert("native_screen_fill".to_string(), capability_gate_str(decision.native_screen_fill).to_string());
+    map.insert("raw_code_cuts".to_string(), capability_gate_str(decision.raw_code_cuts).to_string());
+    map.insert("runtime_tuning".to_string(), capability_gate_str(decision.runtime_tuning).to_string());
+    map.insert("typed_patches".to_string(), capability_gate_str(decision.typed_patches).to_string());
+    map
+}
+
+fn read_checked_pnk_file(path: &Path) -> Result<Vec<u8>> {
+    let meta = std::fs::metadata(path).map_err(|e| io_error(path, &e))?;
     if meta.len() > MAX_PNK_ARCHIVE_BYTES {
         return Err(Error::Value(format!(
             "{} exceeds the {} byte maximum .pnk archive size",
@@ -293,332 +431,316 @@ pub fn verify_kit_file(path: &Path, dump_dir: Option<&Path>, trust: Option<&Trus
             MAX_PNK_ARCHIVE_BYTES
         )));
     }
-    let bytes = read(path)?;
-    verify_kit_bytes(&bytes, dump_dir, trust)
+    read(path)
 }
 
-/// Verifies `.pnk` bytes in memory, optionally checking compatibility against a local dump folder.
+/// Verifies a `.pnk` file on disk using an optional creator [`TrustList`] and optional local dump folder.
+pub fn verify_kit_file(path: &Path, dump_dir: Option<&Path>, trust: Option<&TrustList>) -> Result<KitVerifyReport> {
+    let policy = TrustPolicy::new(TrustList::new(), trust.cloned().unwrap_or_default());
+    verify_kit_file_with_policy(path, dump_dir, &policy)
+}
+
+/// Verifies a `.pnk` file on disk using a full 3-tier [`TrustPolicy`] and optional local dump folder.
+pub fn verify_kit_file_with_policy(
+    path: &Path,
+    dump_dir: Option<&Path>,
+    policy: &TrustPolicy,
+) -> Result<KitVerifyReport> {
+    let bytes = read_checked_pnk_file(path)?;
+    verify_kit_bytes_with_policy(&bytes, dump_dir, policy)
+}
+
+/// Verifies `.pnk` bytes in memory using an optional creator [`TrustList`] and optional local dump folder.
 pub fn verify_kit_bytes(data: &[u8], dump_dir: Option<&Path>, trust: Option<&TrustList>) -> Result<KitVerifyReport> {
-    let mut report = KitVerifyReport::default();
+    let policy = TrustPolicy::new(TrustList::new(), trust.cloned().unwrap_or_default());
+    verify_kit_bytes_with_policy(data, dump_dir, &policy)
+}
+
+/// Verifies `.pnk` bytes in memory using a full 3-tier [`TrustPolicy`] and optional local dump folder.
+pub fn verify_kit_bytes_with_policy(
+    data: &[u8],
+    dump_dir: Option<&Path>,
+    policy: &TrustPolicy,
+) -> Result<KitVerifyReport> {
+    let mut report = KitVerifyReport {
+        trust_tier: trust_tier_str(TrustTier::LocalUnsigned).to_string(),
+        ..KitVerifyReport::default()
+    };
     report.container.archive_bytes = data.len();
 
-    if (data.len() as u64) > MAX_PNK_ARCHIVE_BYTES {
-        report.errors.push(format!("archive size {} exceeds {MAX_PNK_ARCHIVE_BYTES} bytes", data.len()));
-        return Ok(report);
-    }
-
-    let archive = match Archive::open(data) {
-        Ok(a) => a,
+    let container = match open_container(data) {
+        Ok(c) => c,
         Err(e) => {
-            report.errors.push(format!("invalid ZIP archive: {}", e.0));
+            report.errors.push(e.to_string());
             return Ok(report);
         }
     };
 
-    let files: Vec<&Entry> = archive.entries.iter().filter(|e| !e.name.ends_with('/')).collect();
-    report.container.entry_count = files.len();
-    if files.len() > MAX_PNK_ENTRIES {
-        report.errors.push(format!("archive has {} entries (max {MAX_PNK_ENTRIES})", files.len()));
-        return Ok(report);
-    }
+    // Container opened cleanly through `pnk::open_container`, which already enforces offset-0 stored `kit.toml`,
+    // optional second stored `kit.sig`, size budgets, path rules, CRC-32, and duplicate checks.
+    report.container.entry_count = container.entries.len();
+    report.container.total_unpacked_bytes = container.entries.values().map(Vec::len).sum();
+    report.container.kit_toml_offset_zero = true;
+    report.container.kit_toml_stored = true;
+    report.container.has_signature = container.kit_sig().is_some();
+    report.container.signature_stored = container.kit_sig().is_some();
+    report.container.has_compat = container.compat_toml().is_some();
 
-    let mut seen = HashSet::new();
-    let mut budget = 0usize;
-    let mut contents: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-
-    for (idx, entry) in files.iter().enumerate() {
-        if !valid_pnk_path(&entry.name) {
-            report.errors.push(format!("invalid archive path {:?}", entry.name));
-            continue;
-        }
-        if !seen.insert(entry.name.as_str()) {
-            report.errors.push(format!("duplicate archive entry {:?}", entry.name));
-            continue;
-        }
-        if is_forbidden_pnk_entry(&entry.name) {
-            report.errors.push(format!("forbidden game file or key in archive: {:?}", entry.name));
-            continue;
-        }
-        if idx == 0 && entry.name == "kit.toml" {
-            report.container.kit_toml_offset_zero = entry.header_offset() == 0;
-            report.container.kit_toml_stored = entry.method == 0;
-        }
-        match read_pnk_entry(&archive, entry, &mut budget) {
-            Ok(bytes) => {
-                contents.insert(entry.name.clone(), bytes);
-            }
-            Err(e) => report.errors.push(e),
-        }
-    }
-    report.container.total_unpacked_bytes = budget;
-
-    if let Some(first) = files.first() {
-        if first.name != "kit.toml" {
-            report.errors.push(format!("kit.toml must be the first ZIP entry (found {:?} first)", first.name));
-        } else {
-            if first.header_offset() != 0 {
-                report.errors.push(format!(
-                    "kit.toml local header must be at offset 0 (found offset {})",
-                    first.header_offset()
-                ));
-            }
-            if first.method != 0 {
-                report
-                    .errors
-                    .push(format!("kit.toml must be stored uncompressed (method 0, found method {})", first.method));
-            }
-        }
-    } else {
-        report.errors.push("archive contains no files".to_string());
-        return Ok(report);
-    }
-
-    // Inspect kit.sig placement & signature status.
-    if let Some((sig_idx, sig_entry)) = files.iter().enumerate().find(|(_, e)| e.name == "kit.sig") {
-        report.container.has_signature = true;
-        report.container.signature_stored = sig_entry.method == 0;
+    if container.kit_sig().is_some() {
         report.signature.present = true;
-        report.signature.second_entry = sig_idx == 1;
-        report.signature.stored_uncompressed = sig_entry.method == 0;
-        if sig_idx != 1 {
-            report.warnings.push("kit.sig should be the second ZIP entry".to_string());
-        }
-        if sig_entry.method != 0 {
-            report.errors.push(format!("kit.sig must be stored uncompressed (method 0, found {})", sig_entry.method));
-        }
-        if let (Some(kit_bytes), Some(sig_bytes)) = (contents.get("kit.toml"), contents.get("kit.sig")) {
-            let trimmed = String::from_utf8_lossy(sig_bytes);
-            if trimmed.contains("# mncf-signature:") {
-                let mut combined = kit_bytes.clone();
-                if !combined.ends_with(b"\n") {
-                    combined.push(b'\n');
-                }
-                combined.extend_from_slice(sig_bytes);
-                let sig_res = signature::check(&combined, trust, &[]);
-                report.signature.status = sig_res.result;
-                report.signature.signers = sig_res.signers;
-                report.signature.key_ids = sig_res.key_ids;
-                if report.signature.status == "invalid" || report.signature.status == "revoked" {
-                    report.errors.push(format!("kit.sig verification failed ({})", report.signature.status));
-                }
-            } else {
-                report.signature.status = if sig_bytes.is_empty() {
-                    report.errors.push("kit.sig is empty".to_string());
-                    "invalid".to_string()
-                } else {
-                    "present".to_string()
-                };
-            }
-        }
-    } else {
-        report.signature.status = "unsigned".to_string();
+        report.signature.second_entry = true;
+        report.signature.stored_uncompressed = true;
     }
 
-    // Parse kit.toml.
-    let Some(kit_bytes) = contents.get("kit.toml") else {
-        if !report.errors.iter().any(|e| e.contains("kit.toml")) {
-            report.errors.push("missing kit.toml".to_string());
+    // Zero-game-data guardrail across every entry in the archive.
+    for path in container.entries.keys() {
+        if is_forbidden_pnk_entry(path) {
+            report.errors.push(format!("forbidden game file or key in archive: {path:?}"));
         }
-        return Ok(report);
-    };
+    }
 
-    let kit_table = match decode_utf8_lf(kit_bytes, "kit.toml")
-        .and_then(|s| mncf::toml::parse(&s).map_err(|e| format!("kit.toml TOML parse error: {}", e.0)))
-    {
-        Ok(t) => t,
+    // Parse and validate `kit.toml` through `pnk::parse_kit_manifest`.
+    let manifest = match parse_kit_manifest(container.kit_toml()) {
+        Ok(m) => m,
         Err(e) => {
-            report.errors.push(e);
+            report.errors.push(e.to_string());
             return Ok(report);
         }
     };
 
-    if kit_table.first_key() != Some("format") {
-        report.errors.push("kit.toml must have `format` as its first key".to_string());
-    }
-    report.identity.format = kit_table.get("format").and_then(Value::as_str).map(str::to_string);
-    if report.identity.format.as_deref() != Some("pnk/1") {
-        report.errors.push(format!("kit.toml format must be \"pnk/1\" (found {:?})", report.identity.format));
-    }
+    report.identity = KitIdentity {
+        format: Some("pnk/1".to_string()),
+        id: Some(manifest.id.clone()),
+        title_id: Some(manifest.title_id.to_uppercase()),
+        name: Some(manifest.name.clone()),
+        version: Some(manifest.version.clone()),
+        released: manifest.released.clone(),
+        authors: manifest.authors.clone(),
+        license: manifest.license.clone(),
+        source: manifest.source.clone(),
+        summary: manifest.summary.clone(),
+    };
+    report.abi = AbiInfo {
+        present: true,
+        core_api: Some(i64::from(manifest.abi.core_api)),
+        min_app: Some(manifest.abi.min_app.clone()),
+        profile_schema: Some(i64::from(manifest.abi.profile_schema)),
+        shader_chain: Some(i64::from(manifest.abi.shader_chain)),
+    };
+    report.game = GameInfo {
+        present: true,
+        program_id: Some(manifest.game.program_id.to_uppercase()),
+        engine: Some(engine_str(manifest.game.engine).to_string()),
+        category: manifest.game.category.clone(),
+        romfs_marker: manifest.game.romfs_marker.clone(),
+    };
+    report.capabilities_present = true;
+    report.capabilities = capabilities_map(&manifest.capabilities);
+    report.builds = manifest
+        .builds
+        .values()
+        .map(|b| BuildEntry {
+            version: b.version.clone(),
+            main: Some(b.main.clone()),
+            sdk: b.sdk.clone(),
+            status: Some(build_status_str(b.status).to_string()),
+            shaders: Some(shader_mode_str(&b.shaders)),
+            seeds: b.seeds.clone(),
+        })
+        .collect();
 
-    report.identity.id = kit_table.get("id").and_then(Value::as_str).map(str::to_string);
-    report.identity.title_id = kit_table.get("title_id").and_then(Value::as_str).map(str::to_uppercase);
-    report.identity.name = kit_table.get("name").and_then(Value::as_str).map(str::to_string);
-    report.identity.version = kit_table.get("version").and_then(Value::as_str).map(str::to_string);
-    report.identity.authors = str_list(kit_table.get("authors"));
-    report.identity.license = kit_table.get("license").and_then(Value::as_str).map(str::to_string);
-    report.identity.summary = kit_table.get("summary").and_then(Value::as_str).map(str::to_string);
-
-    if report.identity.title_id.is_none() {
-        report.errors.push("kit.toml is missing `title_id`".to_string());
-    }
-    if report.identity.name.is_none() {
-        report.errors.push("kit.toml is missing `name`".to_string());
-    }
-
-    // [abi]
-    if let Some(abi) = kit_table.get("abi").and_then(Value::as_table) {
-        report.abi.present = true;
-        report.abi.core_api = abi.get("core_api").and_then(Value::as_int).and_then(|v| i64::try_from(v).ok());
-        report.abi.min_app = abi.get("min_app").and_then(Value::as_str).map(str::to_string);
-        report.abi.profile_schema =
-            abi.get("profile_schema").and_then(Value::as_int).and_then(|v| i64::try_from(v).ok());
-        report.abi.shader_chain = abi.get("shader_chain").and_then(Value::as_int).and_then(|v| i64::try_from(v).ok());
-        if report.abi.core_api.is_none() {
-            report.errors.push("[abi] is missing integer `core_api`".to_string());
+    // 3-tier trust and `kit.sig` verification through `pnk::verify_kit_signature`.
+    let tier = match verify_kit_signature(container.kit_toml(), container.kit_sig(), &manifest.signers, policy) {
+        Ok(ver) => {
+            report.trust_tier = trust_tier_str(ver.tier).to_string();
+            report.signature.status = ver.signature.result;
+            report.signature.signers = ver.signature.signers;
+            report.signature.key_ids = ver.signature.key_ids;
+            ver.tier
         }
-    } else {
-        report.errors.push("kit.toml is missing required [abi] table".to_string());
-    }
+        Err(e) => {
+            report.signature.status = if e.code == "revoked" { "revoked".to_string() } else { "invalid".to_string() };
+            report.errors.push(e.to_string());
+            TrustTier::LocalUnsigned
+        }
+    };
+    let cap_decision = evaluate_capabilities(tier, &manifest.capabilities);
+    report.capability_gates = capability_gates_map(&cap_decision);
 
-    // [game]
-    if let Some(game) = kit_table.get("game").and_then(Value::as_table) {
-        report.game.present = true;
-        report.game.program_id = game.get("program_id").and_then(Value::as_str).map(str::to_uppercase);
-        report.game.engine = game.get("engine").and_then(Value::as_str).map(str::to_string);
-        report.game.category = game.get("category").and_then(Value::as_str).map(str::to_string);
-        report.game.romfs_marker = game.get("romfs_marker").and_then(Value::as_str).map(str::to_string);
-    } else {
-        report.errors.push("kit.toml is missing required [game] table".to_string());
-    }
-
-    // [capabilities]
-    if let Some(caps) = kit_table.get("capabilities").and_then(Value::as_table) {
-        report.capabilities_present = true;
-        for (k, v) in caps.iter() {
-            if let Some(b) = v.as_bool() {
-                report.capabilities.insert(k.to_string(), b);
-            } else {
-                report.errors.push(format!("[capabilities].{k} must be a boolean"));
+    // Module file counts and canonical SHA-256 verification via `pnk`.
+    let mut module_file_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for path in container.entries.keys() {
+        if path == "kit.toml" || path == "kit.sig" {
+            continue;
+        }
+        match module_for_path(path) {
+            Some(module) => {
+                *module_file_counts.entry(module.to_string()).or_insert(0) += 1;
             }
-        }
-    } else {
-        report.errors.push("kit.toml is missing required [capabilities] table".to_string());
-    }
-
-    // Check capability consistency against profile/patches.toml when present.
-    if let Some(patches_bytes) = contents.get("profile/patches.toml") {
-        if let Ok(patches_text) = decode_utf8_lf(patches_bytes, "profile/patches.toml") {
-            if let Ok(patches_doc) = mncf::toml::parse(&patches_text) {
-                let raw_allowed = report.capabilities.get("raw_code_cuts").copied().unwrap_or(false);
-                let has_raw_cuts = patches_doc.get("raw_cut").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
-                if has_raw_cuts && !raw_allowed {
-                    report.errors.push(
-                        "profile/patches.toml contains [[raw_cut]] but capabilities.raw_code_cuts is false".to_string(),
-                    );
-                }
+            None => {
+                report.errors.push(format!("path: {path:?} does not belong to a recognized .pnk module"));
             }
         }
     }
 
-    // [builds]
-    if let Some(builds) = kit_table.get("builds").and_then(Value::as_table) {
-        for (ver, val) in builds.iter() {
-            let Some(bt) = val.as_table() else {
-                report.errors.push(format!("[builds.{ver:?}] must be a table"));
-                continue;
-            };
-            report.builds.push(BuildEntry {
-                version: ver.to_string(),
-                main: bt.get("main").and_then(Value::as_str).map(str::to_string),
-                sdk: bt.get("sdk").and_then(Value::as_str).map(str::to_string),
-                status: bt.get("status").and_then(Value::as_str).map(str::to_string),
-                shaders: bt.get("shaders").and_then(Value::as_str).map(str::to_string),
-            });
+    let computed_digests = match container.module_digests() {
+        Ok(d) => d,
+        Err(e) => {
+            if !report.errors.iter().any(|existing| existing == &e.to_string()) {
+                report.errors.push(e.to_string());
+            }
+            BTreeMap::new()
         }
-    }
-
-    // Group archive contents by module and compute SHA-256 digests.
-    let mut by_module: BTreeMap<String, Vec<(&str, &[u8])>> = BTreeMap::new();
-    for (path, bytes) in &contents {
-        if let Some(bucket) = module_bucket(path) {
-            by_module.entry(bucket.to_string()).or_default().push((path.as_str(), bytes.as_slice()));
-        }
-    }
+    };
 
     let mut checked_modules = HashSet::new();
-    if let Some(modules) = kit_table.get("modules").and_then(Value::as_table) {
-        for (mod_name, val) in modules.iter() {
-            checked_modules.insert(mod_name.to_string());
-            let Some(mt) = val.as_table() else {
-                report.errors.push(format!("[modules].{mod_name} must be a table"));
-                continue;
-            };
-            let declared = mt.get("sha256").and_then(Value::as_str).map(str::to_string);
-            let impact = mt.get("impact").and_then(Value::as_str).map(str::to_string);
-            let entries = by_module.get(mod_name);
-            let file_count = entries.map_or(0, Vec::len);
-            let computed = entries.map(|list| compute_module_sha256(list.iter().copied()));
-            let status = match (&declared, &computed) {
-                (Some(d), Some(c)) if d.eq_ignore_ascii_case(c) => "ok".to_string(),
-                (Some(_), Some(_)) => {
-                    report.errors.push(format!("module {mod_name:?} SHA-256 mismatch"));
-                    "mismatch".to_string()
-                }
-                (Some(_), None) => {
-                    report.errors.push(format!("module {mod_name:?} declared in [modules] has no files in archive"));
-                    "missing".to_string()
-                }
-                (None, _) => {
-                    report.errors.push(format!("[modules].{mod_name} is missing sha256"));
-                    "missing".to_string()
-                }
-            };
-            report.modules.push(ModuleCheck {
-                name: mod_name.to_string(),
-                declared_sha256: declared,
-                computed_sha256: computed,
-                impact,
-                file_count,
-                status,
-            });
-        }
-    } else {
-        report.errors.push("kit.toml is missing required [modules] table".to_string());
+    for (mod_name, declared) in &manifest.modules {
+        checked_modules.insert(mod_name.clone());
+        let file_count = module_file_counts.get(mod_name).copied().unwrap_or(0);
+        let computed = computed_digests.get(mod_name).cloned();
+        let status = match &computed {
+            Some(c) if c == &declared.sha256 => "ok".to_string(),
+            Some(c) => {
+                report.errors.push(format!(
+                    "digest: module {mod_name:?} SHA-256 mismatch (expected {}, got {c})",
+                    declared.sha256
+                ));
+                "mismatch".to_string()
+            }
+            None => {
+                report.errors.push(format!(
+                    "digest: module {mod_name:?} is declared in [modules] but has no files in the archive"
+                ));
+                "missing".to_string()
+            }
+        };
+        report.modules.push(ModuleCheck {
+            name: mod_name.clone(),
+            declared_sha256: Some(declared.sha256.clone()),
+            computed_sha256: computed,
+            impact: Some(declared.impact.as_str().to_string()),
+            file_count,
+            status,
+        });
     }
-
-    for (mod_name, entries) in &by_module {
+    for (mod_name, computed) in &computed_digests {
         if !checked_modules.contains(mod_name) {
-            let computed = compute_module_sha256(entries.iter().copied());
-            report.warnings.push(format!("module {mod_name:?} has files in archive but no [modules] entry"));
+            let file_count = module_file_counts.get(mod_name).copied().unwrap_or(0);
+            report.errors.push(format!(
+                "digest: archive contains files for module {mod_name:?} which is missing from [modules]"
+            ));
             report.modules.push(ModuleCheck {
                 name: mod_name.clone(),
                 declared_sha256: None,
-                computed_sha256: Some(computed),
+                computed_sha256: Some(computed.clone()),
                 impact: None,
-                file_count: entries.len(),
+                file_count,
                 status: "undeclared".to_string(),
             });
         }
     }
 
-    // Inspect compat.toml if present.
-    if let Some(compat_bytes) = contents.get("compat.toml") {
-        report.container.has_compat = true;
+    // Module-level capability enforcement matching `pnk::load`.
+    if !manifest.capabilities.content_recipes && container.entries.keys().any(|k| k.starts_with("content/")) {
+        report.errors.push("capability: archive contains content/ but capabilities.content_recipes is false".into());
+    }
+    if !manifest.capabilities.native_screen_fill && container.entries.keys().any(|k| k.starts_with("display/")) {
+        report.errors.push("capability: archive contains display/ but capabilities.native_screen_fill is false".into());
+    }
+    if !manifest.capabilities.custom_readers && container.entries.keys().any(|k| k.starts_with("readers/")) {
+        report.errors.push("capability: archive contains readers/ but capabilities.custom_readers is false".into());
+    }
+
+    // Validate `compat.toml` via `pnk::parse_compat_report`.
+    if let Some(compat_bytes) = container.compat_toml() {
         report.compat.present = true;
-        match decode_utf8_lf(compat_bytes, "compat.toml")
-            .and_then(|s| mncf::toml::parse(&s).map_err(|e| format!("compat.toml TOML parse error: {}", e.0)))
-        {
-            Ok(doc) => {
-                report.compat.format = doc.get("format").and_then(Value::as_str).map(str::to_string);
-                if report.compat.format.as_deref() != Some("pnk-compat/1") {
-                    report
-                        .warnings
-                        .push(format!("compat.toml format is {:?}, expected \"pnk-compat/1\"", report.compat.format));
+        match parse_compat_report(compat_bytes) {
+            Ok(compat) => {
+                report.compat.format = Some("pnk-compat/1".to_string());
+                report.compat.status = Some(compat_status_str(compat.overall.status).to_string());
+                report.compat.confidence = Some(compat_confidence_str(compat.overall.confidence).to_string());
+                report.compat.tested_versions = compat.overall.tested_versions;
+                report.compat.recommended_version = compat.overall.recommended_version;
+                report.compat.summary = compat.overall.summary;
+                report.compat.device_report_count = compat.device_reports.len();
+                report.compat.known_issue_count = compat.known_issues.len();
+                let mut features = BTreeMap::new();
+                if let Some(v) = compat.features.native_screen_fill {
+                    features.insert("native_screen_fill".to_string(), v);
                 }
-                if let Some(overall) = doc.get("overall").and_then(Value::as_table) {
-                    report.compat.status = overall.get("status").and_then(Value::as_str).map(str::to_string);
-                    report.compat.confidence = overall.get("confidence").and_then(Value::as_str).map(str::to_string);
-                    report.compat.tested_versions = str_list(overall.get("tested_versions"));
-                    report.compat.recommended_version =
-                        overall.get("recommended_version").and_then(Value::as_str).map(str::to_string);
-                    report.compat.summary = overall.get("summary").and_then(Value::as_str).map(str::to_string);
+                if let Some(v) = compat.features.fps_60 {
+                    features.insert("fps_60".to_string(), v);
                 }
+                if let Some(v) = compat.features.audio {
+                    features.insert("audio".to_string(), v);
+                }
+                if let Some(v) = compat.features.saves {
+                    features.insert("saves".to_string(), v);
+                }
+                if let Some(v) = compat.features.dual_screen_companion {
+                    features.insert("dual_screen_companion".to_string(), v);
+                }
+                if let Some(v) = compat.features.online_local {
+                    features.insert("online_local".to_string(), v);
+                }
+                report.compat.features = features;
             }
-            Err(e) => report.errors.push(e),
+            Err(e) => report.errors.push(e.to_string()),
         }
     }
 
-    // Optional dump comparison.
+    // Validate `profile/patches.toml` (`patch-ops/1`) via `pnk::parse_patches_with_capabilities`.
+    if let Some(patches_bytes) = container.get("profile/patches.toml") {
+        report.patches.present = true;
+        match parse_patches_with_capabilities(patches_bytes, &manifest.capabilities) {
+            Ok(pm) => {
+                report.patches.typed_op_count = pm.ops.len();
+                report.patches.raw_cut_count = pm.raw_cuts.len();
+                for op in &pm.ops {
+                    *report.patches.op_kinds.entry(typed_op_kind(&op.op).to_string()).or_insert(0) += 1;
+                }
+            }
+            Err(e) => report.errors.push(e.to_string()),
+        }
+    }
+
+    // Validate `profile/anchors.toml` (`pnk-anchors/1`).
+    if let Some(anchors_bytes) = container.get("profile/anchors.toml") {
+        match parse_anchors_with_capabilities(anchors_bytes, &manifest.capabilities) {
+            Ok(am) => report.patches.anchor_count = am.anchors.len(),
+            Err(e) => report.errors.push(e.to_string()),
+        }
+    }
+
+    // Validate `display/screen.toml` (`pnk-display/1`).
+    if let Some(screen_bytes) = container.get("display/screen.toml") {
+        match parse_screen_config(screen_bytes) {
+            Ok(_) => report.patches.has_screen_config = true,
+            Err(e) => report.errors.push(e.to_string()),
+        }
+    }
+
+    // Validate `content/*.toml` (`mistel-content-patch/1`).
+    for (path, bytes) in &container.entries {
+        if path.starts_with("content/") && path.ends_with(".toml") {
+            match parse_content_recipe(path, bytes) {
+                Ok(recipe) => {
+                    report.patches.content_recipe_count += 1;
+                    report.patches.content_patch_count += recipe.patches.len();
+                }
+                Err(e) => report.errors.push(e.to_string()),
+            }
+        }
+    }
+
+    // End-to-end confirmation through `pnk::load` so Mistel never accepts an archive `pnk` rejects.
+    if report.errors.is_empty() {
+        if let Err(e) = pnk::load(data, policy) {
+            report.errors.push(e.to_string());
+        }
+    }
+
+    // Optional local dump comparison and multi-version build resolution via `pnk::resolve_build_in`.
     if let Some(dump_path) = dump_dir {
         let dump = inspect_dump(dump_path)?;
         let expected_tid = report.identity.title_id.as_deref().or(report.game.program_id.as_deref());
@@ -632,27 +754,33 @@ pub fn verify_kit_bytes(data: &[u8], dump_dir: Option<&Path>, trust: Option<&Tru
             }
             _ => None,
         };
-        let matched_build_version = report
-            .builds
-            .iter()
-            .find(|b| {
-                b.main.as_deref().is_some_and(|m| {
-                    build_id_matches(
-                        m,
-                        dump.main_build_id_short.as_deref(),
-                        dump.main_build_id_16.as_deref(),
-                        dump.main_build_id_32.as_deref(),
-                    )
-                })
-            })
-            .map(|b| b.version.clone());
-        if matched_build_version.is_none() && !report.builds.is_empty() {
-            report.warnings.push("dump main build ID does not match any entry in [builds]".to_string());
+
+        let dump_build_id =
+            dump.main_build_id_16.clone().or_else(|| dump.main_build_id_32.clone()).or(dump.main_build_id_short);
+
+        let mut matched_build_version = None;
+        if let Some(ref bid) = dump_build_id {
+            let resolved = resolve_build_in(&manifest, &container.entries, bid);
+            matched_build_version = resolved.version.clone();
+            if resolved.match_kind == BuildMatchKind::UnlistedFallback && !manifest.builds.is_empty() {
+                report.warnings.push("dump main build ID does not match any entry in [builds]".to_string());
+            }
+            let shader_files = resolved.shader_plan.all_files().into_iter().map(str::to_string).collect();
+            report.build_resolution = Some(BuildResolutionReport {
+                version: resolved.version,
+                build_id: resolved.build_id,
+                status: build_status_str(resolved.status).to_string(),
+                match_kind: match_kind_str(resolved.match_kind).to_string(),
+                shader_mode: shader_mode_str(&resolved.shader_mode),
+                shader_files,
+                seeds_index: resolved.seeds_index,
+            });
+        } else if !manifest.builds.is_empty() {
+            report.warnings.push("dump has no readable main NSO build ID to match against [builds]".to_string());
         }
-        let romfs_marker_found = report.game.romfs_marker.as_deref().map(|marker| {
-            let p = dump_path.join("romfs").join(marker);
-            p.exists()
-        });
+
+        let romfs_marker_found =
+            report.game.romfs_marker.as_deref().map(|marker| dump_path.join("romfs").join(marker).exists());
         if romfs_marker_found == Some(false) {
             report.warnings.push(format!(
                 "expected romfs marker {:?} was not found in dump",
@@ -664,7 +792,7 @@ pub fn verify_kit_bytes(data: &[u8], dump_dir: Option<&Path>, trust: Option<&Tru
             dump_path: dump_path.display().to_string(),
             dump_title_id: dump.title_id,
             title_id_matches,
-            dump_main_build_id: dump.main_build_id_16.or(dump.main_build_id_short),
+            dump_main_build_id: dump_build_id,
             matched_build_version,
             romfs_marker_found,
         });
@@ -674,14 +802,79 @@ pub fn verify_kit_bytes(data: &[u8], dump_dir: Option<&Path>, trust: Option<&Tru
     Ok(report)
 }
 
+/// Computes the granular update impact and module delta between two `.pnk` archives on disk.
+pub fn diff_kits(old_path: &Path, new_path: &Path) -> Result<KitDiffReport> {
+    let old_bytes = read_checked_pnk_file(old_path)?;
+    let new_bytes = read_checked_pnk_file(new_path)?;
+    diff_kit_bytes(&old_bytes, &new_bytes)
+}
+
+/// Computes the granular update impact and module delta between two `.pnk` archives in memory.
+pub fn diff_kit_bytes(old_data: &[u8], new_data: &[u8]) -> Result<KitDiffReport> {
+    let policy = TrustPolicy::default();
+    let old_kit = pnk::load(old_data, &policy)?;
+    let new_kit = pnk::load(new_data, &policy)?;
+
+    for (label, kit) in [("old", &old_kit), ("new", &new_kit)] {
+        for path in kit.container.entries.keys() {
+            if is_forbidden_pnk_entry(path) {
+                return Err(Error::Value(format!("{label} archive contains forbidden game file or key: {path:?}")));
+            }
+        }
+    }
+
+    let diff = pnk::diff_kits(&old_kit.manifest, &new_kit.manifest);
+    let impact = pnk::diff_impact(&old_kit.manifest, &new_kit.manifest);
+    debug_assert_eq!(diff.impact, impact);
+
+    let mut changes = Vec::with_capacity(diff.changes.len());
+    let mut added_modules = Vec::new();
+    let mut removed_modules = Vec::new();
+    let mut modified_modules = Vec::new();
+
+    for ch in &diff.changes {
+        match ch.kind {
+            ChangeKind::Added => added_modules.push(ch.module.clone()),
+            ChangeKind::Removed => removed_modules.push(ch.module.clone()),
+            ChangeKind::Modified => modified_modules.push(ch.module.clone()),
+        }
+        changes.push(KitDiffChange {
+            module: ch.module.clone(),
+            kind: change_kind_str(ch.kind).to_string(),
+            impact: ch.impact.as_str().to_string(),
+            old_sha256: old_kit.manifest.modules.get(&ch.module).map(|m| m.sha256.clone()),
+            new_sha256: new_kit.manifest.modules.get(&ch.module).map(|m| m.sha256.clone()),
+        });
+    }
+
+    Ok(KitDiffReport {
+        old_id: old_kit.manifest.id.clone(),
+        new_id: new_kit.manifest.id.clone(),
+        old_title_id: old_kit.manifest.title_id.to_uppercase(),
+        new_title_id: new_kit.manifest.title_id.to_uppercase(),
+        same_game: old_kit.manifest.title_id.eq_ignore_ascii_case(&new_kit.manifest.title_id),
+        old_version: old_kit.manifest.version.clone(),
+        new_version: new_kit.manifest.version.clone(),
+        version_changed: old_kit.manifest.version != new_kit.manifest.version,
+        metadata_changed: diff.metadata_changed,
+        impact: impact.as_str().to_string(),
+        changes,
+        added_modules,
+        removed_modules,
+        modified_modules,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mncf::signature::public_key;
     use mncf::zip::write_stored;
+    use pnk::sign_kit_toml;
 
-    fn sample_pnk(tamper_profile: bool) -> Vec<u8> {
+    fn sample_pnk(tamper_profile: bool, seed: Option<&[u8; 32]>) -> Vec<u8> {
         let profile_game = b"title\t0100000000ABC000\nengine\tue4\n";
-        let profile_patches = b"format = \"patch-ops/1\"\n";
+        let profile_patches = b"format = \"patch-ops/1\"\n\n[[op]]\nid = \"nop-test\"\nop = \"nop\"\nsite = 0x100\nexpect = \"1F 20 03 D5\"\ncount = 1\n";
         let compat_toml = b"format = \"pnk-compat/1\"\n\n[overall]\nstatus = \"playable\"\nconfidence = \"device-verified\"\ntested_versions = [\"1.0.2\"]\nrecommended_version = \"1.0.2\"\nsummary = \"Runs cleanly in test.\"\n";
 
         let profile_sha = compute_module_sha256([
@@ -722,19 +915,23 @@ mod tests {
         let actual_game: &[u8] =
             if tamper_profile { b"title\t0100000000ABC000\nengine\ttampered\n" } else { profile_game };
 
-        write_stored(&[
-            ("kit.toml", kit_toml.as_bytes()),
-            ("compat.toml", compat_toml),
-            ("profile/game.tsv", actual_game),
-            ("profile/patches.toml", profile_patches),
-        ])
+        let sig_bytes = seed.map(|s| sign_kit_toml(s, kit_toml.as_bytes()));
+        let mut entries: Vec<(&str, &[u8])> = vec![("kit.toml", kit_toml.as_bytes())];
+        if let Some(ref sig) = sig_bytes {
+            entries.push(("kit.sig", sig.as_slice()));
+        }
+        entries.push(("compat.toml", compat_toml));
+        entries.push(("profile/game.tsv", actual_game));
+        entries.push(("profile/patches.toml", profile_patches));
+        write_stored(&entries)
     }
 
     #[test]
     fn verifies_valid_pnk_and_detects_tampering() {
-        let valid = sample_pnk(false);
+        let valid = sample_pnk(false, None);
         let report = verify_kit_bytes(&valid, None, None).unwrap();
         assert!(report.ok, "errors: {:?}", report.errors);
+        assert_eq!(report.trust_tier, "local_unsigned");
         assert!(report.container.kit_toml_offset_zero);
         assert!(report.container.kit_toml_stored);
         assert_eq!(report.identity.title_id.as_deref(), Some("0100000000ABC000"));
@@ -742,13 +939,48 @@ mod tests {
         assert_eq!(report.game.engine.as_deref(), Some("ue4"));
         assert_eq!(report.capabilities.get("typed_patches"), Some(&true));
         assert_eq!(report.capabilities.get("raw_code_cuts"), Some(&false));
+        assert_eq!(report.capability_gates.get("typed_patches").map(String::as_str), Some("notice_required"));
         assert_eq!(report.compat.status.as_deref(), Some("playable"));
+        assert_eq!(report.patches.typed_op_count, 1);
+        assert_eq!(report.patches.raw_cut_count, 0);
+        assert_eq!(report.patches.op_kinds.get("nop"), Some(&1));
         assert!(report.modules.iter().all(|m| m.status == "ok"));
 
-        let tampered = sample_pnk(true);
+        let tampered = sample_pnk(true, None);
         let bad = verify_kit_bytes(&tampered, None, None).unwrap();
         assert!(!bad.ok);
         assert!(bad.errors.iter().any(|e| e.contains("SHA-256 mismatch")));
+    }
+
+    #[test]
+    fn evaluates_three_tier_trust_policy() {
+        let seed = [0x42u8; 32];
+        let pubkey = public_key(&seed);
+        let signed = sample_pnk(false, Some(&seed));
+
+        // Official tier
+        let official_policy = trust_policy_with_official_key(Some(&pubkey), "Peanuts Official", None);
+        let r_official = verify_kit_bytes_with_policy(&signed, None, &official_policy).unwrap();
+        assert!(r_official.ok, "errors: {:?}", r_official.errors);
+        assert_eq!(r_official.trust_tier, "official");
+        assert_eq!(r_official.signature.status, "verified");
+        assert_eq!(r_official.signature.signers, vec!["Peanuts Official"]);
+        assert_eq!(r_official.capability_gates.get("typed_patches").map(String::as_str), Some("auto_allowed"));
+
+        // Trusted creator tier
+        let mut trusted = TrustList::new();
+        trusted.trust("Community Author", pubkey);
+        let r_trusted = verify_kit_bytes(&signed, None, Some(&trusted)).unwrap();
+        assert!(r_trusted.ok);
+        assert_eq!(r_trusted.trust_tier, "trusted_creator");
+        assert_eq!(r_trusted.signature.status, "verified");
+        assert_eq!(r_trusted.signature.signers, vec!["Community Author"]);
+
+        // Unknown signer -> local_unsigned
+        let r_unknown = verify_kit_bytes(&signed, None, None).unwrap();
+        assert!(r_unknown.ok);
+        assert_eq!(r_unknown.trust_tier, "local_unsigned");
+        assert_eq!(r_unknown.signature.status, "unknown-key");
     }
 
     #[test]
@@ -761,10 +993,14 @@ mod tests {
         assert!(!r.ok);
         assert!(r.errors.iter().any(|e| e.contains("first ZIP entry")));
 
-        let with_keys = write_stored(&[
-            ("kit.toml", b"format = \"pnk/1\"\ntitle_id = \"0100000000ABC000\"\nname = \"X\"\n"),
-            ("profile/prod.keys", b"secret"),
-        ]);
+        let profile_sha = compute_module_sha256([("profile/prod.keys", b"secret".as_slice())]);
+        let kit = format!(
+            "format = \"pnk/1\"\nid = \"peanuts/0100000000abc000\"\ntitle_id = \"0100000000ABC000\"\n\
+             name = \"X\"\nversion = \"1.0.0\"\n[abi]\ncore_api = 2\nmin_app = \"0.3.0\"\n\
+             profile_schema = 7\nshader_chain = 1\n[game]\nprogram_id = \"0100000000ABC000\"\nengine = \"ue4\"\n\
+             [capabilities]\nruntime_tuning = true\n[modules]\nprofile = {{ sha256 = \"{profile_sha}\", impact = \"code\" }}\n"
+        );
+        let with_keys = write_stored(&[("kit.toml", kit.as_bytes()), ("profile/prod.keys", b"secret")]);
         let r2 = verify_kit_bytes(&with_keys, None, None).unwrap();
         assert!(!r2.ok);
         assert!(r2.errors.iter().any(|e| e.contains("forbidden")));

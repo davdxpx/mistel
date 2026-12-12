@@ -2507,6 +2507,7 @@ dependencies = [
  "keyring",
  "miniz_oxide 0.8.9",
  "mncf",
+ "pnk",
  "proptest",
  "serde",
  "serde_json",
@@ -3201,6 +3202,16 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "pnk"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "miniz_oxide 0.8.9",
+ "mncf",
+ "sha2 0.10.9",
 ]
 
 [[package]]

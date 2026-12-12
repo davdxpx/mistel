@@ -10,6 +10,8 @@ use serde::Serialize;
 pub enum Error {
     /// A file that cannot be used at all: the spec's code and message.
     Mncf(mncf::MncfError),
+    /// A `.pnk` kit archive or manifest that failed format validation.
+    Pnk(pnk::PnkError),
     /// A key file, a signature or a pack that cannot be made.
     Key(String),
     /// A new version that cannot be made.
@@ -34,6 +36,7 @@ impl Error {
     pub fn kind(&self) -> &'static str {
         match self {
             Error::Mncf(_) => "mncf",
+            Error::Pnk(_) => "pnk",
             Error::Key(_) => "key",
             Error::Release(_) => "release",
             Error::Port(_) => "port",
@@ -50,6 +53,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Mncf(e) => write!(f, "{}", e),
+            Error::Pnk(e) => write!(f, "{}", e),
             Error::Key(m)
             | Error::Release(m)
             | Error::Port(m)
@@ -67,6 +71,12 @@ impl std::error::Error for Error {}
 impl From<mncf::MncfError> for Error {
     fn from(e: mncf::MncfError) -> Error {
         Error::Mncf(e)
+    }
+}
+
+impl From<pnk::PnkError> for Error {
+    fn from(e: pnk::PnkError) -> Error {
+        Error::Pnk(e)
     }
 }
 
@@ -134,7 +144,12 @@ impl Serialize for Error {
         use serde::ser::SerializeStruct;
         let mut st = s.serialize_struct("Error", 3)?;
         st.serialize_field("kind", self.kind())?;
-        st.serialize_field("code", &if let Error::Mncf(e) = self { Some(e.code.as_str()) } else { None })?;
+        let code = match self {
+            Error::Mncf(e) => Some(e.code.as_str()),
+            Error::Pnk(e) => Some(e.code.as_str()),
+            _ => None,
+        };
+        st.serialize_field("code", &code)?;
         st.serialize_field("message", &self.to_string())?;
         st.end()
     }

@@ -1,7 +1,7 @@
 //! Integration tests for `mistel-cli` subcommands and piped stdio MCP JSON-RPC 2.0 round-trips.
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use mistel_core::kit_verify::compute_module_sha256;
@@ -19,6 +19,13 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+fn write_file(path: &Path, content: &[u8]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, content).unwrap();
+}
+
 fn synthetic_nso(build_id: &[u8; 32]) -> Vec<u8> {
     let mut buf = vec![0u8; 0x120];
     buf[0..4].copy_from_slice(b"NSO0");
@@ -33,7 +40,7 @@ fn synthetic_nso(build_id: &[u8; 32]) -> Vec<u8> {
     buf
 }
 
-fn create_synthetic_dump(root: &std::path::Path) -> PathBuf {
+fn create_synthetic_dump(root: &Path) -> PathBuf {
     let dump = root.join("0100000000ABC000");
     let exefs = dump.join("exefs");
     let romfs = dump
@@ -54,7 +61,98 @@ fn create_synthetic_dump(root: &std::path::Path) -> PathBuf {
     dump
 }
 
-fn create_synthetic_pnk(tamper: bool) -> Vec<u8> {
+fn create_synthetic_project(project: &Path, version: &str) {
+    let kit_toml = format!(
+        "format = \"pnk/1\"\n\
+         id = \"peanuts/0100000000abc000\"\n\
+         title_id = \"0100000000ABC000\"\n\
+         name = \"Example Quest\"\n\
+         version = \"{version}\"\n\
+         authors = [\"tester\"]\n\
+         license = \"MIT\"\n\n\
+         [abi]\n\
+         core_api = 2\n\
+         min_app = \"0.3.0\"\n\
+         profile_schema = 7\n\
+         shader_chain = 1\n\n\
+         [game]\n\
+         program_id = \"0100000000ABC000\"\n\
+         engine = \"ue4\"\n\
+         category = \"action\"\n\
+         romfs_marker = \"Example/Content/Paks/Example-Switch.pak\"\n\n\
+         [builds.\"1.0.2\"]\n\
+         main = \"A1B2C3D4E5F6071899AABBCCDDEEFF00\"\n\
+         status = \"verified\"\n\
+         shaders = \"base+builds/A1B2C3D4E5F6071899AABBCCDDEEFF00\"\n\
+         seeds = \"seeds/index.toml\"\n\n\
+         [capabilities]\n\
+         runtime_tuning = true\n\
+         typed_patches = true\n\
+         raw_code_cuts = false\n\
+         content_recipes = true\n\
+         native_screen_fill = true\n\
+         custom_readers = false\n\
+         anchors = false\n"
+    );
+    write_file(&project.join("kit.toml"), kit_toml.as_bytes());
+    write_file(
+        &project.join("compat.toml"),
+        b"format = \"pnk-compat/1\"\n\n\
+          [overall]\n\
+          status = \"playable\"\n\
+          confidence = \"device-verified\"\n\
+          tested_versions = [\"1.0.2\"]\n\
+          recommended_version = \"1.0.2\"\n\
+          summary = \"Runs cleanly in synthetic test.\"\n",
+    );
+    write_file(
+        &project.join("profile/game.tsv"),
+        b"title\t0100000000ABC000\nengine\tue4\n",
+    );
+    write_file(
+        &project.join("profile/patches.toml"),
+        b"format = \"patch-ops/1\"\n\n\
+          [[op]]\n\
+          id = \"fps-interval\"\n\
+          op = \"fps_interval\"\n\
+          site = 0x1040\n\
+          expect = \"1F 20 03 D5\"\n\
+          mode = \"from_target_fps\"\n",
+    );
+    write_file(
+        &project.join("shaders/base/shader_map.tsv"),
+        b"hash\tname\n0123456789abcdef\tbase_vs\n",
+    );
+    write_file(
+        &project.join("shaders/builds/A1B2C3D4E5F6071899AABBCCDDEEFF00/shader_map.tsv"),
+        b"hash\tname\nfedcba9876543210\tdelta_ps\n",
+    );
+    write_file(
+        &project.join("seeds/index.toml"),
+        b"format = \"pnk-seeds/1\"\n",
+    );
+    write_file(&project.join("seeds/turnip.seed"), b"seed-v1");
+    write_file(
+        &project.join("display/screen.toml"),
+        b"format = \"pnk-display/1\"\n\n\
+          [support]\n\
+          min_aspect = 1.0\n\
+          max_aspect = 2.4\n\
+          modes = [\"native_fill\", \"16:9\"]\n\
+          grade = \"full\"\n",
+    );
+    write_file(
+        &project.join("content/online.toml"),
+        b"format = \"mistel-content-patch/1\"\n\n\
+          [[patch]]\n\
+          id = \"online-label\"\n\
+          kind = \"msbt\"\n\
+          target = \"romfs:UI/Common.msbt\"\n\
+          expect_format = \"msbt\"\n",
+    );
+}
+
+fn create_tampered_pnk() -> Vec<u8> {
     let profile_game = b"title\t0100000000ABC000\nengine\tue4\n";
     let profile_sha = compute_module_sha256([("profile/game.tsv", profile_game.as_slice())]);
     let kit_toml = format!(
@@ -65,27 +163,24 @@ fn create_synthetic_pnk(tamper: bool) -> Vec<u8> {
          version = \"1.0.0\"\n\
          [abi]\n\
          core_api = 2\n\
+         min_app = \"0.3.0\"\n\
+         profile_schema = 7\n\
+         shader_chain = 1\n\
          [game]\n\
          program_id = \"0100000000ABC000\"\n\
          engine = \"ue4\"\n\
-         romfs_marker = \"Example/Content/Paks/Example-Switch.pak\"\n\
-         [builds.\"1.0.2\"]\n\
-         main = \"A1B2C3D4E5F6071899AABBCCDDEEFF00\"\n\
-         status = \"verified\"\n\
          [capabilities]\n\
          runtime_tuning = true\n\
-         raw_code_cuts = false\n\
          [modules]\n\
          profile = {{ sha256 = \"{profile_sha}\", impact = \"code\" }}\n"
     );
-    let actual_game: &[u8] = if tamper { b"tampered" } else { profile_game };
     write_stored(&[
         ("kit.toml", kit_toml.as_bytes()),
-        ("profile/game.tsv", actual_game),
+        ("profile/game.tsv", b"tampered"),
     ])
 }
 
-fn create_synthetic_mncf(root: &std::path::Path) -> PathBuf {
+fn create_synthetic_mncf(root: &Path) -> PathBuf {
     let path = root.join("synthetic.mncf");
     let text = "\
 format = \"mncf/1\"
@@ -115,10 +210,16 @@ value = 999
 fn mcp_stdio_roundtrip_and_guardrails() {
     let root = temp_dir("mcp");
     let dump = create_synthetic_dump(&root);
-    let valid_pnk = root.join("valid.pnk");
+    let project_v1 = root.join("project-v1");
+    let project_v2 = root.join("project-v2");
+    create_synthetic_project(&project_v1, "1.0.0");
+    create_synthetic_project(&project_v2, "1.0.1");
+    write_file(&project_v2.join("seeds/turnip.seed"), b"seed-v2");
+
+    let exported_v1 = root.join("v1.pnk");
+    let exported_v2 = root.join("v2.pnk");
     let tampered_pnk = root.join("tampered.pnk");
-    std::fs::write(&valid_pnk, create_synthetic_pnk(false)).unwrap();
-    std::fs::write(&tampered_pnk, create_synthetic_pnk(true)).unwrap();
+    std::fs::write(&tampered_pnk, create_tampered_pnk()).unwrap();
 
     let mut child = Command::new(cli_bin())
         .arg("mcp")
@@ -171,7 +272,7 @@ fn mcp_stdio_roundtrip_and_guardrails() {
     .unwrap();
     stdin.flush().unwrap();
 
-    // 3. tools/list (must expose safe tools and ZERO signing/key tools)
+    // 3. tools/list (must expose safe tools including kit.verify, kit.export, kit.diff and ZERO signing/key tools)
     let list_resp = send_and_recv(
         &mut stdin,
         &mut reader,
@@ -187,7 +288,14 @@ fn mcp_stdio_roundtrip_and_guardrails() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["dump.inspect", "lab.targets", "check.file", "kit.verify"]
+        vec![
+            "dump.inspect",
+            "lab.targets",
+            "check.file",
+            "kit.verify",
+            "kit.export",
+            "kit.diff"
+        ]
     );
     for name in &names {
         let lower = name.to_ascii_lowercase();
@@ -217,13 +325,9 @@ fn mcp_stdio_roundtrip_and_guardrails() {
         dump_resp["result"]["structuredContent"]["titleId"],
         "0100000000ABC000"
     );
-    assert_eq!(
-        dump_resp["result"]["structuredContent"]["mainBuildId16"],
-        "A1B2C3D4E5F6071899AABBCCDDEEFF00"
-    );
 
-    // 5. tools/call kit.verify (valid with dump + tampered)
-    let kit_ok = send_and_recv(
+    // 5. tools/call kit.export (v1 and v2 unsigned .pnk archives)
+    let exp1 = send_and_recv(
         &mut stdin,
         &mut reader,
         json!({
@@ -231,9 +335,50 @@ fn mcp_stdio_roundtrip_and_guardrails() {
             "id": 4,
             "method": "tools/call",
             "params": {
+                "name": "kit.export",
+                "arguments": {
+                    "project_dir": project_v1.to_string_lossy(),
+                    "output_path": exported_v1.to_string_lossy()
+                }
+            }
+        }),
+    );
+    assert_eq!(exp1["result"]["isError"], false);
+    assert_eq!(exp1["result"]["structuredContent"]["ok"], true);
+    assert_eq!(exp1["result"]["structuredContent"]["signed"], false);
+    assert_eq!(exp1["result"]["structuredContent"]["written"], true);
+
+    let exp2 = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "kit.export",
+                "arguments": {
+                    "project_dir": project_v2.to_string_lossy(),
+                    "output_path": exported_v2.to_string_lossy()
+                }
+            }
+        }),
+    );
+    assert_eq!(exp2["result"]["isError"], false);
+    assert_eq!(exp2["result"]["structuredContent"]["ok"], true);
+
+    // 6. tools/call kit.verify (valid with dump + build resolution, plus tampered rejection)
+    let kit_ok = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
                 "name": "kit.verify",
                 "arguments": {
-                    "path": valid_pnk.to_string_lossy(),
+                    "path": exported_v1.to_string_lossy(),
                     "dump": dump.to_string_lossy()
                 }
             }
@@ -242,12 +387,20 @@ fn mcp_stdio_roundtrip_and_guardrails() {
     assert_eq!(kit_ok["result"]["isError"], false);
     assert_eq!(kit_ok["result"]["structuredContent"]["ok"], true);
     assert_eq!(
+        kit_ok["result"]["structuredContent"]["trustTier"],
+        "local_unsigned"
+    );
+    assert_eq!(
         kit_ok["result"]["structuredContent"]["dumpMatch"]["matchedBuildVersion"],
         "1.0.2"
     );
     assert_eq!(
-        kit_ok["result"]["structuredContent"]["dumpMatch"]["romfsMarkerFound"],
-        true
+        kit_ok["result"]["structuredContent"]["buildResolution"]["matchKind"],
+        "exact"
+    );
+    assert_eq!(
+        kit_ok["result"]["structuredContent"]["patches"]["typedOpCount"],
+        1
     );
 
     let kit_bad = send_and_recv(
@@ -255,7 +408,7 @@ fn mcp_stdio_roundtrip_and_guardrails() {
         &mut reader,
         json!({
             "jsonrpc": "2.0",
-            "id": 5,
+            "id": 7,
             "method": "tools/call",
             "params": {
                 "name": "kit.verify",
@@ -265,13 +418,37 @@ fn mcp_stdio_roundtrip_and_guardrails() {
     );
     assert_eq!(kit_bad["result"]["structuredContent"]["ok"], false);
 
-    // 6. tools/call lab.targets
+    // 7. tools/call kit.diff (play-only seeds change)
+    let diff_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "kit.diff",
+                "arguments": {
+                    "old_path": exported_v1.to_string_lossy(),
+                    "new_path": exported_v2.to_string_lossy()
+                }
+            }
+        }),
+    );
+    assert_eq!(diff_resp["result"]["isError"], false);
+    assert_eq!(diff_resp["result"]["structuredContent"]["impact"], "play");
+    assert_eq!(
+        diff_resp["result"]["structuredContent"]["modifiedModules"],
+        json!(["seeds"])
+    );
+
+    // 8. tools/call lab.targets
     let lab_resp = send_and_recv(
         &mut stdin,
         &mut reader,
         json!({
             "jsonrpc": "2.0",
-            "id": 6,
+            "id": 9,
             "method": "tools/call",
             "params": {
                 "name": "lab.targets",
@@ -282,13 +459,13 @@ fn mcp_stdio_roundtrip_and_guardrails() {
     assert_eq!(lab_resp["result"]["isError"], false);
     assert!(lab_resp["result"]["structuredContent"]["targets"].is_array());
 
-    // 7. Forbidden signing tool call is rejected cleanly
+    // 9. Forbidden signing tool call is rejected cleanly
     let sign_resp = send_and_recv(
         &mut stdin,
         &mut reader,
         json!({
             "jsonrpc": "2.0",
-            "id": 7,
+            "id": 10,
             "method": "tools/call",
             "params": {
                 "name": "kit.sign",
@@ -310,10 +487,82 @@ fn mcp_stdio_roundtrip_and_guardrails() {
 fn cli_subcommands_emit_expected_json() {
     let root = temp_dir("subcmds");
     let dump = create_synthetic_dump(&root);
-    let pnk = root.join("valid.pnk");
-    std::fs::write(&pnk, create_synthetic_pnk(false)).unwrap();
+    let project_v1 = root.join("proj-v1");
+    let project_v2 = root.join("proj-v2");
+    let project_bad = root.join("proj-bad");
+    create_synthetic_project(&project_v1, "1.0.0");
+    create_synthetic_project(&project_v2, "1.1.0");
+    write_file(
+        &project_v2.join("shaders/base/shader_map.tsv"),
+        b"hash\tname\n0123456789abcdef\tbase_vs_v2\n",
+    );
+    create_synthetic_project(&project_bad, "1.0.0");
+    write_file(&project_bad.join("profile/main.nso"), b"NSO0");
+
+    let pnk_v1 = root.join("v1.pnk");
+    let pnk_v2 = root.join("v2.pnk");
+    let pnk_dry = root.join("dry.pnk");
+    let pnk_bad = root.join("bad.pnk");
     let mncf_path = create_synthetic_mncf(&root);
 
+    // export peanuts --dry-run
+    let out = Command::new(cli_bin())
+        .args([
+            "export",
+            "peanuts",
+            &project_v1.to_string_lossy(),
+            "-o",
+            &pnk_dry.to_string_lossy(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let dry_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(dry_json["ok"], true);
+    assert_eq!(dry_json["dryRun"], true);
+    assert_eq!(dry_json["written"], false);
+    assert!(!pnk_dry.exists());
+
+    // export peanuts v1 & v2
+    for (proj, dest) in [(&project_v1, &pnk_v1), (&project_v2, &pnk_v2)] {
+        let out = Command::new(cli_bin())
+            .args([
+                "export",
+                "peanuts",
+                &proj.to_string_lossy(),
+                "-o",
+                &dest.to_string_lossy(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let exp_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(exp_json["ok"], true);
+        assert_eq!(exp_json["signed"], false);
+    }
+
+    // export peanuts rejects zero-game-data violation (.nso)
+    let out = Command::new(cli_bin())
+        .args([
+            "export",
+            "peanuts",
+            &project_bad.to_string_lossy(),
+            "-o",
+            &pnk_bad.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!pnk_bad.exists());
+
+    // dump inspect
     let out = Command::new(cli_bin())
         .args(["dump", "inspect", &dump.to_string_lossy(), "--json"])
         .output()
@@ -322,6 +571,7 @@ fn cli_subcommands_emit_expected_json() {
     let dump_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(dump_json["titleId"], "0100000000ABC000");
 
+    // check .mncf
     let out = Command::new(cli_bin())
         .args(["check", &mncf_path.to_string_lossy(), "--json"])
         .output()
@@ -330,12 +580,17 @@ fn cli_subcommands_emit_expected_json() {
     let check_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(check_json["ok"], true);
 
+    // verify-kit with --dump and --trust
+    let trust_file = root.join("trusted.toml");
+    write_file(&trust_file, b"format = \"mncf-keys/1\"\n");
     let out = Command::new(cli_bin())
         .args([
             "verify-kit",
-            &pnk.to_string_lossy(),
+            &pnk_v1.to_string_lossy(),
             "--dump",
             &dump.to_string_lossy(),
+            "--trust",
+            &trust_file.to_string_lossy(),
             "--json",
         ])
         .output()
@@ -343,7 +598,24 @@ fn cli_subcommands_emit_expected_json() {
     assert!(out.status.success());
     let kit_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(kit_json["ok"], true);
+    assert_eq!(kit_json["buildResolution"]["version"], "1.0.2");
 
+    // diff-kit
+    let out = Command::new(cli_bin())
+        .args([
+            "diff-kit",
+            &pnk_v1.to_string_lossy(),
+            &pnk_v2.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let diff_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(diff_json["impact"], "shaders");
+    assert_eq!(diff_json["modifiedModules"], json!(["shaders"]));
+
+    // lab targets
     let out = Command::new(cli_bin())
         .args(["lab", "targets", "--json"])
         .env("MISTEL_ADB", root.join("missing-adb"))

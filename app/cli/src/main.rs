@@ -9,7 +9,8 @@ use std::process::ExitCode;
 
 use mistel_core::agent::{call_tool, AgentContext};
 use mistel_core::dump::DumpReport;
-use mistel_core::kit_verify::KitVerifyReport;
+use mistel_core::kit_export::KitExportReport;
+use mistel_core::kit_verify::{KitDiffReport, KitVerifyReport};
 use mistel_core::lab::LabDiscoveryReport;
 use serde_json::{json, Value};
 
@@ -20,7 +21,9 @@ Usage:
   mistel-cli dump inspect <dir> [--json]
   mistel-cli lab targets [--json]
   mistel-cli check <file.mncf> [--json]
-  mistel-cli verify-kit <file.pnk> [--dump <dir>] [--json]
+  mistel-cli verify-kit <file.pnk> [--dump <dir>] [--trust <file>] [--json]
+  mistel-cli export peanuts <project-dir> -o <out.pnk> [--dry-run] [--json]
+  mistel-cli diff-kit <old.pnk> <new.pnk> [--json]
   mistel-cli mcp
   mistel-cli --help
   mistel-cli --version";
@@ -113,7 +116,32 @@ fn print_kit_text(report: &KitVerifyReport) {
         report.container.kit_toml_offset_zero,
         report.container.kit_toml_stored
     );
-    println!("signature: {}", report.signature.status);
+    println!(
+        "trust: tier={}, signature={}",
+        report.trust_tier, report.signature.status
+    );
+    if report.compat.present {
+        println!(
+            "compat: status={}, confidence={}, reports={}, issues={}",
+            report.compat.status.as_deref().unwrap_or("unknown"),
+            report.compat.confidence.as_deref().unwrap_or("unknown"),
+            report.compat.device_report_count,
+            report.compat.known_issue_count
+        );
+    }
+    if report.patches.present
+        || report.patches.content_recipe_count > 0
+        || report.patches.has_screen_config
+    {
+        println!(
+            "patches: typed_ops={}, raw_cuts={}, anchors={}, content_recipes={}, screen_config={}",
+            report.patches.typed_op_count,
+            report.patches.raw_cut_count,
+            report.patches.anchor_count,
+            report.patches.content_recipe_count,
+            report.patches.has_screen_config
+        );
+    }
     for m in &report.modules {
         println!("  module {}: {} ({} files)", m.name, m.status, m.file_count);
     }
@@ -124,11 +152,60 @@ fn print_kit_text(report: &KitVerifyReport) {
             dm.matched_build_version.as_deref().unwrap_or("none")
         );
     }
+    if let Some(res) = &report.build_resolution {
+        println!(
+            "build_resolution: version={}, match={}, status={}, shaders={} ({} files)",
+            res.version.as_deref().unwrap_or("unlisted"),
+            res.match_kind,
+            res.status,
+            res.shader_mode,
+            res.shader_files.len()
+        );
+    }
     for w in &report.warnings {
         println!("warning: {w}");
     }
     for e in &report.errors {
         println!("error: {e}");
+    }
+}
+
+fn print_export_text(report: &KitExportReport) {
+    println!("ok: {}", report.ok);
+    println!("target: {}", report.target);
+    println!("project: {}", report.project_dir);
+    println!(
+        "output: {} (written={}, dry_run={}, signed={})",
+        report.output_path, report.written, report.dry_run, report.signed
+    );
+    println!(
+        "archive: {} bytes, {} entries",
+        report.archive_bytes, report.entry_count
+    );
+    for (name, digest) in &report.modules {
+        println!(
+            "  module {}: impact={}, files={}, sha256={}",
+            name, digest.impact, digest.file_count, digest.sha256
+        );
+    }
+}
+
+fn print_diff_text(report: &KitDiffReport) {
+    println!("impact: {}", report.impact);
+    println!(
+        "version: {} -> {} (changed={}, metadata_changed={})",
+        report.old_version, report.new_version, report.version_changed, report.metadata_changed
+    );
+    println!(
+        "game: {} -> {} (same_game={})",
+        report.old_title_id, report.new_title_id, report.same_game
+    );
+    if report.changes.is_empty() {
+        println!("modules: no module content changes");
+    } else {
+        for ch in &report.changes {
+            println!("  module {}: {} (impact={})", ch.module, ch.kind, ch.impact);
+        }
     }
 }
 
@@ -258,6 +335,7 @@ fn run(args: &[String]) -> ExitCode {
         ["verify-kit", rest @ ..] => {
             let mut file: Option<&str> = None;
             let mut dump: Option<&str> = None;
+            let mut trust: Option<&str> = None;
             let mut as_json = false;
             let mut i = 0;
             while i < rest.len() {
@@ -272,6 +350,13 @@ fn run(args: &[String]) -> ExitCode {
                     }
                     dump = Some(rest[i + 1]);
                     i += 2;
+                } else if arg == "--trust" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli verify-kit: --trust requires <file>");
+                        return ExitCode::from(2);
+                    }
+                    trust = Some(rest[i + 1]);
+                    i += 2;
                 } else if arg.starts_with('-') || file.is_some() {
                     eprintln!("mistel-cli verify-kit: unexpected argument {arg:?}");
                     return ExitCode::from(2);
@@ -284,11 +369,15 @@ fn run(args: &[String]) -> ExitCode {
                 eprintln!("mistel-cli verify-kit: missing <file.pnk>");
                 return ExitCode::from(2);
             };
-            let params = match dump {
-                Some(d) => json!({ "path": file, "dump": d }),
-                None => json!({ "path": file }),
-            };
-            match call_tool(&ctx, "kit.verify", params) {
+            let mut params = serde_json::Map::new();
+            params.insert("path".to_string(), json!(file));
+            if let Some(d) = dump {
+                params.insert("dump".to_string(), json!(d));
+            }
+            if let Some(t) = trust {
+                params.insert("trust".to_string(), json!(t));
+            }
+            match call_tool(&ctx, "kit.verify", Value::Object(params)) {
                 Ok(val) => {
                     let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
                     if as_json {
@@ -304,6 +393,108 @@ fn run(args: &[String]) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("mistel-cli verify-kit: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["export", "peanuts", rest @ ..] => {
+            let mut project_dir: Option<&str> = None;
+            let mut output_path: Option<&str> = None;
+            let mut dry_run = false;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--dry-run" {
+                    dry_run = true;
+                    i += 1;
+                } else if arg == "-o" || arg == "--output" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli export peanuts: {arg} requires <out.pnk>");
+                        return ExitCode::from(2);
+                    }
+                    output_path = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg.starts_with('-') || project_dir.is_some() {
+                    eprintln!("mistel-cli export peanuts: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    project_dir = Some(arg);
+                    i += 1;
+                }
+            }
+            let Some(project_dir) = project_dir else {
+                eprintln!("mistel-cli export peanuts: missing <project-dir>");
+                return ExitCode::from(2);
+            };
+            let Some(output_path) = output_path else {
+                eprintln!("mistel-cli export peanuts: missing -o <out.pnk>");
+                return ExitCode::from(2);
+            };
+            match call_tool(
+                &ctx,
+                "kit.export",
+                json!({
+                    "project_dir": project_dir,
+                    "output_path": output_path,
+                    "dry_run": dry_run
+                }),
+            ) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<KitExportReport>(val) {
+                        print_export_text(&rep);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli export peanuts: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["diff-kit", rest @ ..] => {
+            let mut old_path: Option<&str> = None;
+            let mut new_path: Option<&str> = None;
+            let mut as_json = false;
+            for &arg in rest {
+                if arg == "--json" {
+                    as_json = true;
+                } else if arg.starts_with('-') {
+                    eprintln!("mistel-cli diff-kit: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else if old_path.is_none() {
+                    old_path = Some(arg);
+                } else if new_path.is_none() {
+                    new_path = Some(arg);
+                } else {
+                    eprintln!("mistel-cli diff-kit: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                }
+            }
+            let (Some(old_path), Some(new_path)) = (old_path, new_path) else {
+                eprintln!("mistel-cli diff-kit: expected <old.pnk> <new.pnk>");
+                return ExitCode::from(2);
+            };
+            match call_tool(
+                &ctx,
+                "kit.diff",
+                json!({ "old_path": old_path, "new_path": new_path }),
+            ) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<KitDiffReport>(val) {
+                        print_diff_text(&rep);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli diff-kit: {e}");
                     ExitCode::from(1)
                 }
             }

@@ -14,6 +14,7 @@ pub mod dump;
 pub mod error;
 pub mod keys;
 pub mod keystore;
+pub mod kit_export;
 pub mod kit_verify;
 pub mod lab;
 pub mod library;

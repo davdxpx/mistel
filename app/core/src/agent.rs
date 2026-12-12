@@ -1,7 +1,8 @@
 //! Unified JSON tool registry and dispatcher shared by `mistel-cli` and the local MCP server.
 //!
 //! Security guardrails enforced unconditionally:
-//! - Read-only and local inspection/verification tools only (`dump.inspect`, `lab.targets`, `check.file`, `kit.verify`).
+//! - Safe local inspection, verification, diffing, and unsigned kit export tools only
+//!   (`dump.inspect`, `lab.targets`, `check.file`, `kit.verify`, `kit.export`, `kit.diff`).
 //! - No signing tools, no private-key or OS keychain access, and no release-package push.
 
 use std::path::Path;
@@ -11,6 +12,7 @@ use serde_json::{json, Value};
 
 use crate::check;
 use crate::dump;
+use crate::kit_export::{self, ExportOptions};
 use crate::kit_verify;
 use crate::lab::LabRegistry;
 
@@ -122,7 +124,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "kit.verify".to_string(),
-            description: "Audit a .pnk archive (container layout, manifest schema, module SHA-256 digests, compatibility metadata, and optional dump match).".to_string(),
+            description: "Audit a .pnk archive using the pnk/1 verifier (container layout, manifest schema, capabilities, patch-ops/1, compat.toml, module SHA-256 digests, 3-tier trust, and optional dump build resolution).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -132,10 +134,56 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "dump": {
                         "type": "string",
-                        "description": "Optional path to a local Switch dump directory to verify build compatibility against."
+                        "description": "Optional path to a local Switch dump directory to verify build compatibility and shader resolution against."
+                    },
+                    "trust": {
+                        "type": "string",
+                        "description": "Optional path to an mncf-keys/1 trust list file (such as trusted.toml) or .pub key file."
                     }
                 },
                 "required": ["path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "kit.export".to_string(),
+            description: "Export a Mistel kit project folder into an unsigned, spec-verified Peanuts .pnk archive with computed canonical module SHA-256 digests.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Path to the Mistel kit project directory containing kit.toml and module folders."
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Destination file path for the unsigned .pnk archive."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "When true, build and verify the .pnk archive in memory without writing to disk."
+                    }
+                },
+                "required": ["project_dir", "output_path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "kit.diff".to_string(),
+            description: "Compute the granular update impact (none, meta, play, content, shaders, code) and module delta between two .pnk archives.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "old_path": {
+                        "type": "string",
+                        "description": "Path to the installed/older .pnk archive."
+                    },
+                    "new_path": {
+                        "type": "string",
+                        "description": "Path to the candidate/newer .pnk archive."
+                    }
+                },
+                "required": ["old_path", "new_path"],
                 "additionalProperties": false
             }),
         },
@@ -173,6 +221,16 @@ fn optional_string<'a>(args: &'a Value, field: &str) -> std::result::Result<Opti
     }
 }
 
+fn optional_bool(args: &Value, field: &str, default: bool) -> std::result::Result<bool, ToolError> {
+    let obj =
+        args.as_object().ok_or_else(|| ToolError::InvalidArguments("tool arguments must be a JSON object".into()))?;
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(ToolError::InvalidArguments(format!("field {field:?} must be a boolean"))),
+    }
+}
+
 /// Dispatches a unified JSON tool call.
 pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Result<Value, ToolError> {
     if is_forbidden_tool_name(name) {
@@ -204,7 +262,33 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
         "kit.verify" => {
             let path = required_string(&args, "path")?;
             let dump = optional_string(&args, "dump")?;
-            let report = kit_verify::verify_kit_file(Path::new(path), dump.map(Path::new), None)
+            let trust_path = optional_string(&args, "trust")?;
+            let trust = match trust_path {
+                Some(p) => Some(
+                    kit_verify::load_trust_list_file(Path::new(p)).map_err(|e| ToolError::Execution(e.to_string()))?,
+                ),
+                None => None,
+            };
+            let report = kit_verify::verify_kit_file(Path::new(path), dump.map(Path::new), trust.as_ref())
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "kit.export" => {
+            let project_dir = required_string(&args, "project_dir")?;
+            let output_path = required_string(&args, "output_path")?;
+            let dry_run = optional_bool(&args, "dry_run", false)?;
+            let report = kit_export::export_peanuts_kit(
+                Path::new(project_dir),
+                Path::new(output_path),
+                ExportOptions { dry_run },
+            )
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "kit.diff" => {
+            let old_path = required_string(&args, "old_path")?;
+            let new_path = required_string(&args, "new_path")?;
+            let report = kit_verify::diff_kits(Path::new(old_path), Path::new(new_path))
                 .map_err(|e| ToolError::Execution(e.to_string()))?;
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
         }
@@ -220,7 +304,7 @@ mod tests {
     fn registry_excludes_signing_and_key_tools() {
         let tools = list_tools();
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, vec!["dump.inspect", "lab.targets", "check.file", "kit.verify"]);
+        assert_eq!(names, vec!["dump.inspect", "lab.targets", "check.file", "kit.verify", "kit.export", "kit.diff"]);
         for name in &names {
             assert!(!is_forbidden_tool_name(name));
         }
