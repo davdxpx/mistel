@@ -1,187 +1,114 @@
 <script lang="ts">
   import type { DisplayPlanReport } from '$lib/studio/types';
 
-  let { report }: { report: DisplayPlanReport } = $props();
+  /**
+   * The display plan drawn to scale: the live surface, the original 16:9 frame, the safe area, each pane where it sat
+   * at 16:9 (ghost) and where it is placed now, with its anchor. With `image` the plan is drawn as lines over a
+   * screenshot of the same shape, so a clipped HUD shows at a glance.
+   */
+  interface Props {
+    report: DisplayPlanReport;
+    /** A screenshot (data URL) to draw the plan over; panes are then outlines only. */
+    image?: string | null;
+    /** Where each pane sat at 16:9, with a line to where it is now. */
+    ghosts?: boolean;
+    /** The pillarbox or letterbox of 16:9 movies. */
+    movie?: boolean;
+    /** Pane id and anchor on each pane. */
+    labels?: boolean;
+    /** Largest height in pixels. */
+    maxHeight?: number;
+  }
+  let { report, image = null, ghosts = true, movie = false, labels = true, maxHeight = 340 }: Props = $props();
 
-  const liveW = $derived(
-    Math.max(1, report.ui?.liveWidth || report.resolution.width || 1280),
-  );
-  const liveH = $derived(
-    Math.max(1, report.ui?.liveHeight || report.resolution.height || 720),
-  );
-  const designW = $derived(
-    Math.max(1, report.ui?.designWidth || report.resolution.baseWidth || 1280),
-  );
-  const designH = $derived(
-    Math.max(1, report.ui?.designHeight || report.resolution.baseHeight || 720),
-  );
-
-  // Original 16:9 frame scaled onto live canvas coordinates around center
-  const origScale = $derived(Math.min(liveW / designW, liveH / designH));
-  const origW = $derived(designW * origScale);
-  const origH = $derived(designH * origScale);
-  const origX = $derived((liveW - origW) / 2);
-  const origY = $derived((liveH - origH) / 2);
-
-  // Movie overlay rectangle mapped into live canvas space
-  const movieNorm = $derived(report.camera.movie.normalized);
-  const movieRect = $derived({
-    x: movieNorm.x * liveW,
-    y: movieNorm.y * liveH,
-    w: movieNorm.w * liveW,
-    h: movieNorm.h * liveH,
+  const liveW = $derived(Math.max(1, report.ui?.liveWidth || report.resolution.width || 1280));
+  const liveH = $derived(Math.max(1, report.ui?.liveHeight || report.resolution.height || 720));
+  const designW = $derived(Math.max(1, report.ui?.designWidth || report.resolution.baseWidth || 1280));
+  const designH = $derived(Math.max(1, report.ui?.designHeight || report.resolution.baseHeight || 720));
+  // The 16:9 design frame inside the live surface (Hor+ pads left and right, Vert+ top and bottom).
+  const scale = $derived(Math.min(liveW / designW, liveH / designH));
+  const frame = $derived({ w: designW * scale, h: designH * scale, x: (liveW - designW * scale) / 2, y: (liveH - designH * scale) / 2 });
+  const u = $derived(liveW / 760);
+  const movieRect = $derived.by(() => {
+    const n = report.camera.movie.normalized;
+    return { x: n.x * liveW, y: n.y * liveH, w: n.w * liveW, h: n.h * liveH };
   });
-
-  function paneColor(role: string, clamped: boolean): string {
-    if (clamped) return 'var(--bad)';
-    if (role === 'backdrop_cover') return 'var(--leafdk)';
-    return 'var(--ink)';
-  }
-
-  function paneFill(role: string, clamped: boolean): string {
-    if (clamped) return 'var(--badbg)';
-    if (role === 'backdrop_cover') return 'var(--okbg)';
-    return 'var(--sel)';
-  }
+  // display_plan.rs names a movie that fills the screen `exact`.
+  const showMovie = $derived(movie && report.camera.movie.fitKind !== 'exact');
+  const panes = $derived((report.ui?.panes ?? []).filter((p) => p.anchor !== 'full_bleed_cover'));
+  const backdrops = $derived((report.ui?.panes ?? []).filter((p) => p.anchor === 'full_bleed_cover'));
 </script>
 
-<div class="sfwrap">
-  <div class="sfbar">
-    <span class="h3">Live viewport preview ({Math.round(liveW)} x {Math.round(liveH)})</span>
-    <span class="meta mono">{report.targetSpec} ({report.resolution.strategy})</span>
-  </div>
+<svg
+  class="sf"
+  viewBox="0 0 {liveW} {liveH}"
+  style:max-height="{maxHeight}px"
+  role="img"
+  aria-label="Screen fill plan for {report.targetSpec}: {report.resolution.width} by {report.resolution.height}"
+>
+  {#if image}
+    <image href={image} x="0" y="0" width={liveW} height={liveH} preserveAspectRatio="none" />
+  {:else}
+    <rect x="0" y="0" width={liveW} height={liveH} fill="var(--wash)" />
+    {#each backdrops as b (b.id)}
+      <rect x={b.placed.x} y={b.placed.y} width={b.placed.w} height={b.placed.h} fill="var(--okbg)" opacity="0.6" />
+    {/each}
+  {/if}
 
-  <div class="sfstage">
-    <svg
-      class="sfsvg"
-      viewBox="0 0 {liveW} {liveH}"
-      role="img"
-      aria-label="Screen fill layout diagram for {report.targetSpec}"
-    >
-      <!-- Full live viewport -->
-      <rect x="0" y="0" width={liveW} height={liveH} fill="var(--wash)" stroke="var(--rule2)" stroke-width={liveW * 0.003} />
+  <!-- the original 16:9 frame -->
+  <rect x={frame.x} y={frame.y} width={frame.w} height={frame.h} fill="none" stroke="var(--leafdk)" stroke-width={2 * u} />
 
-      <!-- Movie fit overlay (when pillarboxed or letterboxed) -->
-      {#if report.camera.movie.fitKind !== 'exact_fill'}
-        <rect
-          x={movieRect.x}
-          y={movieRect.y}
-          width={movieRect.w}
-          height={movieRect.h}
-          fill="none"
-          stroke="var(--warn)"
-          stroke-dasharray="{liveW * 0.01} {liveW * 0.008}"
-          stroke-width={liveW * 0.0025}
-        />
-      {/if}
+  {#if report.ui}
+    {@const s = report.ui.safeRect}
+    <!-- the insets outside the safe area -->
+    <path
+      d="M0 0H{liveW}V{liveH}H0Z M{s.x} {s.y}V{s.y + s.h}H{s.x + s.w}V{s.y}Z"
+      fill="var(--cell-bad)"
+      fill-opacity="0.1"
+      fill-rule="evenodd"
+    />
+    <rect x={s.x} y={s.y} width={s.w} height={s.h} fill="none" stroke="var(--cell-warn)" stroke-width={1.5 * u} stroke-dasharray="{6 * u} {5 * u}" />
 
-      <!-- Original 16:9 baseline frame -->
-      <rect
-        x={origX}
-        y={origY}
-        width={origW}
-        height={origH}
-        fill="none"
-        stroke="var(--ink3)"
-        stroke-dasharray="{liveW * 0.012} {liveW * 0.008}"
-        stroke-width={liveW * 0.0025}
-      />
-
-      <!-- Safe inset boundary -->
-      {#if report.ui}
-        <rect
-          x={report.ui.safeRect.x}
-          y={report.ui.safeRect.y}
-          width={report.ui.safeRect.w}
-          height={report.ui.safeRect.h}
-          fill="none"
-          stroke="var(--ok)"
-          stroke-dasharray="{liveW * 0.006} {liveW * 0.006}"
-          stroke-width={liveW * 0.0025}
-        />
-
-        <!-- Original 16:9 ghosts + displacement vectors -->
-        {#each report.ui.panes as p (p.id + ':ghost')}
-          {@const gx = origX + p.original.x * origScale}
-          {@const gy = origY + p.original.y * origScale}
-          {@const gw = p.original.w * origScale}
-          {@const gh = p.original.h * origScale}
-          {@const cx1 = gx + gw / 2}
-          {@const cy1 = gy + gh / 2}
-          {@const cx2 = p.placed.x + p.placed.w / 2}
-          {@const cy2 = p.placed.y + p.placed.h / 2}
-          <rect
-            x={gx}
-            y={gy}
-            width={gw}
-            height={gh}
-            fill="none"
-            stroke="var(--rule2)"
-            stroke-dasharray="{liveW * 0.005} {liveW * 0.005}"
-            stroke-width={liveW * 0.002}
-          />
-          {#if Math.abs(cx2 - cx1) > 1 || Math.abs(cy2 - cy1) > 1}
-            <line
-              x1={cx1}
-              y1={cy1}
-              x2={cx2}
-              y2={cy2}
-              stroke="var(--ink3)"
-              stroke-width={liveW * 0.002}
-            />
-          {/if}
-        {/each}
-
-        <!-- Placed re-anchored panes (backdrops first, HUD foreground above) -->
-        {#each report.ui.panes as p (p.id)}
-          {@const stroke = paneColor(p.role, p.safeAreaClamped)}
-          {@const fill = paneFill(p.role, p.safeAreaClamped)}
-          <g>
-            <rect
-              x={p.placed.x}
-              y={p.placed.y}
-              width={Math.max(4, p.placed.w)}
-              height={Math.max(4, p.placed.h)}
-              {fill}
-              fill-opacity={p.role === 'backdrop_cover' ? 0.35 : 0.72}
-              {stroke}
-              stroke-width={liveW * 0.003}
-            />
-            <text
-              x={p.placed.x + Math.max(8, liveW * 0.008)}
-              y={p.placed.y + Math.max(18, liveW * 0.018)}
-              fill={stroke}
-              font-family="var(--monof)"
-              font-size={Math.max(16, Math.round(liveW * 0.014))}
-              font-weight="600"
-            >
-              {p.id}
-            </text>
-          </g>
-        {/each}
-      {/if}
-    </svg>
-  </div>
-
-  <div class="legend">
-    <span class="leg"><i class="sw" style="border-color: var(--ink); background: var(--sel);"></i>HUD pane</span>
-    <span class="leg"><i class="sw" style="border-color: var(--leafdk); background: var(--okbg);"></i>Backdrop cover</span>
-    <span class="leg"><i class="sw" style="border-color: var(--bad); background: var(--badbg);"></i>Safe-area clamped</span>
-    <span class="leg"><i class="sw dash" style="border-color: var(--ok);"></i>Safe insets rect</span>
-    <span class="leg"><i class="sw dash" style="border-color: var(--ink3);"></i>Original 16:9 frame</span>
-    {#if report.camera.movie.fitKind !== 'exact_fill'}
-      <span class="leg"><i class="sw dash" style="border-color: var(--warn);"></i>Movie {report.camera.movie.fitKind}</span>
+    {#if ghosts}
+      {#each panes as p (p.id + ':ghost')}
+        {@const gx = frame.x + p.original.x * scale}
+        {@const gy = frame.y + p.original.y * scale}
+        {@const gw = p.original.w * scale}
+        {@const gh = p.original.h * scale}
+        <rect x={gx} y={gy} width={gw} height={gh} fill="none" stroke="var(--ink3)" stroke-width={1.2 * u} stroke-dasharray="{4 * u} {4 * u}" />
+        {#if Math.hypot(gx - p.placed.x, gy - p.placed.y) > 2}
+          <line x1={gx + gw / 2} y1={gy + gh / 2} x2={p.placed.x + p.placed.w / 2} y2={p.placed.y + p.placed.h / 2} stroke="var(--ink3)" stroke-width={1.2 * u} stroke-dasharray="{4 * u} {4 * u}" />
+        {/if}
+      {/each}
     {/if}
-  </div>
-</div>
+
+    {#each panes as p (p.id)}
+      <rect
+        x={p.placed.x}
+        y={p.placed.y}
+        width={Math.max(4, p.placed.w)}
+        height={Math.max(4, p.placed.h)}
+        fill={image ? 'none' : 'var(--ink)'}
+        fill-opacity={image ? 0 : 0.78}
+        stroke={p.safeAreaClamped ? 'var(--cell-bad)' : image ? 'var(--leaf)' : 'var(--paper)'}
+        stroke-width={(p.safeAreaClamped ? 2.5 : 1.5) * u}
+      />
+      {#if labels}
+        <text x={p.placed.x + 7 * u} y={p.placed.y + 16 * u} class="id" font-size={12 * u} fill={image ? 'var(--leaf)' : 'var(--paper)'}>{p.id}</text>
+        <text x={p.placed.x + 7 * u} y={p.placed.y + 30 * u} class="anchor" font-size={11 * u} fill="var(--leaf)">{p.anchor}</text>
+      {/if}
+    {/each}
+  {/if}
+
+  {#if showMovie}
+    <rect x="0" y="0" width={liveW} height={liveH} fill="#000000" fill-opacity="0.82" />
+    <rect x={movieRect.x} y={movieRect.y} width={movieRect.w} height={movieRect.h} fill="var(--wash)" stroke="var(--ink2)" stroke-width={1.5 * u} />
+    <text x={movieRect.x + 12 * u} y={movieRect.y + 24 * u} class="id" font-size={14 * u} fill="var(--ink)">16:9 movie, {report.camera.movie.fitKind}</text>
+  {/if}
+</svg>
 
 <style>
-  .sfwrap { display: flex; flex-direction: column; gap: 8px; }
-  .sfbar { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-  .sfstage { border: 1px solid var(--rule); border-radius: var(--radius); background: var(--paper); padding: 10px; }
-  .sfsvg { display: block; width: 100%; max-height: 280px; height: auto; }
-  .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--ink2); }
-  .leg { display: inline-flex; align-items: center; gap: 5px; }
-  .sw { width: 11px; height: 11px; border: 1.5px solid var(--ink); border-radius: 2px; display: inline-block; }
-  .sw.dash { border-style: dashed; background: transparent; }
+  .sf { display: block; width: 100%; height: auto; border-radius: 5px; background: #0b0c0a; }
+  .id { font-family: var(--monof); font-weight: 600; }
+  .anchor { font-family: var(--monof); }
 </style>

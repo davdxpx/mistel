@@ -38,6 +38,8 @@ export interface ExportModuleDigestRow {
   sha256: string;
   impact: string;
   fileCount: number;
+  /** Digest of the rewriter part (display: [resolution] and [camera]), when the module has one. */
+  codeSha256?: string | null;
 }
 
 export const ASPECT_PRESETS = ['16:9', '16:10', '20:9', '21:9', '4:3', '1:1'] as const;
@@ -585,6 +587,7 @@ export function extractExportModules(report: UniversalExportReport): ExportModul
         sha256: asStr(rec?.sha256) ?? '',
         impact: asStr(rec?.impact) ?? '',
         fileCount: asNum(rec?.fileCount),
+        codeSha256: asStr(rec?.codeSha256),
       };
     })
     .sort((a, b) => a.name.localeCompare(b.name));

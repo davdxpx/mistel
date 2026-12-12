@@ -1,3 +1,4 @@
+import { status } from '$lib/status.svelte';
 import { toasts } from '$lib/toasts.svelte';
 import { studioError, studioProblem, tauriStudio } from './api';
 import {
@@ -1000,6 +1001,35 @@ export class StudioStore {
   #noteProblem(e: unknown, step: StudioSubView): void {
     const p = studioProblem(e, step);
     this.problems = { ...this.problems, [p.step ?? step]: p };
+    this.#badge();
+  }
+
+  #badge(): void {
+    status.badges.studio = Object.keys(this.problems).length || undefined;
+  }
+
+  /** Display plans per shape for the Lab's safe-area view, from the same rules as Screen Fill. */
+  labPlans = $state<Record<string, DisplayPlanReport>>({});
+
+  async planForAspect(aspect: string): Promise<DisplayPlanReport | null> {
+    const screen = this.screenTomlPath.trim();
+    if (!screen) return null;
+    const hit = this.labPlans[aspect];
+    if (hit) return hit;
+    try {
+      const plan = await this.#api.displayPlan(
+        screen,
+        aspect,
+        this.displayMode,
+        normalizeInsetsInput(this.insetsText),
+        optText(this.panesJsonPath),
+        optText(this.displayBlytPath),
+      );
+      this.labPlans = { ...this.labPlans, [aspect]: plan };
+      return plan;
+    } catch {
+      return null;
+    }
   }
 
   /** Forgets the problem of a step (after its action succeeded or the person dismissed it). */
@@ -1008,6 +1038,7 @@ export class StudioStore {
     const next = { ...this.problems };
     delete next[step];
     this.problems = next;
+    this.#badge();
   }
 
   /** How many steps show a problem now (the sidebar badge). */
@@ -1029,6 +1060,7 @@ export class StudioStore {
     }
     if (link.problem) {
       this.problems = { ...this.problems, init: { ...link.problem, step: 'init' } };
+      this.#badge();
     } else {
       this.clearProblem('init');
     }
@@ -1128,6 +1160,19 @@ export class StudioStore {
     } catch {
       // A missing picture is shown as "No screenshot" in place.
     }
+  }
+
+  /** Saves the recipe draft into the open project's content/ folder, named after its patch id. */
+  async saveRecipeToProject(): Promise<RecipeSaveReport | null> {
+    const project = this.activeProject?.projectDir ?? this.projectDir.trim();
+    if (!project) {
+      this.saveError = 'Open or create a kit project first.';
+      return null;
+    }
+    const name = (this.draftId.trim() || 'content-patch').replace(/[^A-Za-z0-9_-]+/g, '_');
+    const report = await this.saveContentRecipe(joinPath(project, 'content', `${name}.toml`));
+    if (report) this.clearProblem('content');
+    return report;
   }
 
   /** Appends the confirmed device report to the project's compat.toml. */
