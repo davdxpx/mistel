@@ -1,0 +1,2 @@
+// The Java reader and verifier for the .pnk format, as a standalone build other builds can include.
+rootProject.name = 'pnk'

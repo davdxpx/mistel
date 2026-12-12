@@ -1,0 +1,46 @@
+// The Java reader and verifier for the .pnk format (pnk/1): a plain Java 8 library with zero dependencies.
+//
+// An Android or JVM app includes it with includeBuild in its settings.gradle and depends on
+// io.github.davdxpx.mistel:pnk. The tests run through RunTests without a test framework,
+// so building and verifying the library downloads nothing.
+
+plugins {
+    id 'java-library'
+}
+
+group = 'io.github.davdxpx.mistel'
+version = '0.1.0'
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_1_8
+    targetCompatibility = JavaVersion.VERSION_1_8
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.compilerArgs += ['-Xlint:all,-options']
+    if (JavaVersion.current().isJava9Compatible()) {
+        options.release = 8
+    }
+}
+
+// The test classes have no external test framework; runTests runs them instead.
+tasks.named('test') {
+    enabled = false
+}
+
+def testRoot = file('src/test/java')
+
+tasks.register('runTests', JavaExec) {
+    description = 'Runs the .pnk unit and verification tests.'
+    group = 'verification'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'io.github.davdxpx.mistel.pnk.testing.RunTests'
+    args fileTree(testRoot).matching { include '**/*Test.java' }.files.collect {
+        testRoot.toPath().relativize(it.toPath()).toString().replace(File.separatorChar, '.' as char) - '.java'
+    }.sort()
+}
+
+tasks.named('check') {
+    dependsOn 'runTests'
+}
