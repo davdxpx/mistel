@@ -1,5 +1,5 @@
 import { reasonWords } from '../../editor/reasons';
-import type { CheatRow, Device, Discovery, Found, Installed, LogKind, LogLine, TestState } from './types';
+import type { CheatRow, Device, Discovery, Found, InstallProgress, Installed, LogKind, LogLine, TestState } from './types';
 
 /** What stands between the screen and a test, or that nothing does. */
 export type Gate =
@@ -255,4 +255,34 @@ export function logColour(k: LogKind): string {
 export function keep(lines: LogLine[], l: LogLine, max = 300): LogLine[] {
   const next = [...lines, l];
   return next.length > max ? next.slice(next.length - max) : next;
+}
+
+/** Where the active adb came from, for Settings › Devices. */
+export function adbSourceLabel(chosen: string | null, adb: Discovery['adb'] | null | undefined): string {
+  if (adb?.managed) return 'installed by Mistel';
+  if (chosen) return 'chosen by you';
+  if (adb?.path) return 'found on this computer';
+  return 'not found';
+}
+
+/** Human-readable byte count for platform-tools download progress. */
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const mib = bytes / (1024 * 1024);
+  if (mib >= 1) return `${mib.toFixed(1)} MB`;
+  return `${Math.round(bytes / 1024)} KB`;
+}
+
+/** Progress text and percentage (0..100 or null when indeterminate) for adb installation. */
+export function installProgressLine(p: InstallProgress): { text: string; pct: number | null } {
+  const pct = p.totalBytes && p.totalBytes > 0 ? Math.min(100, Math.round((p.doneBytes / p.totalBytes) * 100)) : null;
+  if (p.stage === 'downloading') {
+    const done = formatBytes(p.doneBytes);
+    const total = p.totalBytes ? ` of ${formatBytes(p.totalBytes)}` : '';
+    return { text: `Downloading Android Platform Tools (${done}${total})`, pct };
+  }
+  if (p.stage === 'extracting') {
+    return { text: pct !== null ? `Extracting files (${pct}%)` : 'Extracting files', pct };
+  }
+  return { text: 'Verifying adb', pct: 100 };
 }

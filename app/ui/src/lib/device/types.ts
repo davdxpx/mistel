@@ -34,9 +34,29 @@ export interface Found {
 }
 
 export interface Discovery {
-  adb: { path: string | null; looked: string[]; error: string | null };
+  adb: { path: string | null; version: string | null; managed: boolean; looked: string[]; error: string | null };
   devices: Device[];
   found: Found[];
+}
+
+export interface PairOutcome {
+  paired: boolean;
+  connected: boolean;
+  address: string | null;
+  message: string;
+}
+
+export type InstallStage = 'downloading' | 'extracting' | 'verifying';
+
+export interface InstallProgress {
+  stage: InstallStage;
+  doneBytes: number;
+  totalBytes: number | null;
+}
+
+export interface InstallResult {
+  path: string;
+  version: string | null;
 }
 
 export interface Target {

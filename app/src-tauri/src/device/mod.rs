@@ -8,6 +8,7 @@
 pub mod adb;
 #[cfg(test)]
 mod fake;
+pub mod install;
 pub mod log;
 pub mod peanuts;
 
@@ -21,7 +22,7 @@ use mncf::convert::{to_atmosphere_all, to_atmosphere_merged, BackSource, ATMOSPH
 use mncf::MncfFile;
 use serde::{Deserialize, Serialize};
 
-use adb::{Adb, Found, Installed, Link, Reach, SHORT};
+use adb::{Adb, Found, Installed, Link, Reach, MDNS_TIMEOUT, SHORT, TCPIP_PORT};
 use peanuts::{GameRun, LibraryRow, SourceInfo};
 
 pub fn now_ms() -> i64 {
@@ -30,9 +31,26 @@ pub fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// Where adb is, from the player's choice and this computer's environment.
-pub fn find_adb(chosen: Option<&Path>) -> Result<PathBuf, Vec<String>> {
-    adb::find(chosen, &|k| std::env::var(k).ok(), &|p| p.is_file())
+/// Where adb is, from the player's choice, Mistel's managed install, and this computer's environment.
+pub fn find_adb(chosen: Option<&Path>, managed_dir: Option<&Path>) -> Result<PathBuf, Vec<String>> {
+    adb::find(chosen, managed_dir, &|k| std::env::var(k).ok(), &|p| {
+        p.is_file()
+    })
+}
+
+/// Whether `adb_path` points to Mistel's managed platform-tools binary.
+pub fn is_managed(adb_path: &Path, managed_dir: Option<&Path>) -> bool {
+    let Some(dir) = managed_dir else {
+        return false;
+    };
+    let expected = dir.join(install::adb_exe_name(std::env::consts::OS));
+    if cfg!(windows) {
+        adb_path
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.to_string_lossy())
+    } else {
+        adb_path == expected
+    }
 }
 
 // ---- devices ----
@@ -42,6 +60,8 @@ pub fn find_adb(chosen: Option<&Path>) -> Result<PathBuf, Vec<String>> {
 #[serde(rename_all = "camelCase")]
 pub struct AdbInfo {
     pub path: Option<String>,
+    pub version: Option<String>,
+    pub managed: bool,
     pub looked: Vec<String>,
     /// adb is there but could not list devices.
     pub error: Option<String>,
@@ -82,15 +102,40 @@ pub struct Seen(Mutex<HashMap<String, (Instant, adb::About, i64)>>);
 /// How long a device's answer about itself is kept.
 pub const SEEN_FOR: Duration = Duration::from_secs(30);
 
+fn is_daemon_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("daemon")
+        || m.contains("cannot connect")
+        || m.contains("didn't ack")
+        || m.contains("could not read ok from adb server")
+        || m.contains("failed to start")
+}
+
 pub fn discover(adb: &dyn Adb, path: &Path, seen: &Seen) -> Discovery {
+    discover_with(adb, path, false, seen)
+}
+
+pub fn discover_with(adb: &dyn Adb, path: &Path, managed: bool, seen: &Seen) -> Discovery {
     let mut d = Discovery {
         adb: AdbInfo {
             path: Some(path.display().to_string()),
+            version: adb::version(adb),
+            managed,
             ..AdbInfo::default()
         },
         ..Discovery::default()
     };
-    let listed = match adb.run(&["devices", "-l"], None, SHORT) {
+    let mut devices_res = adb.run(&["devices", "-l"], None, SHORT);
+    let should_retry = match &devices_res {
+        Ok(o) if !o.ok => is_daemon_error(&o.why()),
+        Err(e) => is_daemon_error(e),
+        _ => false,
+    };
+    if should_retry {
+        let _ = adb.run(&["start-server"], None, SHORT);
+        devices_res = adb.run(&["devices", "-l"], None, SHORT);
+    }
+    let listed = match devices_res {
         Ok(o) if o.ok => adb::parse_devices(&o.text()),
         Ok(o) => {
             d.adb.error = Some(o.why());
@@ -152,7 +197,7 @@ pub fn discover(adb: &dyn Adb, path: &Path, seen: &Seen) -> Discovery {
         }
         d.devices.push(dev);
     }
-    if let Ok(o) = adb.run(&["mdns", "services"], None, SHORT) {
+    if let Ok(o) = adb.run(&["mdns", "services"], None, MDNS_TIMEOUT) {
         let connected: Vec<&str> = d.devices.iter().map(|x| x.serial.as_str()).collect();
         d.found = adb::parse_mdns(&o.text())
             .into_iter()
@@ -178,6 +223,31 @@ fn check_address(a: &str) -> Result<(), String> {
     }
 }
 
+fn check_target_id(s: &str, kind: &str) -> Result<(), String> {
+    let ok = !s.is_empty()
+        && s.len() < 120
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".:-_[]".contains(c));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("{s:?} is not a valid {kind}"))
+    }
+}
+
+fn host_of(address: &str) -> Option<&str> {
+    address.rsplit_once(':').map(|(h, _)| h)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairOutcome {
+    pub paired: bool,
+    pub connected: bool,
+    pub address: Option<String>,
+    pub message: String,
+}
+
 /// `adb connect`: a device with wireless debugging on, or one listening with `adb tcpip`.
 pub fn connect(adb: &dyn Adb, address: &str) -> Result<String, String> {
     check_address(address)?;
@@ -192,21 +262,159 @@ pub fn connect(adb: &dyn Adb, address: &str) -> Result<String, String> {
 }
 
 /// `adb pair`: Android 11 and later want the code that Wireless debugging › Pair device with pairing code shows.
-pub fn pair(adb: &dyn Adb, address: &str, code: &str) -> Result<String, String> {
+/// Accepts spaces or hyphens in the 6-digit code, then polls mDNS briefly to auto-connect to `_adb-tls-connect._tcp`.
+pub fn pair(adb: &dyn Adb, address: &str, code: &str) -> Result<PairOutcome, String> {
+    pair_with_wait(adb, address, code, &sleep)
+}
+
+pub fn pair_with_wait(
+    adb: &dyn Adb,
+    address: &str,
+    code: &str,
+    wait: &dyn Fn(Duration),
+) -> Result<PairOutcome, String> {
     check_address(address)?;
-    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+    let clean_code: String = code
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+        .collect();
+    if clean_code.len() != 6 || !clean_code.chars().all(|c| c.is_ascii_digit()) {
         return Err("the pairing code is the six digits the device shows".into());
     }
-    let o = adb.run(&["pair", address, code], None, SHORT)?;
+    let o = adb.run(&["pair", address, &clean_code], None, SHORT)?;
     let t = o.text();
-    if t.contains("Successfully paired") {
-        Ok(t.trim().to_string())
-    } else {
-        Err(if t.trim().is_empty() {
+    if !t.to_ascii_lowercase().contains("successfully paired") {
+        return Err(if t.trim().is_empty() {
             o.why()
         } else {
             t.trim().to_string()
-        })
+        });
+    }
+    let host = host_of(address);
+    for attempt in 0..3 {
+        if attempt > 0 {
+            wait(Duration::from_millis(500));
+        }
+        if let Ok(mdns) = adb.run(&["mdns", "services"], None, MDNS_TIMEOUT) {
+            for svc in adb::parse_mdns(&mdns.text()) {
+                if !svc.pairing
+                    && host.is_some_and(|h| {
+                        host_of(&svc.address).is_some_and(|sh| sh.eq_ignore_ascii_case(h))
+                    })
+                    && connect(adb, &svc.address).is_ok()
+                {
+                    return Ok(PairOutcome {
+                        paired: true,
+                        connected: true,
+                        address: Some(svc.address.clone()),
+                        message: format!("Paired and connected to {}", svc.address),
+                    });
+                }
+            }
+        }
+    }
+    Ok(PairOutcome {
+        paired: true,
+        connected: false,
+        address: None,
+        message: "Paired. Enter the main Wireless debugging IP address and port to connect.".into(),
+    })
+}
+
+/// Stops and restarts the adb server, clears cached device properties, and runs discovery.
+pub fn restart_server(
+    adb: &dyn Adb,
+    path: &Path,
+    managed: bool,
+    seen: &Seen,
+) -> Result<Discovery, String> {
+    let _ = adb.run(&["kill-server"], None, SHORT);
+    let o = adb.run(&["start-server"], None, SHORT)?;
+    if !o.ok {
+        return Err(o.why());
+    }
+    seen.0.lock().unwrap().clear();
+    Ok(discover_with(adb, path, managed, seen))
+}
+
+/// Asks adb to reconnect any offline devices and refreshes discovery.
+pub fn reconnect_offline(
+    adb: &dyn Adb,
+    path: &Path,
+    managed: bool,
+    seen: &Seen,
+) -> Result<Discovery, String> {
+    let o = adb.run(&["reconnect", "offline"], None, SHORT)?;
+    if !o.ok {
+        return Err(o.why());
+    }
+    seen.0.lock().unwrap().clear();
+    Ok(discover_with(adb, path, managed, seen))
+}
+
+/// Disconnects a wireless adb target and refreshes discovery.
+pub fn disconnect(
+    adb: &dyn Adb,
+    path: &Path,
+    managed: bool,
+    seen: &Seen,
+    address: &str,
+) -> Result<Discovery, String> {
+    check_target_id(address, "device address")?;
+    let o = adb.run(&["disconnect", address], None, SHORT)?;
+    if !o.ok {
+        return Err(o.why());
+    }
+    seen.0.lock().unwrap().remove(address);
+    Ok(discover_with(adb, path, managed, seen))
+}
+
+/// Switches a ready USB device to Wi-Fi debugging (`adb tcpip`) and connects to its WLAN IP.
+pub fn enable_wifi(adb: &dyn Adb, serial: &str) -> Result<String, String> {
+    enable_wifi_with_wait(adb, serial, &sleep)
+}
+
+pub fn enable_wifi_with_wait(
+    adb: &dyn Adb,
+    serial: &str,
+    wait: &dyn Fn(Duration),
+) -> Result<String, String> {
+    check_target_id(serial, "device serial")?;
+    let wlan = adb
+        .run(
+            &["-s", serial, "shell", "ip", "-4", "addr", "show", "wlan0"],
+            None,
+            SHORT,
+        )
+        .ok()
+        .filter(|o| o.ok)
+        .and_then(|o| adb::parse_ip(&o.text()));
+    let ip = match wlan {
+        Some(ip) => ip,
+        None => adb
+            .run(&["-s", serial, "shell", "ip", "route"], None, SHORT)
+            .ok()
+            .filter(|o| o.ok)
+            .and_then(|o| adb::parse_ip(&o.text()))
+            .ok_or_else(|| {
+                "Could not read the device's Wi-Fi IP address. Connect the device to Wi-Fi first."
+                    .to_string()
+            })?,
+    };
+    let port = TCPIP_PORT.to_string();
+    let tcpip = adb.run(&["-s", serial, "tcpip", &port], None, SHORT)?;
+    if !tcpip.ok {
+        return Err(tcpip.why());
+    }
+    let addr = format!("{ip}:{TCPIP_PORT}");
+    wait(Duration::from_millis(600));
+    match connect(adb, &addr) {
+        Ok(_) => Ok(addr),
+        Err(_) => {
+            wait(Duration::from_millis(600));
+            connect(adb, &addr)?;
+            Ok(addr)
+        }
     }
 }
 

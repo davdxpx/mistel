@@ -1,10 +1,17 @@
-import type { Discovery, LogLine, Said, SourceRef, Target, TestState } from './types';
+import type { Discovery, InstallProgress, InstallResult, LogLine, PairOutcome, Said, SourceRef, Target, TestState } from './types';
 
 /** The Rust commands of the Test screen. adb itself is only ever called on the Rust side. */
 export interface DeviceBackend {
   discover(adb: string | null): Promise<Discovery>;
   connect(adb: string | null, address: string): Promise<string>;
-  pair(adb: string | null, address: string, code: string): Promise<string>;
+  pair(adb: string | null, address: string, code: string): Promise<PairOutcome>;
+  installAdb(onProgress: (p: InstallProgress) => void): Promise<InstallResult>;
+  cancelInstallAdb(): Promise<boolean>;
+  removeAdb(): Promise<void>;
+  restartAdb(adb: string | null): Promise<Discovery>;
+  reconnectOffline(adb: string | null): Promise<Discovery>;
+  disconnect(adb: string | null, address: string): Promise<Discovery>;
+  enableWifi(adb: string | null, serial: string): Promise<string>;
   state(adb: string | null, target: Target, source: SourceRef, game: string | null): Promise<TestState>;
   push(adb: string | null, target: Target, source: SourceRef, game: string | null, replaceNewer: boolean): Promise<number>;
   hello(adb: string | null, target: Target): Promise<Said>;
@@ -25,6 +32,21 @@ export const tauriDevice: DeviceBackend = {
   discover: (adb) => call('device_discover', { adb }),
   connect: (adb, address) => call('device_connect', { adb, address }),
   pair: (adb, address, code) => call('device_pair', { adb, address, code }),
+  async installAdb(onProgress) {
+    const { listen } = await import('@tauri-apps/api/event');
+    const unlisten = await listen<InstallProgress>('adb-install-progress', (e) => onProgress(e.payload));
+    try {
+      return await call('device_adb_install', {});
+    } finally {
+      unlisten();
+    }
+  },
+  cancelInstallAdb: () => call('device_adb_install_cancel', {}),
+  removeAdb: () => call('device_adb_remove', {}),
+  restartAdb: (adb) => call('device_adb_restart', { adb }),
+  reconnectOffline: (adb) => call('device_adb_reconnect', { adb }),
+  disconnect: (adb, address) => call('device_disconnect', { adb, address }),
+  enableWifi: (adb, serial) => call('device_enable_wifi', { adb, serial }),
   state: (adb, target, source, game) => call('device_state', { adb, request: { target, source, game } }),
   push: (adb, target, source, game, replaceNewer) => call('device_push', { adb, request: { target, source, game }, replaceNewer }),
   hello: (adb, target) => call('device_hello', { adb, target }),

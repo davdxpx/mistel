@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { aboutCheat, applyLog, deviceLine, gameHead, gate, isLoadLine, keep, pushLine, rowView, saveNote, startBlock, type Live, type RowContext } from './model';
+import { aboutCheat, adbSourceLabel, applyLog, deviceLine, formatBytes, gameHead, gate, installProgressLine, isLoadLine, keep, pushLine, rowView, saveNote, startBlock, type Live, type RowContext } from './model';
 import type { CheatRow, Device, Discovery, LogLine, TestState } from './types';
 
 // Made up: serials, models, versions, games, cheats.
@@ -12,7 +12,7 @@ function device(over: Partial<Device> = {}): Device {
 }
 
 function disc(devices: Device[], over: Partial<Discovery['adb']> = {}): Discovery {
-  return { adb: { path: '/sdk/adb', looked: [], error: null, ...over }, devices, found: [] };
+  return { adb: { path: '/sdk/adb', version: '35.0.2', managed: false, looked: [], error: null, ...over }, devices, found: [] };
 }
 
 describe('gate', () => {
@@ -213,5 +213,30 @@ describe('row words', () => {
     expect(rowView(row({ leftOut: 'atmosphere:run', run: 'once' }), ctx()).line).toBe("Stays off: Peanuts' file has no cheats that run once or for a time");
     const live = new Map<string, Live>([['Coins never run out', { text: 'turning it off', off: true }]]);
     expect(rowView(row(), ctx({ live, running: false })).line).toBe('Turned off by the game in the last run: turning it off');
+  });
+});
+
+describe('adb helpers', () => {
+  it('describes adb source and formats install progress', () => {
+    expect(adbSourceLabel(null, { path: '/d/adb', version: '35.0.2', managed: true, looked: [], error: null })).toBe('installed by Mistel');
+    expect(adbSourceLabel('/opt/adb', { path: '/opt/adb', version: null, managed: false, looked: [], error: null })).toBe('chosen by you');
+    expect(adbSourceLabel(null, { path: '/sdk/adb', version: '35.0.2', managed: false, looked: [], error: null })).toBe('found on this computer');
+    expect(adbSourceLabel(null, { path: null, version: null, managed: false, looked: [], error: null })).toBe('not found');
+
+    expect(formatBytes(512)).toBe('512 B');
+    expect(formatBytes(2048)).toBe('2 KB');
+    expect(formatBytes(5 * 1024 * 1024)).toBe('5.0 MB');
+    expect(installProgressLine({ stage: 'downloading', doneBytes: 5 * 1024 * 1024, totalBytes: 10 * 1024 * 1024 })).toEqual({
+      text: 'Downloading Android Platform Tools (5.0 MB of 10.0 MB)',
+      pct: 50,
+    });
+    expect(installProgressLine({ stage: 'extracting', doneBytes: 25, totalBytes: 100 })).toEqual({
+      text: 'Extracting files (25%)',
+      pct: 25,
+    });
+    expect(installProgressLine({ stage: 'verifying', doneBytes: 0, totalBytes: null })).toEqual({
+      text: 'Verifying adb',
+      pct: 100,
+    });
   });
 });

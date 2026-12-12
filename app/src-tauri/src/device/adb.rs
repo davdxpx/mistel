@@ -48,6 +48,10 @@ pub struct Program(pub PathBuf);
 pub const SHORT: Duration = Duration::from_secs(12);
 /// Calls that wait for the app on the device to answer.
 pub const LONG: Duration = Duration::from_secs(30);
+/// Short limit for `adb mdns services` so slow or missing mDNS on Windows never stalls polling.
+pub const MDNS_TIMEOUT: Duration = Duration::from_secs(3);
+/// TCP port used when switching a USB device to Wi-Fi debugging via `adb tcpip`.
+pub const TCPIP_PORT: u16 = 5555;
 
 impl Program {
     /// The command, without a console window on Windows (the app is a window program).
@@ -136,49 +140,101 @@ impl Adb for Program {
     }
 }
 
+fn push_candidate(places: &mut Vec<PathBuf>, raw: &str, exe: &str) {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let p = PathBuf::from(trimmed);
+    places.push(p.clone());
+    if p.file_name()
+        .and_then(|n| n.to_str())
+        .is_none_or(|n| !n.eq_ignore_ascii_case(exe))
+    {
+        places.push(p.join(exe));
+    }
+}
+
 /// Where adb is, or every place that was looked at.
 ///
-/// In this order: the program the player chose, `MISTEL_ADB`, `ANDROID_HOME` and `ANDROID_SDK_ROOT`, every folder of
-/// `PATH`, then the Android SDK's usual folder (`%LOCALAPPDATA%\Android\Sdk` on Windows, `~/Android/Sdk` on Linux).
+/// In this order: the program or folder the player chose, `MISTEL_ADB`, Mistel's managed platform-tools folder,
+/// `ANDROID_HOME` and `ANDROID_SDK_ROOT`, every folder of `PATH`, then common SDK and tool folders.
 pub fn find(
     chosen: Option<&Path>,
+    managed_dir: Option<&Path>,
     env: &dyn Fn(&str) -> Option<String>,
     is_file: &dyn Fn(&Path) -> bool,
 ) -> Result<PathBuf, Vec<String>> {
     let exe = if cfg!(windows) { "adb.exe" } else { "adb" };
     let mut places: Vec<PathBuf> = Vec::new();
     if let Some(c) = chosen {
-        places.push(c.to_path_buf());
+        push_candidate(&mut places, &c.to_string_lossy(), exe);
     }
     if let Some(p) = env("MISTEL_ADB") {
-        places.push(PathBuf::from(p));
+        push_candidate(&mut places, &p, exe);
+    }
+    if let Some(dir) = managed_dir {
+        places.push(dir.join(exe));
     }
     for k in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
         if let Some(p) = env(k) {
-            places.push(Path::new(&p).join("platform-tools").join(exe));
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                places.push(Path::new(trimmed).join("platform-tools").join(exe));
+            }
         }
     }
     if let Some(path) = env("PATH") {
-        places.extend(std::env::split_paths(&path).map(|d| d.join(exe)));
+        places.extend(
+            std::env::split_paths(&path)
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| d.join(exe)),
+        );
     }
     if cfg!(windows) {
         if let Some(l) = env("LOCALAPPDATA") {
-            places.push(
-                Path::new(&l)
-                    .join("Android")
-                    .join("Sdk")
-                    .join("platform-tools")
-                    .join(exe),
-            );
+            let l = l.trim();
+            if !l.is_empty() {
+                places.push(
+                    Path::new(l)
+                        .join("Android")
+                        .join("Sdk")
+                        .join("platform-tools")
+                        .join(exe),
+                );
+                places.push(
+                    Path::new(l)
+                        .join("Microsoft")
+                        .join("WinGet")
+                        .join("Links")
+                        .join(exe),
+                );
+            }
         }
-    } else if let Some(h) = env("HOME") {
-        places.push(
-            Path::new(&h)
-                .join("Android")
-                .join("Sdk")
-                .join("platform-tools")
-                .join(exe),
-        );
+        if let Some(u) = env("USERPROFILE") {
+            let u = u.trim();
+            if !u.is_empty() {
+                places.push(Path::new(u).join("platform-tools").join(exe));
+                places.push(Path::new(u).join("scoop").join("shims").join(exe));
+            }
+        }
+        places.push(Path::new("C:\\platform-tools").join(exe));
+    } else {
+        if let Some(h) = env("HOME") {
+            let h = h.trim();
+            if !h.is_empty() {
+                places.push(
+                    Path::new(h)
+                        .join("Android")
+                        .join("Sdk")
+                        .join("platform-tools")
+                        .join(exe),
+                );
+                places.push(Path::new(h).join("platform-tools").join(exe));
+            }
+        }
+        places.push(Path::new("/usr/bin").join(exe));
+        places.push(Path::new("/usr/local/bin").join(exe));
     }
     match places.iter().find(|p| is_file(p)) {
         Some(p) => Ok(p.clone()),
@@ -193,6 +249,75 @@ pub fn find(
             Err(looked)
         }
     }
+}
+
+/// Reads the installed adb version (`35.0.2` etc.) from `adb version`.
+pub fn parse_version(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Version ") {
+            let token = rest.split_whitespace().next().unwrap_or("");
+            let ver = token.split('-').next().unwrap_or("").trim();
+            if ver.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return Some(ver.to_string());
+            }
+        }
+    }
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Android Debug Bridge version ") {
+            let ver = rest.split_whitespace().next().unwrap_or("").trim();
+            if ver.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return Some(ver.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Runs `adb version` and returns the parsed version string.
+pub fn version(adb: &dyn Adb) -> Option<String> {
+    adb.run(&["version"], None, SHORT)
+        .ok()
+        .filter(|o| o.ok)
+        .and_then(|o| parse_version(&o.text()))
+}
+
+fn valid_ipv4(token: &str) -> Option<String> {
+    let ip_str = token.split('/').next()?.trim();
+    let ip: std::net::Ipv4Addr = ip_str.parse().ok()?;
+    (!ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local()).then(|| ip.to_string())
+}
+
+/// Reads a device's WLAN IPv4 address from `ip -4 addr show wlan0` or `ip route`.
+pub fn parse_ip(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            if pair[0] == "inet" {
+                if let Some(ip) = valid_ipv4(pair[1]) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    let mut fallback: Option<String> = None;
+    for line in text.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            if pair[0] == "src" {
+                if let Some(ip) = valid_ipv4(pair[1]) {
+                    if line.contains("wlan") {
+                        return Some(ip);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(ip);
+                    }
+                }
+            }
+        }
+    }
+    fallback
 }
 
 /// How a device is reached.
@@ -361,8 +486,8 @@ pub struct About {
 /// The one shell line that asks a device about itself (read only: properties and the package manager's list).
 pub const ABOUT: &str = "echo \"maker=$(getprop ro.product.manufacturer)\"; echo \"model=$(getprop ro.product.model)\"; \
 echo \"android=$(getprop ro.build.version.release)\"; echo \"now=$(date +%s)\"; \
-for p in $(pm list packages dev.nxnative.android | cut -d: -f2); do echo \"pkg=$p\"; \
-dumpsys package \"$p\" | grep -m2 -E \"versionName=|pkgFlags=\"; done";
+for p in $(pm list packages dev.nxnative.android | tr -d '\\r' | cut -d: -f2); do echo \"pkg=$p\"; \
+dumpsys package \"$p\" | grep -E \"versionName=|pkgFlags=|flags=\"; done";
 
 /// The name a Peanuts package goes by; None for a package that is no Peanuts Native build.
 pub fn label(package: &str) -> Option<String> {
@@ -407,13 +532,20 @@ pub fn parse_about(text: &str) -> About {
             });
         } else if let Some(v) = line.strip_prefix("versionName=") {
             if let Some(c) = current.as_mut() {
-                c.version = some(v);
+                if c.version.is_none() {
+                    c.version = some(v);
+                }
             }
-        } else if let Some(f) = line.strip_prefix("pkgFlags=") {
+        } else if let Some(f) = line
+            .strip_prefix("pkgFlags=")
+            .or_else(|| line.strip_prefix("flags="))
+        {
             if let Some(c) = current.as_mut() {
-                c.debuggable = f
-                    .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-                    .any(|w| w == "DEBUGGABLE");
+                if f.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                    .any(|w| w == "DEBUGGABLE")
+                {
+                    c.debuggable = true;
+                }
                 c.usable = c.debuggable && allowed(&c.package);
             }
         } else if let Some(v) = line.strip_prefix("maker=") {
@@ -529,22 +661,105 @@ mod tests {
         let env: HashMap<&str, &str> = [
             ("ANDROID_HOME", "/sdk"),
             ("PATH", "/usr/bin"),
-            ("HOME", "/home/p"),
+            ("HOME", "/tmp/player"),
         ]
         .into();
         let get = |k: &str| env.get(k).map(|v| v.to_string());
         let exe = if cfg!(windows) { "adb.exe" } else { "adb" };
         let sdk = Path::new("/sdk").join("platform-tools").join(exe);
-        let found = find(None, &get, &|p: &Path| p == sdk);
+        let found = find(None, None, &get, &|p: &Path| p == sdk);
         assert_eq!(found, Ok(sdk.clone()));
         let chosen = PathBuf::from("/opt/adb");
         assert_eq!(
-            find(Some(chosen.as_path()), &get, &|_: &Path| true),
+            find(Some(chosen.as_path()), None, &get, &|_: &Path| true),
             Ok(chosen.clone())
         );
-        let none = find(None, &get, &|_: &Path| false).unwrap_err();
+        let none = find(None, None, &get, &|_: &Path| false).unwrap_err();
         assert_eq!(none[0], sdk.display().to_string());
         assert!(none.iter().any(|p| p.contains("usr")));
+    }
+
+    #[test]
+    fn find_supports_folders_quotes_and_managed_dir() {
+        let env: HashMap<&str, &str> = [
+            ("MISTEL_ADB", "/env/adb"),
+            ("ANDROID_HOME", "/sdk"),
+            ("LOCALAPPDATA", "/local"),
+            ("USERPROFILE", "/profile"),
+            ("HOME", "/tmp/player"),
+        ]
+        .into();
+        let get = |k: &str| env.get(k).map(|v| v.to_string());
+        let exe = if cfg!(windows) { "adb.exe" } else { "adb" };
+
+        let folder_adb = Path::new("/custom/tools").join(exe);
+        assert_eq!(
+            find(
+                Some(Path::new(" \"/custom/tools\" ")),
+                None,
+                &get,
+                &|p: &Path| p == folder_adb
+            ),
+            Ok(folder_adb.clone())
+        );
+
+        let managed_dir = Path::new("/data/platform-tools");
+        let managed_adb = managed_dir.join(exe);
+        let sdk_adb = Path::new("/sdk").join("platform-tools").join(exe);
+        assert_eq!(
+            find(None, Some(managed_dir), &get, &|p: &Path| {
+                p == managed_adb || p == sdk_adb
+            }),
+            Ok(managed_adb)
+        );
+
+        let no_env = |_: &str| None;
+        let fallback_err = find(None, None, &no_env, &|_: &Path| false).unwrap_err();
+        if cfg!(windows) {
+            assert!(fallback_err
+                .iter()
+                .any(|p| p.contains("C:\\platform-tools")));
+        } else {
+            assert!(fallback_err.iter().any(|p| p.contains("/usr/local/bin")));
+        }
+    }
+
+    #[test]
+    fn about_handles_flags_and_duplicate_version_names() {
+        let text = "maker=AYN\r\nmodel=AYN Thor\r\nandroid=15\r\nnow=1765000000\r\n\
+            pkg=dev.nxnative.android.peanutsdev\r\n\
+                versionName=0.2.0-dev\r\n\
+                flags=[ SYSTEM HAS_CODE DEBUGGABLE ]\r\n\
+                pkgFlags=[ HAS_CODE ALLOW_CLEAR_USER_DATA ]\r\n\
+                versionName=0.0.0-hidden\r\n";
+        let a = parse_about(text);
+        assert_eq!(a.peanuts.len(), 1);
+        assert_eq!(a.peanuts[0].version.as_deref(), Some("0.2.0-dev"));
+        assert!(a.peanuts[0].debuggable);
+        assert!(a.peanuts[0].usable);
+        assert!(ABOUT.contains("tr -d '\\r'"));
+        assert!(!ABOUT.contains("grep -m2"));
+    }
+
+    #[test]
+    fn parses_adb_version_and_wlan_ip() {
+        let v =
+            "Android Debug Bridge version 1.0.41\nVersion 35.0.2-12147458\nInstalled as /sdk/adb\n";
+        assert_eq!(parse_version(v).as_deref(), Some("35.0.2"));
+        assert_eq!(
+            parse_version("Android Debug Bridge version 1.0.41\n").as_deref(),
+            Some("1.0.41")
+        );
+        assert_eq!(parse_version("not adb"), None);
+
+        let ip_addr = "24: wlan0: <BROADCAST,MULTICAST,UP> mtu 1500\n    inet 198.51.100.42/24 brd 198.51.100.255 scope global wlan0\n";
+        assert_eq!(parse_ip(ip_addr).as_deref(), Some("198.51.100.42"));
+
+        let ip_route = "198.51.100.0/24 dev wlan0 proto kernel scope link src 198.51.100.42\n";
+        assert_eq!(parse_ip(ip_route).as_deref(), Some("198.51.100.42"));
+
+        let loopback_only = "1: lo: <LOOPBACK>\n    inet 127.0.0.1/8 scope host lo\n    inet 169.254.1.2/16 scope link\n";
+        assert_eq!(parse_ip(loopback_only), None);
     }
 
     #[test]
