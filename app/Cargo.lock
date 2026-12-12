@@ -2473,8 +2473,11 @@ dependencies = [
 name = "mistel-app"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide 0.8.9",
  "mistel-core",
  "mncf",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tauri",

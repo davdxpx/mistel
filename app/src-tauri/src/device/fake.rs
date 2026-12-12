@@ -10,7 +10,7 @@ use super::adb::{Adb, Out};
 pub struct Fake {
     pub rules: Vec<(Vec<String>, Out)>,
     /// Rules that answer in turn, the last answer again once they run out; asked before `rules`.
-    pub seqs: Vec<(Vec<String>, Vec<String>, AtomicUsize)>,
+    pub seqs: Vec<(Vec<String>, Vec<Out>, AtomicUsize)>,
     pub calls: Mutex<Vec<(String, Option<Vec<u8>>)>>,
 }
 
@@ -38,7 +38,20 @@ impl Fake {
     }
 
     /// A rule that answers in turn: the first call gets the first answer, and so on; the last one stays.
-    pub fn seq(mut self, words: Vec<&str>, answers: Vec<String>) -> Fake {
+    pub fn seq(self, words: Vec<&str>, answers: Vec<String>) -> Fake {
+        let outs = answers
+            .into_iter()
+            .map(|t| Out {
+                ok: true,
+                stdout: t.into_bytes(),
+                stderr: String::new(),
+            })
+            .collect();
+        self.seq_outs(words, outs)
+    }
+
+    /// Like [`Fake::seq`], with full [`Out`] values (for testing a failed call followed by recovery).
+    pub fn seq_outs(mut self, words: Vec<&str>, answers: Vec<Out>) -> Fake {
         self.seqs.push((
             words.into_iter().map(String::from).collect(),
             answers,
@@ -140,11 +153,7 @@ impl Adb for Fake {
             .find(|(w, _, _)| w.iter().all(|x| line.contains(x.as_str())))
             .map(|(_, a, n)| {
                 let i = n.fetch_add(1, Ordering::Relaxed).min(a.len() - 1);
-                Out {
-                    ok: true,
-                    stdout: a[i].as_bytes().to_vec(),
-                    stderr: String::new(),
-                }
+                a[i].clone()
             });
         let found = from_seq.as_ref().or_else(|| {
             self.rules
