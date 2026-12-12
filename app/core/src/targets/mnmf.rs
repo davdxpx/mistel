@@ -14,6 +14,7 @@ use mncf::zip::{Archive, Entry};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::content_patch::{recipe_layers, PatchLayer};
 use crate::dump::inspect_dump;
 use crate::error::{io_error, write_atomic, Error, Result};
 use crate::project::{
@@ -73,13 +74,18 @@ fn detect_expect_label(rel_path: &str, bytes: &[u8]) -> Result<String> {
     Ok("data".to_string())
 }
 
-fn content_recipe_belongs_to_mod(bytes: &[u8]) -> Result<bool> {
-    let text = mncf::decode(bytes)?;
-    let doc = mncf::parse_toml(&text)?;
-    let Some(layer) = doc.get("layer").and_then(Value::as_str) else {
-        return Ok(true);
-    };
-    Ok(matches!(layer.trim(), "" | "mod"))
+/// Whether a content recipe goes into the `.mnmf`: mod-layer recipes do, kit recipes (kit_content, display, or no
+/// layer at all) are the build kit's and stay out. A recipe that mixes both is refused, so it never lands half here.
+fn content_recipe_belongs_to_mod(rel: &str, bytes: &[u8]) -> Result<bool> {
+    let layers = recipe_layers(rel, bytes)?;
+    let has_mod = layers.contains(&PatchLayer::Mod);
+    if has_mod && layers.len() > 1 {
+        return Err(Error::coded(
+            "mod.kit_layer",
+            format!("{rel}: mixes mod and kit layers; a .mnmf carries mod recipes only"),
+        ));
+    }
+    Ok(has_mod)
 }
 
 /// Builds and self-verifies an unsigned `.mnmf` (`mnmf/1`) archive in memory from a project directory.
@@ -94,7 +100,7 @@ pub fn build_mnmf_bytes(project_dir: &Path) -> Result<(Vec<u8>, UniversalVerifyR
             let expect = detect_expect_label(rel, data)?;
             payload_files.push((rel.as_str(), data.as_slice(), expect));
         } else if rel.starts_with("content/") {
-            if rel.ends_with(".toml") && !content_recipe_belongs_to_mod(data)? {
+            if rel.ends_with(".toml") && !content_recipe_belongs_to_mod(rel, data)? {
                 continue;
             }
             let expect = detect_expect_label(rel, data)?;

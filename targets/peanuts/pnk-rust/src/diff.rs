@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::manifest::{KitManifest, UpdateImpact};
+use crate::manifest::{KitManifest, ModuleDigest, UpdateImpact};
 
 /// Kind of change for one module between an old and a new kit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +40,18 @@ pub fn default_module_impact(module: &str) -> UpdateImpact {
     }
 }
 
+/// Impact of a module whose digest changed. A module that declares `code_sha256` rises to `code` only when that
+/// part changed (or when only one side declares it, so the change cannot be ruled out); otherwise the declared
+/// impacts hold.
+fn modified_impact(o: &ModuleDigest, n: &ModuleDigest) -> UpdateImpact {
+    let declared = n.impact.max(o.impact);
+    match (&o.code_sha256, &n.code_sha256) {
+        (None, None) => declared,
+        (Some(a), Some(b)) if a == b => declared,
+        _ => declared.max(UpdateImpact::Code),
+    }
+}
+
 /// Computes the minimal [`UpdateImpact`] needed to update from `old` to `new`.
 pub fn diff_impact(old: &KitManifest, new: &KitManifest) -> UpdateImpact {
     diff_kits(old, new).impact
@@ -61,7 +73,7 @@ pub fn diff_kits(old: &KitManifest, new: &KitManifest) -> KitDiff {
     for name in names {
         match (old.modules.get(&name), new.modules.get(&name)) {
             (None, Some(n)) => {
-                let impact = n.impact;
+                let impact = if n.code_sha256.is_some() { n.impact.max(UpdateImpact::Code) } else { n.impact };
                 max_impact = max_impact.max(impact);
                 changes.push(ModuleChange { module: name, kind: ChangeKind::Added, impact });
             }
@@ -71,7 +83,7 @@ pub fn diff_kits(old: &KitManifest, new: &KitManifest) -> KitDiff {
                 changes.push(ModuleChange { module: name, kind: ChangeKind::Removed, impact });
             }
             (Some(o), Some(n)) if o.sha256 != n.sha256 => {
-                let impact = n.impact.max(o.impact);
+                let impact = modified_impact(o, n);
                 max_impact = max_impact.max(impact);
                 changes.push(ModuleChange { module: name, kind: ChangeKind::Modified, impact });
             }

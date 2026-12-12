@@ -28,6 +28,8 @@ pub enum Error {
     Keychain(String),
     /// The caller cancelled a long run.
     Cancelled,
+    /// A failure with a stable code that the app explains as a problem (see `problem.rs`).
+    Coded { code: &'static str, message: String },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -45,6 +47,22 @@ impl Error {
             Error::Io(_) => "io",
             Error::Keychain(_) => "keychain",
             Error::Cancelled => "cancelled",
+            Error::Coded { .. } => "coded",
+        }
+    }
+
+    /// An error with a stable problem code; the message stays the text a person reads.
+    pub fn coded(code: &'static str, message: impl Into<String>) -> Error {
+        Error::Coded { code, message: message.into() }
+    }
+
+    /// The stable code of this error, where it has one.
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Error::Mncf(e) => Some(e.code.as_str()),
+            Error::Pnk(e) => Some(e.code.as_str()),
+            Error::Coded { code, .. } => Some(code),
+            _ => None,
         }
     }
 }
@@ -62,6 +80,7 @@ impl fmt::Display for Error {
             | Error::Io(m)
             | Error::Keychain(m) => f.write_str(m),
             Error::Cancelled => f.write_str("cancelled"),
+            Error::Coded { message, .. } => f.write_str(message),
         }
     }
 }
@@ -142,15 +161,11 @@ pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> Result<()> {
 impl Serialize for Error {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut st = s.serialize_struct("Error", 3)?;
+        let mut st = s.serialize_struct("Error", 4)?;
         st.serialize_field("kind", self.kind())?;
-        let code = match self {
-            Error::Mncf(e) => Some(e.code.as_str()),
-            Error::Pnk(e) => Some(e.code.as_str()),
-            _ => None,
-        };
-        st.serialize_field("code", &code)?;
+        st.serialize_field("code", &self.code())?;
         st.serialize_field("message", &self.to_string())?;
+        st.serialize_field("problem", &crate::problem::problem_for(self))?;
         st.end()
     }
 }

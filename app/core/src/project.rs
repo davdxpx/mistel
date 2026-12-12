@@ -596,6 +596,86 @@ impl MistelProject {
     }
 }
 
+/// One device test result the creator confirmed, appended to `compat.toml` as a `[[device_reports]]` entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceReportDraft {
+    pub device: String,
+    #[serde(default)]
+    pub soc: Option<String>,
+    #[serde(default)]
+    pub gpu: Option<String>,
+    #[serde(default)]
+    pub driver: Option<String>,
+    pub game_version: String,
+    #[serde(default)]
+    pub kit_version: Option<String>,
+    #[serde(default)]
+    pub app_version: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub fps_avg: Option<f64>,
+    #[serde(default)]
+    pub fps_p1: Option<f64>,
+    #[serde(default)]
+    pub screen_shape: Option<String>,
+    #[serde(default)]
+    pub tested_on: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+impl DeviceReportDraft {
+    /// The `[[device_reports]]` block for this report.
+    pub fn to_toml(&self) -> String {
+        let mut out = String::from("[[device_reports]]\n");
+        out.push_str(&format!("device = {}\n", string(&self.device)));
+        for (k, v) in [("soc", &self.soc), ("gpu", &self.gpu), ("driver", &self.driver)] {
+            if let Some(v) = v.as_deref().filter(|v| !v.trim().is_empty()) {
+                out.push_str(&format!("{k} = {}\n", string(v)));
+            }
+        }
+        out.push_str(&format!("game_version = {}\n", string(&self.game_version)));
+        for (k, v) in [("kit_version", &self.kit_version), ("app_version", &self.app_version)] {
+            if let Some(v) = v.as_deref().filter(|v| !v.trim().is_empty()) {
+                out.push_str(&format!("{k} = {}\n", string(v)));
+            }
+        }
+        out.push_str(&format!("status = {}\n", string(&self.status)));
+        for (k, v) in [("fps_avg", self.fps_avg), ("fps_p1", self.fps_p1)] {
+            if let Some(v) = v.filter(|v| v.is_finite()) {
+                out.push_str(&format!("{k} = {:.1}\n", v));
+            }
+        }
+        for (k, v) in [("screen_shape", &self.screen_shape), ("tested_on", &self.tested_on), ("notes", &self.notes)] {
+            if let Some(v) = v.as_deref().filter(|v| !v.trim().is_empty()) {
+                out.push_str(&format!("{k} = {}\n", string(v)));
+            }
+        }
+        out
+    }
+}
+
+/// Appends a confirmed device report to the project's `compat.toml` and checks that the file is still valid
+/// `pnk-compat/1`; if it is not, nothing is written (`compat.invalid`). Returns the new file text.
+pub fn append_device_report(project_dir: &Path, draft: &DeviceReportDraft) -> Result<String> {
+    let path = project_dir.join("compat.toml");
+    let old = std::fs::read(&path).map_err(|e| io_error(&path, &e))?;
+    let mut text = mncf::decode(&old)?;
+    while text.ends_with("\n\n") {
+        text.pop();
+    }
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push('\n');
+    text.push_str(&draft.to_toml());
+    pnk::parse_compat_report(text.as_bytes())
+        .map_err(|e| Error::coded("compat.invalid", format!("compat.toml with the new report: {e}")))?;
+    write_atomic(&path, text.as_bytes())?;
+    Ok(text)
+}
+
 /// Validates a Mistel project directory tree, enforcing zero-game-data, symlink/path safety,
 /// size limits, and loading either `mistel.toml` (`mistel-project/1`) or legacy `kit.toml` (`pnk/1`).
 pub fn validate_project_tree(project_dir: &Path) -> Result<ProjectTree> {
@@ -942,7 +1022,10 @@ pub fn ensure_output_outside_project(project_dir: &Path, output_path: &Path) -> 
             let check_parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
             if let Ok(canon_parent) = std::fs::canonicalize(check_parent) {
                 if canon_parent.starts_with(&canon_proj) {
-                    return Err(Error::Value("output_path must not be placed inside project_dir".into()));
+                    return Err(Error::coded(
+                        "export.output_inside",
+                        "output_path must not be placed inside project_dir",
+                    ));
                 }
             }
         }
@@ -1278,5 +1361,45 @@ runtime_tuning = true
         assert!(reloaded.mnmf.is_some());
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod device_report_tests {
+    use super::*;
+
+    #[test]
+    fn device_reports_append_and_bad_ones_leave_the_file_alone() {
+        let dir = std::env::temp_dir().join(format!("mistel-device-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = "format = \"pnk-compat/1\"\n\n[overall]\nstatus = \"boots\"\nconfidence = \"experimental\"\n";
+        std::fs::write(dir.join("compat.toml"), start).unwrap();
+        let draft = DeviceReportDraft {
+            device: "Example Handheld".into(),
+            soc: None,
+            gpu: Some("Example GPU".into()),
+            driver: Some("Example driver".into()),
+            game_version: "1.0.2".into(),
+            kit_version: Some("1.0.1".into()),
+            app_version: None,
+            status: "playable".into(),
+            fps_avg: Some(59.64),
+            fps_p1: Some(f64::NAN),
+            screen_shape: Some("20:9".into()),
+            tested_on: None,
+            notes: None,
+        };
+        let text = append_device_report(&dir, &draft).unwrap();
+        assert!(text.contains("[[device_reports]]\ndevice = \"Example Handheld\""));
+        assert!(text.contains("fps_avg = 59.6\n"));
+        assert!(!text.contains("fps_p1"));
+        assert_eq!(std::fs::read_to_string(dir.join("compat.toml")).unwrap(), text);
+
+        let bad = DeviceReportDraft { status: "great".into(), ..draft };
+        let err = append_device_report(&dir, &bad).unwrap_err();
+        assert_eq!(err.code(), Some("compat.invalid"));
+        assert_eq!(std::fs::read_to_string(dir.join("compat.toml")).unwrap(), text);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

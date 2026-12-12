@@ -196,7 +196,12 @@ public final class KitManifest {
             if (impact == null) {
                 throw new PnkException("schema:modules.impact", modName + ": unknown impact: " + impactStr);
             }
-            modules.put(modName, new ModuleDigest(sha256, impact));
+            String codeSha256 = PnkUtf8.optStr(m, "code_sha256", scope);
+            if (codeSha256 != null && !PnkUtf8.isHex(codeSha256, 64, 64, true)) {
+                throw new PnkException("schema:modules.code_sha256",
+                        modName + ": code_sha256 must be 64 lower-case hex digits");
+            }
+            modules.put(modName, new ModuleDigest(sha256, impact, codeSha256));
         }
         if (!modules.containsKey("profile")) {
             throw new PnkException("schema:modules", "[modules] must include `profile`");

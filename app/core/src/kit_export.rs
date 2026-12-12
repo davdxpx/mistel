@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use mncf::base64;
-use mncf::signature::{public_key, TrustList};
+use mncf::signature::{public_key, sha256_hex, TrustList};
 use mncf::value::Value;
 use mncf::write::string;
 use pnk::container::module_for_path;
@@ -21,6 +21,7 @@ use pnk::diff::default_module_impact;
 use pnk::{canonical_module_digest, sign_kit_toml, TrustPolicy, UpdateImpact, MAX_ARCHIVE_BYTES, MAX_MANIFEST_BYTES};
 use serde::{Deserialize, Serialize};
 
+use crate::content_patch::{recipe_layers, PatchLayer};
 use crate::error::{io_error, write_atomic, Error, Result};
 use crate::kit_verify::{verify_kit_bytes, KitVerifyReport};
 use crate::project::{ensure_output_outside_project, validate_project_tree, write_deterministic_zip};
@@ -33,6 +34,9 @@ pub struct ExportedModuleDigest {
     pub sha256: String,
     pub impact: String,
     pub file_count: usize,
+    /// Digest of the rewriter-relevant part (display: `[resolution]` and `[camera]`), when the module has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_sha256: Option<String>,
 }
 
 /// Structured result returned by [`export_peanuts_kit`].
@@ -117,19 +121,56 @@ fn extract_impact_overrides(doc: &mncf::Table) -> Result<BTreeMap<String, Update
     Ok(overrides)
 }
 
-fn display_module_impact(files: &[(&str, &[u8])]) -> UpdateImpact {
-    for &(rel, data) in files {
-        if rel == "display/screen.toml" {
-            if let Ok(text) = mncf::decode(data) {
-                if let Ok(doc) = mncf::parse_toml(&text) {
-                    if doc.get("resolution").is_some() || doc.get("camera").is_some() {
-                        return UpdateImpact::Code;
-                    }
-                }
-            }
+/// Digest of the part of `display/screen.toml` whose change needs the rewriter: its `[resolution]` and `[camera]`
+/// tables, in a canonical form (sorted keys, typed values), so that comments, spacing and key order do not count.
+/// `None` when neither table is present. Written into `[modules]` as `display.code_sha256`; the diff raises the
+/// display module to `code` only when this digest changes (pnk/1 section 9, doc 04).
+pub fn display_code_digest(files: &[(&str, &[u8])]) -> Result<Option<String>> {
+    let Some(&(_, data)) = files.iter().find(|(rel, _)| *rel == "display/screen.toml") else {
+        return Ok(None);
+    };
+    let doc = mncf::parse_toml(&mncf::decode(data)?)?;
+    let mut canon = String::new();
+    for name in ["camera", "resolution"] {
+        if let Some(v) = doc.get(name) {
+            canon.push_str(&format!("[{name}]\n"));
+            canonical_value(v, &mut canon);
+            canon.push('\n');
         }
     }
-    default_module_impact("display")
+    Ok((!canon.is_empty()).then(|| sha256_hex(canon.as_bytes())))
+}
+
+fn canonical_value(v: &Value, out: &mut String) {
+    match v {
+        Value::Str(s) => out.push_str(&string(s)),
+        Value::Int(i) => out.push_str(&i.to_string()),
+        Value::Float(f) => out.push_str(&format!("{f:?}")),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Datetime(d) => out.push_str(d),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical_value(item, out);
+            }
+            out.push(']');
+        }
+        Value::Table(t) => {
+            let mut keys: Vec<(&str, &Value)> = t.iter().collect();
+            keys.sort_by(|a, b| a.0.cmp(b.0));
+            out.push('{');
+            for (k, v) in keys {
+                out.push_str(&string(k));
+                out.push('=');
+                canonical_value(v, out);
+                out.push(';');
+            }
+            out.push('}');
+        }
+    }
 }
 
 fn with_signers(text: &str, signer_pubkeys: &[[u8; 32]]) -> String {
@@ -187,16 +228,11 @@ fn emit_canonical_kit_toml(
         let mut sorted = files.clone();
         sorted.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
         let sha256 = canonical_module_digest(&sorted);
-        let impact = impact_overrides.get(module).copied().unwrap_or_else(|| {
-            if module == "display" {
-                display_module_impact(&sorted)
-            } else {
-                default_module_impact(module)
-            }
-        });
+        let impact = impact_overrides.get(module).copied().unwrap_or_else(|| default_module_impact(module));
+        let code_sha256 = if module == "display" { display_code_digest(&sorted)? } else { None };
         digests.insert(
             module.clone(),
-            ExportedModuleDigest { sha256, impact: impact.as_str().to_string(), file_count: sorted.len() },
+            ExportedModuleDigest { sha256, impact: impact.as_str().to_string(), file_count: sorted.len(), code_sha256 },
         );
     }
 
@@ -204,7 +240,15 @@ fn emit_canonical_kit_toml(
     let mut out = if signer_pubkeys.is_empty() { stripped } else { with_signers(&stripped, signer_pubkeys) };
     out.push_str("\n\n[modules]\n");
     for (module, info) in &digests {
-        out.push_str(&format!("{module} = {{ sha256 = \"{}\", impact = \"{}\" }}\n", info.sha256, info.impact));
+        match &info.code_sha256 {
+            Some(code) => out.push_str(&format!(
+                "{module} = {{ sha256 = \"{}\", impact = \"{}\", code_sha256 = \"{code}\" }}\n",
+                info.sha256, info.impact
+            )),
+            None => {
+                out.push_str(&format!("{module} = {{ sha256 = \"{}\", impact = \"{}\" }}\n", info.sha256, info.impact))
+            }
+        }
     }
     if out.len() > MAX_MANIFEST_BYTES {
         return Err(Error::Value(format!(
@@ -241,6 +285,18 @@ fn write_pnk_zip(
     write_deterministic_zip(&ordered, MAX_ARCHIVE_BYTES)
 }
 
+/// A build kit carries kit recipes only: kit_content and display. A mod recipe (or a recipe that mixes one in) is the
+/// Mod editor's and would otherwise ship inside the kit and apply as kit content on every device.
+fn ensure_kit_recipe(rel: &str, bytes: &[u8]) -> Result<()> {
+    if recipe_layers(rel, bytes)?.contains(&PatchLayer::Mod) {
+        return Err(Error::coded(
+            "kit.mod_layer",
+            format!("{rel}: layer mod is not allowed in a .pnk; mod recipes belong in a .mnmf"),
+        ));
+    }
+    Ok(())
+}
+
 fn build_peanuts_kit_bytes_inner(
     project_dir: &Path,
     seeds: &[[u8; 32]],
@@ -256,6 +312,9 @@ fn build_peanuts_kit_bytes_inner(
     for (rel, data) in &tree.files {
         let module = module_for_path(rel)
             .ok_or_else(|| Error::Value(format!("file {rel:?} does not belong to a recognized .pnk module")))?;
+        if rel.starts_with("content/") && rel.ends_with(".toml") {
+            ensure_kit_recipe(rel, data)?;
+        }
         module_entries.entry(module.to_string()).or_default().push((rel.as_str(), data.as_slice()));
         if rel == "compat.toml" {
             compat_toml = Some(data.as_slice());
@@ -651,7 +710,7 @@ mod tests {
             export_peanuts_kit(&project, &root.join("unsigned.pnk"), ExportOptions { dry_run: true }).unwrap();
         assert_eq!(unsigned.modules["display"].impact, "content");
 
-        // Adding [resolution] elevates display module update impact to code
+        // Adding [resolution] adds a code part to the display module
         write_file(
             &project.join("display/screen.toml"),
             b"format = \"pnk-display/1\"\n\n[support]\nmin_aspect = 1.0\nmax_aspect = 2.4\nmodes = [\"native_fill\", \"16:9\"]\ngrade = \"full\"\n\n[resolution]\nstrategy = \"hor_plus_vert_plus\"\nbase_handheld = [1280, 720]\nbase_docked = [1920, 1080]\nalign = 8\n",
@@ -666,13 +725,78 @@ mod tests {
         let rep =
             export_signed_peanuts_kit(&project, &signed_pnk, ExportOptions::default(), &[seed], Some(&trust)).unwrap();
         assert!(rep.ok && rep.written && rep.signed);
-        assert_eq!(rep.modules["display"].impact, "code");
+        // [resolution] no longer makes the declared impact code: the rewriter part travels as code_sha256 and the
+        // diff decides by change.
+        assert_eq!(rep.modules["display"].impact, "content");
+        assert!(rep.modules["display"].code_sha256.is_some());
         assert_eq!(rep.verification.trust_tier, "trusted_creator");
         assert!(rep.verification.signature.present);
         assert!(rep.verification.signature.second_entry);
         assert!(rep.verification.signature.stored_uncompressed);
         assert_eq!(rep.verification.signature.status, "verified");
         assert_eq!(rep.verification.signature.signers, vec!["Demo Creator".to_string()]);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn display_impact_follows_the_changed_tables_not_their_presence() {
+        let root = temp_dir("display-impact-by-change");
+        let project = root.join("project");
+        create_full_synthetic_project(&project, "1.0.0");
+        let screen = |ui_margin: &str, align: u32| {
+            format!(
+                "format = \"pnk-display/1\"\n\n[support]\nmin_aspect = 1.0\nmax_aspect = 2.4\nmodes = [\"native_fill\", \"16:9\"]\ngrade = \"full\"\n\n# a comment\n[resolution]\nstrategy = \"hor_plus_vert_plus\"\nbase_handheld = [1280, 720]\nalign = {align}\n\n[ui]\nmode = \"reanchor\"\nsafe_area_margin_pct = {ui_margin}\n"
+            )
+        };
+        let build = |name: &str, body: String| {
+            write_file(&project.join("display/screen.toml"), body.as_bytes());
+            let out = root.join(name);
+            export_peanuts_kit(&project, &out, ExportOptions::default()).unwrap();
+            std::fs::read(out).unwrap()
+        };
+        let v1 = build("v1.pnk", screen("1.5", 8));
+        let v2 = build("v2.pnk", screen("2.5", 8)); // only [ui] changed
+        let v3 = build("v3.pnk", screen("2.5", 16)); // [resolution] changed
+
+        let ui_only = crate::kit_verify::diff_kit_bytes(&v1, &v2).unwrap();
+        assert_eq!(ui_only.impact, "content", "a UI-only display change must not ask for an Update pack");
+        let res = crate::kit_verify::diff_kit_bytes(&v2, &v3).unwrap();
+        assert_eq!(res.impact, "code");
+
+        // Comments, spacing and key order inside [resolution] do not count as a change.
+        let reordered = "format = \"pnk-display/1\"\n\n[support]\nmin_aspect = 1.0\nmax_aspect = 2.4\nmodes = [\"native_fill\", \"16:9\"]\ngrade = \"full\"\n\n[resolution]\nalign = 16\nbase_handheld = [ 1280, 720 ]\nstrategy = \"hor_plus_vert_plus\"\n\n[ui]\nmode = \"reanchor\"\nsafe_area_margin_pct = 3.5\n".to_string();
+        let v4 = build("v4.pnk", reordered);
+        assert_eq!(crate::kit_verify::diff_kit_bytes(&v3, &v4).unwrap().impact, "content");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn kit_export_refuses_mod_and_unknown_recipe_layers() {
+        let root = temp_dir("kit-layer-guard");
+        let project = root.join("project");
+        create_full_synthetic_project(&project, "1.0.0");
+        let recipe = |layer: &str| {
+            format!(
+                "format = \"mistel-content-patch/1\"\n{layer}\n[[patch]]\nid = \"x\"\nkind = \"msbt\"\ntarget = \"romfs:UI/Common.msbt\"\nexpect_format = \"msbt\"\n"
+            )
+        };
+        let out = root.join("out.pnk");
+        write_file(&project.join("content/extra.toml"), recipe("layer = \"mod\"").as_bytes());
+        let err = export_peanuts_kit(&project, &out, ExportOptions { dry_run: true }).unwrap_err();
+        assert_eq!(err.code(), Some("kit.mod_layer"));
+        assert!(err.to_string().contains("content/extra.toml"));
+
+        write_file(&project.join("content/extra.toml"), recipe("layer = \"mod_content\"").as_bytes());
+        let err = export_peanuts_kit(&project, &out, ExportOptions { dry_run: true }).unwrap_err();
+        assert_eq!(err.code(), Some("recipe.unknown_layer"));
+
+        // The patcher's aliases hold here too: `kit` is kit_content, no layer at all is kit_content.
+        write_file(&project.join("content/extra.toml"), recipe("layer = \"kit\"").as_bytes());
+        assert!(export_peanuts_kit(&project, &out, ExportOptions { dry_run: true }).is_ok());
+        write_file(&project.join("content/extra.toml"), recipe("").as_bytes());
+        assert!(export_peanuts_kit(&project, &out, ExportOptions { dry_run: true }).is_ok());
 
         std::fs::remove_dir_all(&root).unwrap();
     }

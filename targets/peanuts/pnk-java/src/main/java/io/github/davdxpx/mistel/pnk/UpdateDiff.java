@@ -119,7 +119,8 @@ public final class UpdateDiff {
             ModuleDigest oldMod = oldManifest.modules().get(name);
             ModuleDigest newMod = newManifest.modules().get(name);
             if (oldMod == null && newMod != null) {
-                UpdateImpact imp = newMod.impact();
+                UpdateImpact imp = newMod.codeSha256() != null
+                        ? UpdateImpact.max(newMod.impact(), UpdateImpact.CODE) : newMod.impact();
                 maxImpact = UpdateImpact.max(maxImpact, imp);
                 changes.add(new ModuleChange(name, ChangeKind.ADDED, imp));
             } else if (oldMod != null && newMod == null) {
@@ -127,7 +128,7 @@ public final class UpdateDiff {
                 maxImpact = UpdateImpact.max(maxImpact, imp);
                 changes.add(new ModuleChange(name, ChangeKind.REMOVED, imp));
             } else if (oldMod != null && newMod != null && !oldMod.sha256().equals(newMod.sha256())) {
-                UpdateImpact imp = UpdateImpact.max(newMod.impact(), oldMod.impact());
+                UpdateImpact imp = modifiedImpact(oldMod, newMod);
                 maxImpact = UpdateImpact.max(maxImpact, imp);
                 changes.add(new ModuleChange(name, ChangeKind.MODIFIED, imp));
             }
@@ -145,5 +146,22 @@ public final class UpdateDiff {
         }
 
         return new Result(maxImpact, changes, metadataChanged);
+    }
+
+    /**
+     * Impact of a module whose digest changed. A module that declares {@code code_sha256} rises to {@code code} only
+     * when that part changed, or when only one side declares it; otherwise the declared impacts hold.
+     */
+    static UpdateImpact modifiedImpact(ModuleDigest oldMod, ModuleDigest newMod) {
+        UpdateImpact declared = UpdateImpact.max(newMod.impact(), oldMod.impact());
+        String a = oldMod.codeSha256();
+        String b = newMod.codeSha256();
+        if (a == null && b == null) {
+            return declared;
+        }
+        if (a != null && a.equals(b)) {
+            return declared;
+        }
+        return UpdateImpact.max(declared, UpdateImpact.CODE);
     }
 }

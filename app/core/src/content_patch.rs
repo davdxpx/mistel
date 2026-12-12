@@ -2117,7 +2117,9 @@ impl PatchLayer {
         }
     }
 
-    fn parse(s: &str) -> Option<Self> {
+    /// The one reading of a layer name, shared by the patcher and both exporters (`kit` and `content` are kit_content,
+    /// `mnmf` is mod).
+    pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "display" => Some(Self::Display),
             "kit_content" | "content" | "kit" => Some(Self::KitContent),
@@ -2323,6 +2325,39 @@ fn parse_entries_table(kind: PatchKind, table: &TomlTable, scope: &str) -> Resul
 }
 
 /// Parses a `mistel-content-patch/1` TOML recipe from bytes.
+/// Every layer a recipe file uses: its top-level `layer` (missing means kit_content) and any per-patch `layer`. This
+/// is the same reading the patcher uses, so a recipe lands in the same domain when it is merged and when it is
+/// exported. An unknown name is a `recipe.unknown_layer` error.
+pub fn recipe_layers(source: &str, bytes: &[u8]) -> Result<Vec<PatchLayer>> {
+    let text = mncf::decode(bytes)?;
+    let doc = mncf::parse_toml(&text)?;
+    let read = |v: &TomlValue, scope: &str| -> Result<PatchLayer> {
+        let s = v.as_str().ok_or_else(|| Error::Value(format!("{scope}: `layer` must be a string")))?;
+        PatchLayer::parse(s).ok_or_else(|| {
+            Error::coded(
+                "recipe.unknown_layer",
+                format!("{scope}: unknown layer {s:?} (expected display, kit_content, or mod)"),
+            )
+        })
+    };
+    let default_layer = match doc.get("layer") {
+        None => PatchLayer::KitContent,
+        Some(v) => read(v, source)?,
+    };
+    let mut out = vec![default_layer];
+    if let Some(items) = doc.get("patch").and_then(TomlValue::as_array) {
+        for (idx, item) in items.iter().enumerate() {
+            if let Some(v) = item.as_table().and_then(|t| t.get("layer")) {
+                let l = read(v, &format!("{source}:patch[{idx}]"))?;
+                if !out.contains(&l) {
+                    out.push(l);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn parse_recipe_bytes(source: &str, bytes: &[u8]) -> Result<ParsedRecipe> {
     let text = mncf::decode(bytes)?;
     let doc = mncf::parse_toml(&text)?;
@@ -2340,7 +2375,10 @@ pub fn parse_recipe_bytes(source: &str, bytes: &[u8]) -> Result<ParsedRecipe> {
         Some(v) => {
             let s = v.as_str().ok_or_else(|| Error::Value(format!("{source}: `layer` must be a string")))?;
             PatchLayer::parse(s).ok_or_else(|| {
-                Error::Value(format!("{source}: unknown layer {s:?} (expected display, kit_content, or mod)"))
+                Error::coded(
+                    "recipe.unknown_layer",
+                    format!("{source}: unknown layer {s:?} (expected display, kit_content, or mod)"),
+                )
             })?
         }
     };
@@ -2370,7 +2408,8 @@ pub fn parse_recipe_bytes(source: &str, bytes: &[u8]) -> Result<ParsedRecipe> {
                 None => default_layer,
                 Some(v) => {
                     let s = v.as_str().ok_or_else(|| Error::Value(format!("{scope}: `layer` must be a string")))?;
-                    PatchLayer::parse(s).ok_or_else(|| Error::Value(format!("{scope}: unknown layer {s:?}")))?
+                    PatchLayer::parse(s)
+                        .ok_or_else(|| Error::coded("recipe.unknown_layer", format!("{scope}: unknown layer {s:?}")))?
                 }
             };
             let kind_str = t

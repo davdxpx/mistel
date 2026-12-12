@@ -106,6 +106,9 @@ pub struct TargetValidation {
     pub allowed: bool,
     pub save_isolation: SaveIsolation,
     pub note: String,
+    /// True only when the target was found and checked on a device (or as a local runtime), not just allowlisted.
+    #[serde(default)]
+    pub checked_on_device: bool,
 }
 
 /// Aggregated discovery output across backends, including non-fatal diagnostics.
@@ -279,11 +282,15 @@ pub fn check_android_package(package: &str) -> Result<()> {
     if is_allowed_android_package(package) {
         Ok(())
     } else if package == ANDROID_RELEASE_BUILD {
-        Err(Error::Value(
-            "Mistel sends nothing to the release build of Peanuts Native (dev.nxnative.android.peanuts)".into(),
+        Err(Error::coded(
+            "lab.release_refused",
+            "Mistel sends nothing to the release build of Peanuts Native (dev.nxnative.android.peanuts)",
         ))
     } else {
-        Err(Error::Value(format!("{package:?} is not an allowlisted Peanuts Native test or developer build")))
+        Err(Error::coded(
+            "lab.not_allowlisted",
+            format!("{package:?} is not an allowlisted Peanuts Native test or developer build"),
+        ))
     }
 }
 
@@ -983,6 +990,7 @@ impl LabBackend for AndroidAdbBackend {
                     allowed: true,
                     save_isolation: SaveIsolation::android_dm_save(),
                     note: "package allowlisted with DM_SAVE isolation".to_string(),
+                    checked_on_device: false,
                 }));
             };
             if let Err(e) = check_android_package(package) {
@@ -997,6 +1005,7 @@ impl LabBackend for AndroidAdbBackend {
                         allowed: true,
                         save_isolation: found.save_isolation.clone(),
                         note: format!("verified debuggable test package on device {serial} with DM_SAVE isolation"),
+                        checked_on_device: true,
                     }));
                 }
                 return Some(Err(Error::Value(
@@ -1017,6 +1026,7 @@ impl LabBackend for AndroidAdbBackend {
                 allowed: true,
                 save_isolation: SaveIsolation::android_dm_save(),
                 note: "package allowlisted with DM_SAVE isolation".to_string(),
+                checked_on_device: false,
             }));
         }
         None
@@ -1035,7 +1045,7 @@ impl LabBackend for AndroidAdbBackend {
             Err(e) => return Some(Err(e)),
         };
         let Some(adb) = &self.adb_path else {
-            return Some(Err(Error::Value("adb executable not found".into())));
+            return Some(Err(Error::coded("lab.adb_missing", "adb executable not found")));
         };
         let Some(filename) = artifact_path.file_name().and_then(|s| s.to_str()) else {
             return Some(Err(Error::Value(format!("artifact path {} has no filename", artifact_path.display()))));
@@ -1144,7 +1154,7 @@ impl LabBackend for AndroidAdbBackend {
             Err(e) => return Some(Err(e)),
         };
         let Some(adb) = &self.adb_path else {
-            return Some(Err(Error::Value("adb executable not found".into())));
+            return Some(Err(Error::coded("lab.adb_missing", "adb executable not found")));
         };
         let canonical_target = format!("android-adb:{serial}:{package}");
         let remote_dir = format!("files/seeds/{title_id}");
@@ -1324,7 +1334,7 @@ impl LabBackend for AndroidAdbBackend {
             Err(e) => return Some(Err(e)),
         };
         let Some(adb) = &self.adb_path else {
-            return Some(Err(Error::Value("adb executable not found".into())));
+            return Some(Err(Error::coded("lab.adb_missing", "adb executable not found")));
         };
 
         let canonical_target = format!("android-adb:{serial}:{package}");
@@ -1878,6 +1888,7 @@ impl LabBackend for DesktopLocalBackend {
                     allowed: true,
                     save_isolation: SaveIsolation::desktop_sandbox(&spec.save_sandbox_dir),
                     note: "verified local test runtime with isolated DM_SAVE sandbox".to_string(),
+                    checked_on_device: true,
                 }),
                 Err(msg) => Err(Error::Value(msg)),
             });

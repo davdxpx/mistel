@@ -110,7 +110,12 @@ fn types_serialize_for_the_window() {
     assert_eq!(json["files"][0]["fits"][0]["cheats"][0]["state"], "fits");
     assert_eq!(json["games"][0]["game_id"], GAME_ID);
     let err = serde_json::to_value(Error::Mncf(mncf::MncfError::new("format", "x"))).unwrap();
-    assert_eq!(err, serde_json::json!({"kind": "mncf", "code": "format", "message": "format: x"}));
+    assert_eq!(err["kind"], "mncf");
+    assert_eq!(err["code"], "format");
+    assert_eq!(err["message"], "format: x");
+    // Every error also carries the problem the app shows for it, with the message as its detail.
+    assert_eq!(err["problem"]["detail"], "format: x");
+    assert_eq!(err["problem"]["code"], "format");
     std::fs::remove_dir_all(root).unwrap();
 }
 

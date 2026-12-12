@@ -638,6 +638,49 @@ fn multi_version_build_resolution_covers_all_modes_and_fallback() {
 }
 
 #[test]
+fn display_code_part_decides_its_impact() {
+    let base_files = sample_payload_files(false);
+    let base_refs: Vec<(&str, &[u8])> = base_files.iter().map(|(p, b)| (*p, b.as_slice())).collect();
+    let base =
+        parse_kit_manifest(build_full_kit_toml(false, true, &compute_modules_toml(&base_refs)).as_bytes()).unwrap();
+    let with = |sha: char, code: Option<char>| {
+        let mut m = base.clone();
+        m.modules.insert(
+            "display".to_string(),
+            pnk::ModuleDigest {
+                sha256: sha.to_string().repeat(64),
+                impact: UpdateImpact::Content,
+                code_sha256: code.map(|c| c.to_string().repeat(64)),
+            },
+        );
+        m
+    };
+    // Same code part, other UI rules: the declared content impact holds.
+    assert_eq!(diff_impact(&with('a', Some('c')), &with('b', Some('c'))), UpdateImpact::Content);
+    // The [resolution] / [camera] part changed: code.
+    assert_eq!(diff_impact(&with('a', Some('c')), &with('b', Some('e'))), UpdateImpact::Code);
+    // Only one side declares the part: the change cannot be ruled out, so code.
+    assert_eq!(diff_impact(&with('a', None), &with('b', Some('c'))), UpdateImpact::Code);
+    // Neither side declares it: the old behaviour, the declared impact.
+    assert_eq!(diff_impact(&with('a', None), &with('b', None)), UpdateImpact::Content);
+    // A newly added display module with a code part needs the rewriter.
+    let mut without = base.clone();
+    without.modules.remove("display");
+    assert_eq!(diff_impact(&without, &with('b', Some('c'))), UpdateImpact::Code);
+
+    // The manifest reader takes code_sha256 and refuses a malformed one.
+    let toml = build_full_kit_toml(false, true, &compute_modules_toml(&base_refs));
+    let line = toml.lines().find(|l| l.starts_with("display")).unwrap().to_string();
+    let good = toml.replace(&line, &line.replace(" }", &format!(", code_sha256 = \"{}\" }}", "d".repeat(64))));
+    assert_eq!(
+        parse_kit_manifest(good.as_bytes()).unwrap().modules["display"].code_sha256.as_deref(),
+        Some("d".repeat(64).as_str())
+    );
+    let bad = toml.replace(&line, &line.replace(" }", ", code_sha256 = \"XYZ\" }"));
+    assert_eq!(parse_kit_manifest(bad.as_bytes()).unwrap_err().code, "schema:modules.code_sha256");
+}
+
+#[test]
 fn granular_update_impact_diff_ordering() {
     let base_files = sample_payload_files(false);
     let base_refs: Vec<(&str, &[u8])> = base_files.iter().map(|(p, b)| (*p, b.as_slice())).collect();

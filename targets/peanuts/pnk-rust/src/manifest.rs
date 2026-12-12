@@ -268,6 +268,10 @@ impl UpdateImpact {
 pub struct ModuleDigest {
     pub sha256: String,
     pub impact: UpdateImpact,
+    /// Optional digest of the part of the module whose change needs the rewriter (for `display`: the
+    /// `[resolution]` and `[camera]` tables of `display/screen.toml`). When it differs between two kits, the module's
+    /// update impact rises to `code`; when it is equal, the declared impact holds.
+    pub code_sha256: Option<String>,
 }
 
 /// Parsed `kit.toml` manifest (`pnk/1`).
@@ -375,7 +379,19 @@ fn parse_modules(doc: &Table) -> Result<BTreeMap<String, ModuleDigest>, PnkError
         let impact = UpdateImpact::parse(impact_str).ok_or_else(|| {
             PnkError::new("schema:modules.impact", format!("{}: unknown impact {:?}", name, impact_str))
         })?;
-        modules.insert(name.to_string(), ModuleDigest { sha256: sha256.to_string(), impact });
+        let code_sha256 = match m.get("code_sha256") {
+            None => None,
+            Some(v) => {
+                let c = v.as_str().filter(|c| is_hex(c, 64, 64, true)).ok_or_else(|| {
+                    PnkError::new(
+                        "schema:modules.code_sha256",
+                        format!("{}: code_sha256 must be 64 lower-case hex digits", name),
+                    )
+                })?;
+                Some(c.to_string())
+            }
+        };
+        modules.insert(name.to_string(), ModuleDigest { sha256: sha256.to_string(), impact, code_sha256 });
     }
     if !modules.contains_key("profile") {
         return Err(PnkError::new("schema:modules", "[modules] must include `profile`"));
