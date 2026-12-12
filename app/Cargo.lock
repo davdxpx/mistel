@@ -2488,6 +2488,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mistel-cli"
+version = "0.1.0"
+dependencies = [
+ "mistel-core",
+ "mncf",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mistel-core"
 version = "0.1.0"
 dependencies = [
