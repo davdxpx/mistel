@@ -10,20 +10,17 @@
 //! Signing is never performed here; signing a `.pnk` remains a separate human-only step.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use mncf::value::Value;
-use mncf::zip::crc32;
 use pnk::container::module_for_path;
 use pnk::diff::default_module_impact;
-use pnk::{
-    canonical_module_digest, is_valid_entry_path, TrustPolicy, UpdateImpact, MAX_ARCHIVE_BYTES, MAX_ENTRIES,
-    MAX_MANIFEST_BYTES, MAX_UNPACKED_BYTES,
-};
+use pnk::{canonical_module_digest, TrustPolicy, UpdateImpact, MAX_ARCHIVE_BYTES, MAX_MANIFEST_BYTES};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{io_error, read, write_atomic, Error, Result};
-use crate::kit_verify::{is_forbidden_pnk_entry, verify_kit_bytes, KitVerifyReport};
+use crate::error::{io_error, write_atomic, Error, Result};
+use crate::kit_verify::{verify_kit_bytes, KitVerifyReport};
+use crate::project::{ensure_output_outside_project, validate_project_tree, write_deterministic_zip};
 use crate::text::lines;
 
 /// One exported module's canonical SHA-256 digest, impact class, and file count.
@@ -56,124 +53,6 @@ pub struct KitExportReport {
 #[derive(Debug, Clone, Default)]
 pub struct ExportOptions {
     pub dry_run: bool,
-}
-
-fn is_manifest_or_tsv(rel_path: &str) -> bool {
-    rel_path.ends_with(".toml") || rel_path.ends_with(".tsv")
-}
-
-/// Recursively collects regular files under `project_dir` as `(archive_path, absolute_path)`,
-/// refusing symlinks, path traversal, forbidden game/key files, `kit.sig`, and unrecognized entries.
-fn collect_project_files(project_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
-    let meta = std::fs::symlink_metadata(project_dir).map_err(|e| io_error(project_dir, &e))?;
-    if !meta.is_dir() {
-        return Err(Error::Value(format!("{} is not a directory", project_dir.display())));
-    }
-
-    let mut files = BTreeMap::new();
-    let mut stack: Vec<(PathBuf, String)> = vec![(project_dir.to_path_buf(), String::new())];
-
-    while let Some((dir, prefix)) = stack.pop() {
-        let rd = std::fs::read_dir(&dir).map_err(|e| io_error(&dir, &e))?;
-        let mut entries = Vec::new();
-        for item in rd {
-            entries.push(item.map_err(|e| io_error(&dir, &e))?);
-        }
-        entries.sort_by_key(|e| e.file_name());
-
-        for entry in entries {
-            let abs = entry.path();
-            let raw_name = entry.file_name();
-            let Some(name) = raw_name.to_str() else {
-                return Err(Error::Value(format!("non-UTF-8 file name in project directory: {}", abs.display())));
-            };
-            let rel = if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
-
-            if is_forbidden_pnk_entry(&rel) {
-                return Err(Error::Value(format!(
-                    "zero-game-data violation: forbidden game file or key {rel:?} cannot be exported"
-                )));
-            }
-
-            let meta = std::fs::symlink_metadata(&abs).map_err(|e| io_error(&abs, &e))?;
-            if meta.file_type().is_symlink() {
-                return Err(Error::Value(format!("symbolic links are not allowed in kit projects: {rel:?}")));
-            }
-
-            if meta.is_dir() {
-                if !is_valid_entry_path(&rel, false) {
-                    return Err(Error::Value(format!("invalid project directory path {rel:?}")));
-                }
-                if prefix.is_empty()
-                    && !matches!(
-                        name,
-                        "profile" | "shaders" | "seeds" | "display" | "presets" | "ux" | "content" | "mods" | "readers"
-                    )
-                {
-                    return Err(Error::Value(format!(
-                        "unrecognized top-level directory {name:?} in kit project (expected module directories such as profile/, shaders/, seeds/, display/, presets/, ux/, content/, mods/, readers/)"
-                    )));
-                }
-                stack.push((abs, rel));
-            } else if meta.is_file() {
-                if !is_valid_entry_path(&rel, false) {
-                    return Err(Error::Value(format!("invalid archive path {rel:?}")));
-                }
-                if rel == "kit.sig" {
-                    return Err(Error::Value(
-                        "kit.sig cannot be packaged by unsigned export; sign the exported .pnk separately".into(),
-                    ));
-                }
-                if rel != "kit.toml" && module_for_path(&rel).is_none() {
-                    return Err(Error::Value(format!(
-                        "file {rel:?} does not belong to kit.toml or a recognized .pnk module"
-                    )));
-                }
-                if files.len() >= MAX_ENTRIES {
-                    return Err(Error::Value(format!("kit project exceeds maximum of {MAX_ENTRIES} entries")));
-                }
-                files.insert(rel, abs);
-            } else {
-                return Err(Error::Value(format!("unsupported non-regular file in kit project: {rel:?}")));
-            }
-        }
-    }
-
-    if !files.contains_key("kit.toml") {
-        return Err(Error::Value(format!("kit project {} is missing kit.toml", project_dir.display())));
-    }
-    Ok(files)
-}
-
-fn read_project_entries(files: &BTreeMap<String, PathBuf>) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut contents = BTreeMap::new();
-    let mut total_unpacked = 0usize;
-
-    for (rel, abs) in files {
-        let meta = std::fs::metadata(abs).map_err(|e| io_error(abs, &e))?;
-        let single_limit = if is_manifest_or_tsv(rel) { MAX_MANIFEST_BYTES } else { MAX_UNPACKED_BYTES };
-        if meta.len() > single_limit as u64 {
-            return Err(Error::Value(format!(
-                "{rel}: size {} bytes exceeds limit of {single_limit} bytes",
-                meta.len()
-            )));
-        }
-        let data = read(abs)?;
-        if data.len() > single_limit {
-            return Err(Error::Value(format!(
-                "{rel}: size {} bytes exceeds limit of {single_limit} bytes",
-                data.len()
-            )));
-        }
-        total_unpacked =
-            total_unpacked.checked_add(data.len()).ok_or_else(|| Error::Value("unpacked kit size overflow".into()))?;
-        if total_unpacked > MAX_UNPACKED_BYTES {
-            return Err(Error::Value(format!("kit project unpacked size exceeds limit of {MAX_UNPACKED_BYTES} bytes")));
-        }
-        contents.insert(rel.clone(), data);
-    }
-
-    Ok(contents)
 }
 
 fn header_name(line: &str) -> Option<&str> {
@@ -289,99 +168,21 @@ fn write_pnk_zip(kit_toml: &[u8], compat_toml: Option<&[u8]>, module_files: &[(&
     for &(path, bytes) in module_files {
         ordered.push((path, bytes, true));
     }
-
-    let mut out = Vec::new();
-    let mut central = Vec::new();
-    for &(name, data, allow_deflate) in &ordered {
-        let offset =
-            u32::try_from(out.len()).map_err(|_| Error::Value("archive offset exceeds 32-bit ZIP limit".into()))?;
-        let crc = crc32(data);
-        let (method, payload): (u16, Vec<u8>) = if allow_deflate {
-            let deflated = miniz_oxide::deflate::compress_to_vec(data, 6);
-            if deflated.len() < data.len() {
-                (8, deflated)
-            } else {
-                (0, data.to_vec())
-            }
-        } else {
-            (0, data.to_vec())
-        };
-
-        let packed_len = u32::try_from(payload.len())
-            .map_err(|_| Error::Value(format!("{name}: compressed entry exceeds 32-bit ZIP limit")))?;
-        let raw_len = u32::try_from(data.len())
-            .map_err(|_| Error::Value(format!("{name}: uncompressed entry exceeds 32-bit ZIP limit")))?;
-        let name_len = u16::try_from(name.len())
-            .map_err(|_| Error::Value(format!("{name}: entry name exceeds 16-bit ZIP limit")))?;
-
-        let mut head = Vec::with_capacity(26);
-        head.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
-        head.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag (bit 11)
-        head.extend_from_slice(&method.to_le_bytes());
-        head.extend_from_slice(&[0, 0, 0x21, 0]); // 00:00, 1980-01-01
-        head.extend_from_slice(&crc.to_le_bytes());
-        head.extend_from_slice(&packed_len.to_le_bytes());
-        head.extend_from_slice(&raw_len.to_le_bytes());
-        head.extend_from_slice(&name_len.to_le_bytes());
-        head.extend_from_slice(&0u16.to_le_bytes()); // extra len
-
-        out.extend_from_slice(b"PK\x03\x04");
-        out.extend_from_slice(&head);
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(&payload);
-
-        central.extend_from_slice(b"PK\x01\x02");
-        central.extend_from_slice(&[20, 3]); // made by: version 2.0, Unix
-        central.extend_from_slice(&head);
-        central.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // comment, disk, internal attrs
-        central.extend_from_slice(&(0o644u32 << 16).to_le_bytes());
-        central.extend_from_slice(&offset.to_le_bytes());
-        central.extend_from_slice(name.as_bytes());
-    }
-
-    let cd_offset = u32::try_from(out.len())
-        .map_err(|_| Error::Value("central directory offset exceeds 32-bit ZIP limit".into()))?;
-    let cd_size =
-        u32::try_from(central.len()).map_err(|_| Error::Value("central directory exceeds 32-bit ZIP limit".into()))?;
-    let count = u16::try_from(ordered.len())
-        .map_err(|_| Error::Value("archive entry count exceeds 16-bit ZIP limit".into()))?;
-
-    out.extend_from_slice(&central);
-    out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&[0, 0]);
-
-    if out.len() > MAX_ARCHIVE_BYTES {
-        return Err(Error::Value(format!(
-            "exported .pnk archive ({} bytes) exceeds maximum size of {MAX_ARCHIVE_BYTES} bytes",
-            out.len()
-        )));
-    }
-    Ok(out)
+    write_deterministic_zip(&ordered, MAX_ARCHIVE_BYTES)
 }
 
 /// Builds and validates an unsigned `.pnk` archive in memory from a Mistel kit project folder.
 pub fn build_peanuts_kit_bytes(
     project_dir: &Path,
 ) -> Result<(Vec<u8>, BTreeMap<String, ExportedModuleDigest>, KitVerifyReport)> {
-    let file_paths = collect_project_files(project_dir)?;
-    let contents = read_project_entries(&file_paths)?;
-
-    let raw_kit_toml = contents
-        .get("kit.toml")
-        .ok_or_else(|| Error::Value(format!("kit project {} is missing kit.toml", project_dir.display())))?;
+    let tree = validate_project_tree(project_dir)?;
+    let raw_kit_toml = tree.project.to_peanuts_kit_toml_base();
 
     let mut module_entries: BTreeMap<String, Vec<(&str, &[u8])>> = BTreeMap::new();
     let mut other_files: Vec<(&str, &[u8])> = Vec::new();
     let mut compat_toml: Option<&[u8]> = None;
 
-    for (rel, data) in &contents {
-        if rel == "kit.toml" {
-            continue;
-        }
+    for (rel, data) in &tree.files {
         let module = module_for_path(rel)
             .ok_or_else(|| Error::Value(format!("file {rel:?} does not belong to a recognized .pnk module")))?;
         module_entries.entry(module.to_string()).or_default().push((rel.as_str(), data.as_slice()));
@@ -393,7 +194,7 @@ pub fn build_peanuts_kit_bytes(
     }
     other_files.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
 
-    let (canonical_kit_toml, digests) = emit_canonical_kit_toml(raw_kit_toml, &module_entries)?;
+    let (canonical_kit_toml, digests) = emit_canonical_kit_toml(&raw_kit_toml, &module_entries)?;
     let pnk_bytes = write_pnk_zip(&canonical_kit_toml, compat_toml, &other_files)?;
 
     // Immediately re-read and validate through the `pnk` crate before trusting the output.
@@ -412,16 +213,7 @@ pub fn build_peanuts_kit_bytes(
 /// Exports a Mistel kit project folder into an unsigned, spec-verified `.pnk` archive.
 pub fn export_peanuts_kit(project_dir: &Path, output_path: &Path, opts: ExportOptions) -> Result<KitExportReport> {
     if !opts.dry_run {
-        if let Ok(canon_proj) = std::fs::canonicalize(project_dir) {
-            if let Some(parent) = output_path.parent() {
-                let check_parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-                if let Ok(canon_parent) = std::fs::canonicalize(check_parent) {
-                    if canon_parent.starts_with(&canon_proj) {
-                        return Err(Error::Value("output_path must not be placed inside project_dir".into()));
-                    }
-                }
-            }
-        }
+        ensure_output_outside_project(project_dir, output_path)?;
     }
 
     let (pnk_bytes, modules, verification) = build_peanuts_kit_bytes(project_dir)?;
@@ -454,6 +246,8 @@ pub fn export_peanuts_kit(project_dir: &Path, output_path: &Path, opts: ExportOp
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use crate::kit_verify::{diff_kits, verify_kit_file};
 

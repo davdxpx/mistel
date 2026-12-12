@@ -35,7 +35,7 @@ echo "[1/3] Building mistel-cli (Rust)..."
 cargo build --manifest-path "$REPO_ROOT/app/Cargo.toml" --offline -p mistel-cli --quiet
 
 echo "[2/3] Building and testing pnk-java..."
-sh "$REPO_ROOT/format/lib/pnk-java/build.sh" >/dev/null
+sh "$REPO_ROOT/targets/peanuts/pnk-java/build.sh" >/dev/null
 
 CLI_BIN="app/target/debug/mistel-cli${EXE_EXT}"
 
@@ -55,8 +55,8 @@ repo_root = Path.cwd()
 cli_bin = str(repo_root / sys.argv[1])
 java_bin = sys.argv[2]
 java_cp = os.pathsep.join([
-    str(repo_root / "format" / "lib" / "pnk-java" / "build" / "classes"),
-    str(repo_root / "format" / "lib" / "pnk-java" / "build" / "test-classes"),
+    str(repo_root / "targets" / "peanuts" / "pnk-java" / "build" / "classes"),
+    str(repo_root / "targets" / "peanuts" / "pnk-java" / "build" / "test-classes"),
 ])
 
 BUILD_LAYERED = "A1B2C3D4E5F6071899AABBCCDDEEFF00"

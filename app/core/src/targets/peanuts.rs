@@ -1,0 +1,116 @@
+//! Peanuts Native (`.pnk`, `pnk/1`) target adapter implementing [`TargetExporter`] and [`TargetVerifier`].
+
+use std::path::Path;
+
+use mncf::signature::TrustList;
+use serde_json::json;
+
+use crate::error::Result;
+use crate::kit_export::{export_peanuts_kit, ExportOptions};
+use crate::kit_verify::{verify_kit_bytes, KitVerifyReport};
+use crate::project::validate_project_tree;
+use crate::targets::{
+    ArtifactIdentity, TargetExporter, TargetInfo, TargetVerifier, UniversalExportReport, UniversalVerifyReport,
+};
+
+/// Peanuts Native `.pnk` target adapter.
+pub struct PeanutsTarget;
+
+impl PeanutsTarget {
+    pub fn target_info() -> TargetInfo {
+        TargetInfo {
+            id: "peanuts".to_string(),
+            name: "Peanuts Native Kit".to_string(),
+            extension: "pnk".to_string(),
+            description: "Peanuts Native runtime kit archive (pnk/1)".to_string(),
+            can_export: true,
+            can_verify: true,
+        }
+    }
+}
+
+pub fn kit_report_to_universal(report: &KitVerifyReport) -> UniversalVerifyReport {
+    UniversalVerifyReport {
+        ok: report.ok,
+        artifact_kind: "pnk".to_string(),
+        target_id: "peanuts".to_string(),
+        identity: ArtifactIdentity {
+            format: report.identity.format.clone(),
+            id: report.identity.id.clone(),
+            title_id: report.identity.title_id.clone(),
+            name: report.identity.name.clone(),
+            version: report.identity.version.clone(),
+            authors: report.identity.authors.clone(),
+            license: report.identity.license.clone(),
+            source: report.identity.source.clone(),
+            summary: report.identity.summary.clone(),
+        },
+        trust_tier: report.trust_tier.clone(),
+        capabilities: report.capabilities.clone(),
+        details: json!({
+            "container": report.container,
+            "abi": report.abi,
+            "game": report.game,
+            "capabilityGates": report.capability_gates,
+            "builds": report.builds,
+            "modules": report.modules,
+            "signature": report.signature,
+            "compat": report.compat,
+            "patches": report.patches,
+            "dumpMatch": report.dump_match,
+            "buildResolution": report.build_resolution,
+        }),
+        warnings: report.warnings.clone(),
+        errors: report.errors.clone(),
+    }
+}
+
+impl TargetExporter for PeanutsTarget {
+    fn info(&self) -> TargetInfo {
+        Self::target_info()
+    }
+
+    fn export(&self, project_dir: &Path, output_path: &Path, dry_run: bool) -> Result<UniversalExportReport> {
+        let tree = validate_project_tree(project_dir)?;
+        let project_format = tree.project.source_format.as_str().to_string();
+        let rep = export_peanuts_kit(project_dir, output_path, ExportOptions { dry_run })?;
+        let verify_report = kit_report_to_universal(&rep.verification);
+        Ok(UniversalExportReport {
+            ok: rep.ok,
+            target_id: "peanuts".to_string(),
+            extension: "pnk".to_string(),
+            project_format,
+            project_dir: rep.project_dir,
+            output_path: rep.output_path,
+            dry_run: rep.dry_run,
+            written: rep.written,
+            signed: rep.signed,
+            archive_bytes: rep.archive_bytes,
+            entry_count: rep.entry_count,
+            verify_report,
+            details: json!({
+                "modules": rep.modules,
+            }),
+        })
+    }
+}
+
+impl TargetVerifier for PeanutsTarget {
+    fn info(&self) -> TargetInfo {
+        Self::target_info()
+    }
+
+    fn can_verify_bytes(&self, path: &Path, _bytes: &[u8]) -> bool {
+        path.extension().and_then(|e| e.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("pnk"))
+    }
+
+    fn verify_bytes(
+        &self,
+        bytes: &[u8],
+        dump_dir: Option<&Path>,
+        trust: Option<&TrustList>,
+    ) -> Result<UniversalVerifyReport> {
+        let rep = verify_kit_bytes(bytes, dump_dir, trust)?;
+        Ok(kit_report_to_universal(&rep))
+    }
+}

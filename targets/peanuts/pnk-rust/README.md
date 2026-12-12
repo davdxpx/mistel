@@ -1,6 +1,6 @@
 # `pnk` (Rust)
 
-Reads and verifies Peanuts Native Kit (`.pnk`) archives (`pnk/1`), as specified in [`format/spec/pnk-1.md`](../../spec/pnk-1.md).
+Reads and verifies Peanuts Native Kit (`.pnk`) archives (`pnk/1`), as specified in [`targets/peanuts/spec/pnk-1.md`](../spec/pnk-1.md).
 
 ## What it does
 

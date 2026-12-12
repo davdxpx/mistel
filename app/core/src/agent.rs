@@ -1,9 +1,9 @@
 //! Unified JSON tool registry and dispatcher shared by `mistel-cli` and the local MCP server.
 //!
 //! Security guardrails enforced unconditionally:
-//! - Safe local inspection, verification, diffing, display planning, content preview, and unsigned kit export tools only
+//! - Safe local inspection, verification, diffing, display planning, content preview, and unsigned project/kit export tools only
 //!   (`dump.inspect`, `lab.targets`, `check.file`, `kit.verify`, `kit.export`, `kit.diff`,
-//!   `display.plan`, `content.list`, `content.preview`).
+//!   `targets.list`, `project.export`, `artifact.verify`, `display.plan`, `content.list`, `content.preview`).
 //! - No signing tools, no private-key or OS keychain access, no dump mutation, and no release-package push.
 
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use crate::dump;
 use crate::kit_export::{self, ExportOptions};
 use crate::kit_verify;
 use crate::lab::LabRegistry;
+use crate::targets::TargetRegistry;
 
 /// Tool descriptor compatible with both CLI schema inspection and MCP `tools/list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,17 +63,18 @@ impl std::error::Error for ToolError {}
 /// Execution context for tool calls, injectable for deterministic testing.
 pub struct AgentContext {
     pub lab: LabRegistry,
+    pub targets: TargetRegistry,
 }
 
 impl Default for AgentContext {
     fn default() -> Self {
-        Self { lab: LabRegistry::with_defaults() }
+        Self { lab: LabRegistry::with_defaults(), targets: TargetRegistry::with_defaults() }
     }
 }
 
 impl AgentContext {
     pub fn with_lab(lab: LabRegistry) -> Self {
-        Self { lab }
+        Self { lab, targets: TargetRegistry::with_defaults() }
     }
 }
 
@@ -187,6 +189,65 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     }
                 },
                 "required": ["old_path", "new_path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "targets.list".to_string(),
+            description: "List registered Mistel target adapters (peanuts, mnmf, mncf) with export and verification capabilities.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "project.export".to_string(),
+            description: "Export a universal Mistel project folder (mistel.toml or legacy kit.toml) to an unsigned, spec-verified target artifact (peanuts .pnk or mnmf .mnmf).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Target runtime adapter id (for example, \"peanuts\" or \"mnmf\")."
+                    },
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Path to the Mistel project directory containing mistel.toml or legacy kit.toml."
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Destination file path for the unsigned exported artifact."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "When true, build and verify the artifact in memory without writing to disk."
+                    }
+                },
+                "required": ["target", "project_dir", "output_path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "artifact.verify".to_string(),
+            description: "Inspect and verify a .pnk, .mnmf, or .mncf artifact using the TargetRegistry.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the .pnk, .mnmf, or .mncf artifact file."
+                    },
+                    "dump": {
+                        "type": "string",
+                        "description": "Optional path to a local Switch dump directory."
+                    },
+                    "trust": {
+                        "type": "string",
+                        "description": "Optional path to an mncf-keys/1 trust list file or .pub key file."
+                    }
+                },
+                "required": ["path"],
                 "additionalProperties": false
             }),
         },
@@ -453,6 +514,40 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
                 .map_err(|e| ToolError::Execution(e.to_string()))?;
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
         }
+        "targets.list" => {
+            if !args.is_null() && !args.is_object() {
+                return Err(ToolError::InvalidArguments("tool arguments must be a JSON object".into()));
+            }
+            let targets = ctx.targets.list_targets();
+            Ok(json!({ "targets": targets }))
+        }
+        "project.export" => {
+            let target = required_string(&args, "target")?;
+            let project_dir = required_string(&args, "project_dir")?;
+            let output_path = required_string(&args, "output_path")?;
+            let dry_run = optional_bool(&args, "dry_run", false)?;
+            let report = ctx
+                .targets
+                .export(target, Path::new(project_dir), Path::new(output_path), dry_run)
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "artifact.verify" => {
+            let path = required_string(&args, "path")?;
+            let dump = optional_string(&args, "dump")?;
+            let trust_path = optional_string(&args, "trust")?;
+            let trust = match trust_path {
+                Some(p) => Some(
+                    kit_verify::load_trust_list_file(Path::new(p)).map_err(|e| ToolError::Execution(e.to_string()))?,
+                ),
+                None => None,
+            };
+            let report = ctx
+                .targets
+                .verify_artifact(Path::new(path), dump.map(Path::new), trust.as_ref())
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
         "display.plan" => {
             let screen_toml_path = required_string(&args, "screen_toml_path")?;
             let aspect = required_string(&args, "aspect")?;
@@ -512,6 +607,9 @@ mod tests {
                 "kit.verify",
                 "kit.export",
                 "kit.diff",
+                "targets.list",
+                "project.export",
+                "artifact.verify",
                 "display.plan",
                 "content.list",
                 "content.preview",

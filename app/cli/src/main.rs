@@ -17,18 +17,22 @@ use mistel_core::dump::DumpReport;
 use mistel_core::kit_export::KitExportReport;
 use mistel_core::kit_verify::{KitDiffReport, KitVerifyReport};
 use mistel_core::lab::LabDiscoveryReport;
+use mistel_core::targets::{TargetInfo, UniversalExportReport, UniversalVerifyReport};
 use serde_json::{json, Value};
 
 const USAGE: &str = "\
 mistel-cli: command-line and local MCP server for Mistel
 
 Usage:
+  mistel-cli targets list [--json]
+  mistel-cli export --target <peanuts|mnmf> <project-dir> -o <out> [--dry-run] [--json]
+  mistel-cli export peanuts <project-dir> -o <out.pnk> [--dry-run] [--json]
+  mistel-cli verify <file> [--dump <dir>] [--trust <file>] [--json]
+  mistel-cli verify-kit <file.pnk> [--dump <dir>] [--trust <file>] [--json]
+  mistel-cli diff-kit <old.pnk> <new.pnk> [--json]
   mistel-cli dump inspect <dir> [--json]
   mistel-cli lab targets [--json]
   mistel-cli check <file.mncf> [--json]
-  mistel-cli verify-kit <file.pnk> [--dump <dir>] [--trust <file>] [--json]
-  mistel-cli export peanuts <project-dir> -o <out.pnk> [--dry-run] [--json]
-  mistel-cli diff-kit <old.pnk> <new.pnk> [--json]
   mistel-cli display plan <screen.toml> --aspect <ratio> [--mode handheld|docked] [--insets l,t,r,b] [--panes <panes.json>] [--json]
   mistel-cli content list <file> [--inner <member>] [--json]
   mistel-cli content preview --target <orig-file> --recipe <r1.toml> [--recipe <r2.toml> ...] [--feature <name> ...] [--locale <lang>] [--json]
@@ -197,6 +201,53 @@ fn print_export_text(report: &KitExportReport) {
             name, digest.impact, digest.file_count, digest.sha256
         );
     }
+}
+
+fn print_targets_text(targets: &[TargetInfo]) {
+    for t in targets {
+        println!(
+            "{} (.{}): export={}, verify={} - {}",
+            t.id, t.extension, t.can_export, t.can_verify, t.description
+        );
+    }
+}
+
+fn print_universal_verify_text(report: &UniversalVerifyReport) {
+    println!("ok: {}", report.ok);
+    println!(
+        "artifact: {} (target={})",
+        report.artifact_kind, report.target_id
+    );
+    println!(
+        "identity: {} ({}) v{}",
+        report.identity.name.as_deref().unwrap_or("unnamed"),
+        report.identity.title_id.as_deref().unwrap_or("no-title-id"),
+        report.identity.version.as_deref().unwrap_or("unversioned")
+    );
+    println!("trust: {}", report.trust_tier);
+    for w in &report.warnings {
+        println!("warning: {w}");
+    }
+    for e in &report.errors {
+        println!("error: {e}");
+    }
+}
+
+fn print_universal_export_text(report: &UniversalExportReport) {
+    println!("ok: {}", report.ok);
+    println!(
+        "target: {} (.{}, project_format={})",
+        report.target_id, report.extension, report.project_format
+    );
+    println!("project: {}", report.project_dir);
+    println!(
+        "output: {} (written={}, dry_run={}, signed={})",
+        report.output_path, report.written, report.dry_run, report.signed
+    );
+    println!(
+        "archive: {} bytes, {} entries",
+        report.archive_bytes, report.entry_count
+    );
 }
 
 fn print_diff_text(report: &KitDiffReport) {
@@ -473,6 +524,98 @@ fn run(args: &[String]) -> ExitCode {
                 }
             }
         }
+        ["targets", "list", rest @ ..] => {
+            let mut as_json = false;
+            for &arg in rest {
+                if arg == "--json" {
+                    as_json = true;
+                } else {
+                    eprintln!("mistel-cli targets list: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                }
+            }
+            match call_tool(&ctx, "targets.list", json!({})) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Some(arr) = val.get("targets") {
+                        if let Ok(list) = serde_json::from_value::<Vec<TargetInfo>>(arr.clone()) {
+                            print_targets_text(&list);
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli targets list: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["verify", rest @ ..] => {
+            let mut file: Option<&str> = None;
+            let mut dump: Option<&str> = None;
+            let mut trust: Option<&str> = None;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--dump" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli verify: --dump requires <dir>");
+                        return ExitCode::from(2);
+                    }
+                    dump = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--trust" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli verify: --trust requires <file>");
+                        return ExitCode::from(2);
+                    }
+                    trust = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg.starts_with('-') || file.is_some() {
+                    eprintln!("mistel-cli verify: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    file = Some(arg);
+                    i += 1;
+                }
+            }
+            let Some(file) = file else {
+                eprintln!("mistel-cli verify: missing <file>");
+                return ExitCode::from(2);
+            };
+            let mut params = serde_json::Map::new();
+            params.insert("path".to_string(), json!(file));
+            if let Some(d) = dump {
+                params.insert("dump".to_string(), json!(d));
+            }
+            if let Some(t) = trust {
+                params.insert("trust".to_string(), json!(t));
+            }
+            match call_tool(&ctx, "artifact.verify", Value::Object(params)) {
+                Ok(val) => {
+                    let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<UniversalVerifyReport>(val) {
+                        print_universal_verify_text(&rep);
+                    }
+                    if ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli verify: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         ["verify-kit", rest @ ..] => {
             let mut file: Option<&str> = None;
             let mut dump: Option<&str> = None;
@@ -594,6 +737,79 @@ fn run(args: &[String]) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("mistel-cli export peanuts: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["export", rest @ ..] => {
+            let mut target: Option<&str> = None;
+            let mut project_dir: Option<&str> = None;
+            let mut output_path: Option<&str> = None;
+            let mut dry_run = false;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--dry-run" {
+                    dry_run = true;
+                    i += 1;
+                } else if arg == "--target" || arg == "-t" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli export: {arg} requires <target>");
+                        return ExitCode::from(2);
+                    }
+                    target = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "-o" || arg == "--output" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli export: {arg} requires <out>");
+                        return ExitCode::from(2);
+                    }
+                    output_path = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg.starts_with('-') || project_dir.is_some() {
+                    eprintln!("mistel-cli export: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    project_dir = Some(arg);
+                    i += 1;
+                }
+            }
+            let Some(target) = target else {
+                eprintln!("mistel-cli export: missing --target <peanuts|mnmf>");
+                return ExitCode::from(2);
+            };
+            let Some(project_dir) = project_dir else {
+                eprintln!("mistel-cli export: missing <project-dir>");
+                return ExitCode::from(2);
+            };
+            let Some(output_path) = output_path else {
+                eprintln!("mistel-cli export: missing -o <out>");
+                return ExitCode::from(2);
+            };
+            match call_tool(
+                &ctx,
+                "project.export",
+                json!({
+                    "target": target,
+                    "project_dir": project_dir,
+                    "output_path": output_path,
+                    "dry_run": dry_run
+                }),
+            ) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<UniversalExportReport>(val) {
+                        print_universal_export_text(&rep);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli export: {e}");
                     ExitCode::from(1)
                 }
             }

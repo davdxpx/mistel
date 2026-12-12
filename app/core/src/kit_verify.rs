@@ -235,28 +235,7 @@ pub fn valid_pnk_path(path: &str) -> bool {
 
 /// Rejects game binaries, RomFS dumps, keys, and `.nup` files inside `.pnk` archives and kit projects.
 pub fn is_forbidden_pnk_entry(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
-    if matches!(file_name, "prod.keys" | "title.keys" | "dev.keys" | "main.npdm") {
-        return true;
-    }
-    const BAD_EXTS: [&str; 14] = [
-        ".nsp",
-        ".nsz",
-        ".xci",
-        ".xcz",
-        ".nca",
-        ".ncz",
-        ".nso",
-        ".nro",
-        ".nup",
-        ".keys",
-        ".key",
-        ".pem",
-        ".p12",
-        ".minisign",
-    ];
-    BAD_EXTS.iter().any(|ext| lower.ends_with(ext))
+    crate::project::is_forbidden_entry(path)
 }
 
 /// Computes the canonical SHA-256 digest of a module's `(path, bytes)` entries via `pnk::canonical_module_digest`.

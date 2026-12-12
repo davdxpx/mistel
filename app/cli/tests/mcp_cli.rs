@@ -181,6 +181,119 @@ fn create_tampered_pnk() -> Vec<u8> {
     ])
 }
 
+fn create_universal_project(project: &Path, version: &str) {
+    let mistel_toml = format!(
+        "format = \"mistel-project/1\"\n\
+         id = \"example/0100000000abc000\"\n\
+         title_id = \"0100000000ABC000\"\n\
+         name = \"Universal Quest\"\n\
+         version = \"{version}\"\n\
+         authors = [\"tester\"]\n\
+         license = \"MIT\"\n\n\
+         [game]\n\
+         platform = \"switch\"\n\
+         program_id = \"0100000000ABC000\"\n\
+         engine = \"ue4\"\n\
+         category = \"action\"\n\
+         romfs_marker = \"Example/Content/Paks/Example-Switch.pak\"\n\n\
+         [builds.\"1.0.2\"]\n\
+         main = \"A1B2C3D4E5F6071899AABBCCDDEEFF00\"\n\
+         status = \"verified\"\n\
+         shaders = \"base+builds/A1B2C3D4E5F6071899AABBCCDDEEFF00\"\n\
+         seeds = \"seeds/index.toml\"\n\n\
+         [capabilities]\n\
+         runtime_tuning = true\n\
+         typed_patches = true\n\
+         raw_code_cuts = false\n\
+         content_recipes = true\n\
+         native_screen_fill = true\n\
+         custom_readers = false\n\
+         anchors = false\n\n\
+         [targets.peanuts]\n\
+         core_api = 2\n\
+         min_app = \"0.3.0\"\n\
+         profile_schema = 7\n\
+         shader_chain = 1\n\n\
+         [targets.mnmf]\n\
+         kinds = [\"ui\", \"text\"]\n\
+         part_id = \"online-labels\"\n"
+    );
+    write_file(&project.join("mistel.toml"), mistel_toml.as_bytes());
+    write_file(
+        &project.join("compat.toml"),
+        b"format = \"pnk-compat/1\"\n\n\
+          [overall]\n\
+          status = \"playable\"\n\
+          confidence = \"device-verified\"\n\
+          tested_versions = [\"1.0.2\"]\n\
+          recommended_version = \"1.0.2\"\n\
+          summary = \"Runs cleanly in synthetic test.\"\n",
+    );
+    write_file(
+        &project.join("profile/game.tsv"),
+        b"title\t0100000000ABC000\nengine\tue4\n",
+    );
+    write_file(
+        &project.join("profile/patches.toml"),
+        b"format = \"patch-ops/1\"\n\n\
+          [[op]]\n\
+          id = \"fps-interval\"\n\
+          op = \"fps_interval\"\n\
+          site = 0x1040\n\
+          expect = \"1F 20 03 D5\"\n\
+          mode = \"from_target_fps\"\n",
+    );
+    write_file(
+        &project.join("shaders/base/shader_map.tsv"),
+        b"hash\tname\n0123456789abcdef\tbase_vs\n",
+    );
+    write_file(
+        &project.join("shaders/builds/A1B2C3D4E5F6071899AABBCCDDEEFF00/shader_map.tsv"),
+        b"hash\tname\nfedcba9876543210\tdelta_ps\n",
+    );
+    write_file(
+        &project.join("seeds/index.toml"),
+        b"format = \"pnk-seeds/1\"\n",
+    );
+    write_file(&project.join("seeds/turnip.seed"), b"seed-v1");
+    write_file(
+        &project.join("display/screen.toml"),
+        b"format = \"pnk-display/1\"\n\n\
+          [support]\n\
+          min_aspect = 1.0\n\
+          max_aspect = 2.4\n\
+          modes = [\"native_fill\", \"16:9\"]\n\
+          grade = \"full\"\n",
+    );
+    write_file(
+        &project.join("content/online.toml"),
+        b"format = \"mistel-content-patch/1\"\n\n\
+          [[patch]]\n\
+          id = \"online-label\"\n\
+          kind = \"msbt\"\n\
+          target = \"romfs:UI/Common.msbt\"\n\
+          expect_format = \"msbt\"\n",
+    );
+}
+
+fn create_tampered_mnmf(src_mnmf: &Path) -> Vec<u8> {
+    let raw = std::fs::read(src_mnmf).unwrap();
+    let arch = mncf::zip::Archive::open(&raw).unwrap();
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for e in &arch.entries {
+        let mut data = arch.read(e, 1024 * 1024).unwrap();
+        if e.name == "content/online.toml" {
+            data.extend_from_slice(b"\n# tampered\n");
+        }
+        entries.push((e.name.clone(), data));
+    }
+    let refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    write_stored(&refs)
+}
+
 fn create_synthetic_mncf(root: &Path) -> PathBuf {
     let path = root.join("synthetic.mncf");
     let text = "\
@@ -352,6 +465,9 @@ fn mcp_stdio_roundtrip_and_guardrails() {
             "kit.verify",
             "kit.export",
             "kit.diff",
+            "targets.list",
+            "project.export",
+            "artifact.verify",
             "display.plan",
             "content.list",
             "content.preview"
@@ -659,13 +775,139 @@ fn mcp_stdio_roundtrip_and_guardrails() {
     // Original file on disk must remain untouched after content.preview.
     assert_eq!(std::fs::read(&szs_path).unwrap(), szs_before);
 
-    // 11. Forbidden signing tool call is rejected cleanly
-    let sign_resp = send_and_recv(
+    // 11. tools/call targets.list, project.export (peanuts + mnmf from one mistel.toml), and artifact.verify
+    let tlist_resp = send_and_recv(
         &mut stdin,
         &mut reader,
         json!({
             "jsonrpc": "2.0",
             "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "targets.list",
+                "arguments": {}
+            }
+        }),
+    );
+    assert_eq!(tlist_resp["result"]["isError"], false);
+    let target_ids: Vec<&str> = tlist_resp["result"]["structuredContent"]["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(target_ids, vec!["peanuts", "mnmf", "mncf"]);
+
+    let universal_proj = root.join("universal-proj");
+    create_universal_project(&universal_proj, "1.0.0");
+    let uni_pnk = root.join("uni.pnk");
+    let uni_mnmf = root.join("uni.mnmf");
+    let mncf_file = create_synthetic_mncf(&root);
+
+    let exp_uni_pnk = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "project.export",
+                "arguments": {
+                    "target": "peanuts",
+                    "project_dir": universal_proj.to_string_lossy(),
+                    "output_path": uni_pnk.to_string_lossy()
+                }
+            }
+        }),
+    );
+    assert_eq!(exp_uni_pnk["result"]["isError"], false);
+    assert_eq!(exp_uni_pnk["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        exp_uni_pnk["result"]["structuredContent"]["targetId"],
+        "peanuts"
+    );
+
+    let exp_uni_mnmf = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "project.export",
+                "arguments": {
+                    "target": "mnmf",
+                    "project_dir": universal_proj.to_string_lossy(),
+                    "output_path": uni_mnmf.to_string_lossy()
+                }
+            }
+        }),
+    );
+    assert_eq!(exp_uni_mnmf["result"]["isError"], false);
+    assert_eq!(exp_uni_mnmf["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        exp_uni_mnmf["result"]["structuredContent"]["targetId"],
+        "mnmf"
+    );
+
+    for (req_id, art_path, expected_kind) in [
+        (16, &uni_pnk, "pnk"),
+        (17, &uni_mnmf, "mnmf"),
+        (18, &mncf_file, "mncf"),
+    ] {
+        let ver_resp = send_and_recv(
+            &mut stdin,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "artifact.verify",
+                    "arguments": {
+                        "path": art_path.to_string_lossy()
+                    }
+                }
+            }),
+        );
+        assert_eq!(ver_resp["result"]["isError"], false);
+        assert_eq!(ver_resp["result"]["structuredContent"]["ok"], true);
+        assert_eq!(
+            ver_resp["result"]["structuredContent"]["artifactKind"],
+            expected_kind
+        );
+    }
+
+    let tampered_mnmf = root.join("tampered.mnmf");
+    std::fs::write(&tampered_mnmf, create_tampered_mnmf(&uni_mnmf)).unwrap();
+    for (req_id, bad_path) in [(19, &tampered_pnk), (20, &tampered_mnmf)] {
+        let bad_resp = send_and_recv(
+            &mut stdin,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "artifact.verify",
+                    "arguments": {
+                        "path": bad_path.to_string_lossy()
+                    }
+                }
+            }),
+        );
+        assert_eq!(bad_resp["result"]["structuredContent"]["ok"], false);
+    }
+
+    // 12. Forbidden signing tool call is rejected cleanly
+    let sign_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
             "method": "tools/call",
             "params": {
                 "name": "kit.sign",
@@ -980,6 +1222,100 @@ fn cli_subcommands_emit_expected_json() {
     assert_eq!(merged_list["entries"]["1042"], "Peanuts Online");
     assert_eq!(merged_list["entries"]["1043"], "Peanuts Local");
     assert_eq!(merged_list["entries"]["5000"], "Sunset Circuit");
+
+    // Universal CLI: targets list, export --target <peanuts|mnmf>, and verify <.pnk|.mnmf|.mncf>
+    let out = Command::new(cli_bin())
+        .args(["targets", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let targets_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(targets_json["targets"].as_array().unwrap().len(), 3);
+
+    let uni_proj = root.join("cli-universal");
+    create_universal_project(&uni_proj, "2.0.0");
+    let cli_uni_pnk = root.join("cli-uni.pnk");
+    let cli_uni_mnmf = root.join("cli-uni.mnmf");
+
+    let out = Command::new(cli_bin())
+        .args([
+            "export",
+            "--target",
+            "peanuts",
+            &uni_proj.to_string_lossy(),
+            "-o",
+            &cli_uni_pnk.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let exp_p: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(exp_p["ok"], true);
+    assert_eq!(exp_p["targetId"], "peanuts");
+
+    let out = Command::new(cli_bin())
+        .args([
+            "export",
+            "--target",
+            "mnmf",
+            &uni_proj.to_string_lossy(),
+            "-o",
+            &cli_uni_mnmf.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let exp_m: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(exp_m["ok"], true);
+    assert_eq!(exp_m["targetId"], "mnmf");
+
+    for (artifact, expected_kind) in [
+        (&cli_uni_pnk, "pnk"),
+        (&cli_uni_mnmf, "mnmf"),
+        (&mncf_path, "mncf"),
+    ] {
+        let out = Command::new(cli_bin())
+            .args(["verify", &artifact.to_string_lossy(), "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "verify failed for {}: {}",
+            artifact.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let ver: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(ver["ok"], true);
+        assert_eq!(ver["artifactKind"], expected_kind);
+    }
+
+    // export --target mnmf rejects zero-game-data violation (.keys)
+    let uni_bad = root.join("cli-uni-bad");
+    create_universal_project(&uni_bad, "1.0.0");
+    write_file(&uni_bad.join("content/prod.keys"), b"secret");
+    let out = Command::new(cli_bin())
+        .args([
+            "export",
+            "--target",
+            "mnmf",
+            &uni_bad.to_string_lossy(),
+            "-o",
+            &root.join("bad.mnmf").to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!root.join("bad.mnmf").exists());
 
     std::fs::remove_dir_all(&root).unwrap();
 }

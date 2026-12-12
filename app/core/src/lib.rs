@@ -22,7 +22,9 @@ pub mod lab;
 pub mod library;
 pub mod pack;
 pub mod port;
+pub mod project;
 pub mod release;
+pub mod targets;
 pub mod text;
 pub mod trust;
 

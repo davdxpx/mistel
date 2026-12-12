@@ -1,6 +1,6 @@
 # Cross-language `.pnk` conformance suite
 
-MIT-licensed, source-only conformance tests verifying that the Rust `.pnk` reader (`format/lib/pnk-rust`, via `mistel-cli`) and the Java 8 / Android API 33 `.pnk` reader (`format/lib/pnk-java`, via `InspectPnk`) produce identical results on the same `.pnk` archives.
+MIT-licensed, source-only conformance tests verifying that the Rust `.pnk` reader (`targets/peanuts/pnk-rust`, via `mistel-cli`) and the Java 8 / Android API 33 `.pnk` reader (`targets/peanuts/pnk-java`, via `InspectPnk`) produce identical results on the same `.pnk` archives.
 
 No binary fixtures are committed to the repository. Every synthetic `.pnk` archive and synthetic dump is generated at runtime inside a temporary directory and cleaned up when the run finishes.
 
@@ -16,7 +16,7 @@ No binary fixtures are committed to the repository. Every synthetic `.pnk` archi
 ## Running
 
 ```sh
-sh format/tests/pnk/run-conformance.sh
+sh targets/peanuts/conformance/run-conformance.sh
 ```
 
 Requires a Rust toolchain (offline workspace build), JDK 9+ (`JAVA_HOME` or `PATH`), and Python 3.

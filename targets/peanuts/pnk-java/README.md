@@ -1,6 +1,6 @@
 # Java library for `.pnk`
 
-A zero-dependency, MIT-licensed Java 8 and Android API 33 reader and verifier for Peanuts Native Kit archives (`pnk/1`), matching the specification in [`../../spec/pnk-1.md`](../../spec/pnk-1.md) and the Rust implementation in [`../pnk-rust/`](../pnk-rust/).
+A zero-dependency, MIT-licensed Java 8 and Android API 33 reader and verifier for Peanuts Native Kit archives (`pnk/1`), matching the specification in [`../spec/pnk-1.md`](../spec/pnk-1.md) and the Rust implementation in [`../pnk-rust/`](../pnk-rust/).
 
 What it checks and exposes:
 
@@ -33,7 +33,7 @@ Gradle (`settings.gradle` and `build.gradle`, no wrapper) is also supported via 
 The library targets Java 8 and Android API 26+, and is verified against Android API 33 (`android.jar` and `d8 --min-api 33`). Include this folder in the app's `settings.gradle`:
 
 ```groovy
-includeBuild('../mistel/format/lib/pnk-java')
+includeBuild('../mistel/targets/peanuts/pnk-java')
 ```
 
 and depend on it in the app module:

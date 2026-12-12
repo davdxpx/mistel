@@ -10,7 +10,7 @@ readme = "README.md"
 publish = false
 
 [dependencies]
-mncf = { path = "../rust" }
+mncf = { path = "../../../format/lib/rust" }
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 sha2 = { version = "0.10", default-features = false, features = ["std"] }
