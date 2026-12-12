@@ -3,13 +3,21 @@ import type {
   ContentListReport,
   ContentMergeReport,
   DisplayPlanReport,
+  DumpReport,
   KitDiffReport,
+  LabPullReport,
+  LabPushReport,
   OperationMode,
+  ProjectInitReport,
   RecipeDraft,
   RecipeSaveReport,
   SafeInsets,
+  SmokeReport,
+  StudioAdbStatus,
   StudioBackend,
+  StudioLabDiscoveryReport,
   TargetInfo,
+  TargetValidation,
   UniversalExportReport,
   UniversalVerifyReport,
 } from './types';
@@ -55,5 +63,26 @@ export const tauriStudio: StudioBackend = {
       insets,
       panesJsonPath,
       blytPath,
+    }),
+  dumpInspect: (dumpDir) => invoke<DumpReport>('studio_dump_inspect', { dumpDir }),
+  initProject: (dumpDir, projectDir, name, targets, force) =>
+    invoke<ProjectInitReport>('studio_init_project', { dumpDir, projectDir, name, targets, force }),
+  adbStatus: (adb) => invoke<StudioAdbStatus>('studio_adb_status', { adb }),
+  labDiscover: (adb) => invoke<StudioLabDiscoveryReport>('studio_lab_discover', { adb }),
+  labValidateTarget: (adb, targetId) =>
+    invoke<TargetValidation>('studio_lab_validate_target', { adb, targetId }),
+  labPush: (adb, targetId, artifactPath, dryRun) =>
+    invoke<LabPushReport>('studio_lab_push', { adb, targetId, artifactPath, dryRun }),
+  labPullSeeds: (adb, targetId, titleId, outDir, dryRun) =>
+    invoke<LabPullReport>('studio_lab_pull_seeds', { adb, targetId, titleId, outDir, dryRun }),
+  labSmoke: (adb, targetId, titleId, aspects, seconds, outDir, dryRun) =>
+    invoke<SmokeReport>('studio_lab_smoke', {
+      adb,
+      targetId,
+      titleId,
+      aspects,
+      seconds,
+      outDir,
+      dryRun,
     }),
 };

@@ -14,17 +14,42 @@ use mistel_core::content_patch::{
 use mistel_core::display_plan::{
     plan_display_from_files, DisplayPlanReport, OperationMode, SafeInsets,
 };
+use mistel_core::dump::{inspect_dump, DumpReport};
 use mistel_core::kit_verify::{diff_kits, load_trust_list_file, KitDiffReport};
+use mistel_core::lab::{
+    LabPullReport, LabPushReport, LabRegistry, LabTarget, SmokeOptions, SmokeReport,
+    TargetValidation,
+};
+use mistel_core::project::{init_from_dump, ProjectInitOptions, ProjectInitReport};
 use mistel_core::targets::{
     TargetInfo, TargetRegistry, UniversalExportReport, UniversalVerifyReport,
 };
 use mistel_core::trust::{everyone, TrustFile};
 use mistel_core::{Error, Result as CoreResult};
 use mncf::signature::TrustList;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
 use crate::{blocking_core, config_dir, settings};
+
+/// ADB availability reported to the Studio UI (`found`, resolved path, managed vs system, searched paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioAdbStatus {
+    pub found: bool,
+    pub path: Option<String>,
+    pub managed: bool,
+    pub looked: Vec<String>,
+}
+
+/// Combined ADB status and discovered lab targets (`android-adb` + `desktop-local`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioLabDiscoveryReport {
+    pub adb: StudioAdbStatus,
+    pub targets: Vec<LabTarget>,
+    pub diagnostics: Vec<String>,
+}
 
 /// Accepts either a `"left,top,right,bottom"` CSV string or a structured [`SafeInsets`] object.
 #[derive(Debug, Clone, Deserialize)]
@@ -89,6 +114,121 @@ fn merge_options(features: Option<Vec<String>>, locale: Option<String>) -> Merge
         opts.locale = loc;
     }
     opts
+}
+
+pub fn inspect_dump_dir(dump_dir: &Path) -> CoreResult<DumpReport> {
+    inspect_dump(dump_dir)
+}
+
+pub fn init_project_from_dump(
+    dump_dir: &Path,
+    project_dir: &Path,
+    name: Option<String>,
+    targets: Vec<String>,
+    force: bool,
+) -> CoreResult<ProjectInitReport> {
+    let opts = ProjectInitOptions {
+        name: clean_opt_str(name),
+        targets: targets
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+        force,
+    };
+    init_from_dump(dump_dir, project_dir, &opts)
+}
+
+/// Resolves ADB using Mistel's managed platform-tools directory and optional user override path.
+pub fn resolve_studio_adb_status(
+    chosen: Option<&Path>,
+    managed_dir: Option<&Path>,
+) -> (Option<PathBuf>, StudioAdbStatus) {
+    let chosen_clean = chosen.filter(|p| !p.as_os_str().is_empty());
+    match crate::device::find_adb(chosen_clean, managed_dir) {
+        Ok(path) => {
+            let managed = crate::device::is_managed(&path, managed_dir);
+            let status = StudioAdbStatus {
+                found: true,
+                path: Some(path.display().to_string()),
+                managed,
+                looked: Vec::new(),
+            };
+            (Some(path), status)
+        }
+        Err(looked) => (
+            None,
+            StudioAdbStatus {
+                found: false,
+                path: None,
+                managed: false,
+                looked,
+            },
+        ),
+    }
+}
+
+fn lab_registry_with_adb(
+    chosen: Option<&Path>,
+    managed_dir: Option<&Path>,
+) -> (StudioAdbStatus, LabRegistry) {
+    let (adb_path, status) = resolve_studio_adb_status(chosen, managed_dir);
+    (status, LabRegistry::with_adb_path(adb_path))
+}
+
+pub fn discover_lab_with_adb(
+    chosen: Option<&Path>,
+    managed_dir: Option<&Path>,
+) -> StudioLabDiscoveryReport {
+    let (adb, reg) = lab_registry_with_adb(chosen, managed_dir);
+    let report = reg.discover();
+    StudioLabDiscoveryReport {
+        adb,
+        targets: report.targets,
+        diagnostics: report.diagnostics,
+    }
+}
+
+pub fn validate_lab_target_with_adb(
+    chosen: Option<&Path>,
+    managed_dir: Option<&Path>,
+    target_id: &str,
+) -> CoreResult<TargetValidation> {
+    let (_adb, reg) = lab_registry_with_adb(chosen, managed_dir);
+    reg.validate_push_target(target_id.trim())
+}
+
+pub fn push_lab_artifact_with_adb(
+    chosen: Option<&Path>,
+    managed_dir: Option<&Path>,
+    target_id: &str,
+    artifact_path: &Path,
+    dry_run: bool,
+) -> CoreResult<LabPushReport> {
+    let (_adb, reg) = lab_registry_with_adb(chosen, managed_dir);
+    reg.push_artifact(target_id.trim(), artifact_path, dry_run)
+}
+
+pub fn pull_lab_seeds_with_adb(
+    chosen: Option<&Path>,
+    managed_dir: Option<&Path>,
+    target_id: &str,
+    title_id: &str,
+    out_dir: &Path,
+    dry_run: bool,
+) -> CoreResult<LabPullReport> {
+    let (_adb, reg) = lab_registry_with_adb(chosen, managed_dir);
+    reg.pull_seeds(target_id.trim(), title_id.trim(), out_dir, dry_run)
+}
+
+pub fn run_lab_smoke_with_adb(
+    chosen: Option<&Path>,
+    managed_dir: Option<&Path>,
+    target_id: &str,
+    opts: &SmokeOptions,
+) -> CoreResult<SmokeReport> {
+    let (_adb, reg) = lab_registry_with_adb(chosen, managed_dir);
+    reg.run_smoke(target_id.trim(), opts)
 }
 
 pub fn list_targets() -> Vec<TargetInfo> {
@@ -288,6 +428,129 @@ pub async fn studio_display_plan(
             panes.as_deref(),
             blyt.as_deref(),
         )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn studio_dump_inspect(dump_dir: PathBuf) -> CoreResult<DumpReport> {
+    blocking_core(move || inspect_dump_dir(&dump_dir)).await
+}
+
+#[tauri::command]
+pub async fn studio_init_project(
+    dump_dir: PathBuf,
+    project_dir: PathBuf,
+    name: Option<String>,
+    targets: Option<Vec<String>>,
+    force: bool,
+) -> CoreResult<ProjectInitReport> {
+    let targets = targets.unwrap_or_default();
+    blocking_core(move || init_project_from_dump(&dump_dir, &project_dir, name, targets, force))
+        .await
+}
+
+#[tauri::command]
+pub async fn studio_adb_status(
+    app: AppHandle,
+    adb: Option<PathBuf>,
+) -> CoreResult<StudioAdbStatus> {
+    let mdir = crate::managed_dir(&app);
+    let adb = clean_opt_path(adb);
+    blocking_core(move || Ok(resolve_studio_adb_status(adb.as_deref(), mdir.as_deref()).1)).await
+}
+
+#[tauri::command]
+pub async fn studio_lab_discover(
+    app: AppHandle,
+    adb: Option<PathBuf>,
+) -> CoreResult<StudioLabDiscoveryReport> {
+    let mdir = crate::managed_dir(&app);
+    let adb = clean_opt_path(adb);
+    blocking_core(move || Ok(discover_lab_with_adb(adb.as_deref(), mdir.as_deref()))).await
+}
+
+#[tauri::command]
+pub async fn studio_lab_validate_target(
+    app: AppHandle,
+    adb: Option<PathBuf>,
+    target_id: String,
+) -> CoreResult<TargetValidation> {
+    let mdir = crate::managed_dir(&app);
+    let adb = clean_opt_path(adb);
+    blocking_core(move || validate_lab_target_with_adb(adb.as_deref(), mdir.as_deref(), &target_id))
+        .await
+}
+
+#[tauri::command]
+pub async fn studio_lab_push(
+    app: AppHandle,
+    adb: Option<PathBuf>,
+    target_id: String,
+    artifact_path: PathBuf,
+    dry_run: bool,
+) -> CoreResult<LabPushReport> {
+    let mdir = crate::managed_dir(&app);
+    let adb = clean_opt_path(adb);
+    blocking_core(move || {
+        push_lab_artifact_with_adb(
+            adb.as_deref(),
+            mdir.as_deref(),
+            &target_id,
+            &artifact_path,
+            dry_run,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn studio_lab_pull_seeds(
+    app: AppHandle,
+    adb: Option<PathBuf>,
+    target_id: String,
+    title_id: String,
+    out_dir: PathBuf,
+    dry_run: bool,
+) -> CoreResult<LabPullReport> {
+    let mdir = crate::managed_dir(&app);
+    let adb = clean_opt_path(adb);
+    blocking_core(move || {
+        pull_lab_seeds_with_adb(
+            adb.as_deref(),
+            mdir.as_deref(),
+            &target_id,
+            &title_id,
+            &out_dir,
+            dry_run,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn studio_lab_smoke(
+    app: AppHandle,
+    adb: Option<PathBuf>,
+    target_id: String,
+    title_id: String,
+    aspects: Vec<String>,
+    seconds: Option<u32>,
+    out_dir: Option<PathBuf>,
+    dry_run: bool,
+) -> CoreResult<SmokeReport> {
+    let mdir = crate::managed_dir(&app);
+    let adb = clean_opt_path(adb);
+    let opts = SmokeOptions {
+        title_id,
+        aspects,
+        seconds: seconds.unwrap_or(0),
+        out_dir: clean_opt_path(out_dir),
+        dry_run,
+    };
+    blocking_core(move || {
+        run_lab_smoke_with_adb(adb.as_deref(), mdir.as_deref(), &target_id, &opts)
     })
     .await
 }
@@ -721,5 +984,112 @@ expect_format = "json"
         assert_eq!(ui.panes[0].anchor, "top_left");
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn inspect_dump_and_init_project_roundtrip() {
+        let root = temp_dir("init-roundtrip");
+        let dump_dir = root.join("dump").join("0100000000ABC000");
+        let mut nso = vec![0u8; 0x120];
+        nso[0..4].copy_from_slice(b"NSO0");
+        nso[0x10..0x14].copy_from_slice(&0x100u32.to_le_bytes());
+        nso[0x18..0x1C].copy_from_slice(&0x10u32.to_le_bytes());
+        nso[0x20..0x24].copy_from_slice(&0x110u32.to_le_bytes());
+        nso[0x24..0x28].copy_from_slice(&0x1000u32.to_le_bytes());
+        nso[0x28..0x2C].copy_from_slice(&0x10u32.to_le_bytes());
+        nso[0x30..0x34].copy_from_slice(&0x120u32.to_le_bytes());
+        nso[0x34..0x38].copy_from_slice(&0x2000u32.to_le_bytes());
+        nso[0x40..0x50].copy_from_slice(&[
+            0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+            0xFF, 0x00,
+        ]);
+        write_file(&dump_dir.join("exefs/main"), &nso);
+        write_file(
+            &dump_dir.join("romfs/Example/Content/Paks/Demo-Switch.pak"),
+            b"SYNTHETIC",
+        );
+
+        let inspected = inspect_dump_dir(&dump_dir).unwrap();
+        assert_eq!(inspected.title_id.as_deref(), Some("0100000000ABC000"));
+        assert_eq!(
+            inspected.main_build_id_16.as_deref(),
+            Some("A1B2C3D4E5F6071899AABBCCDDEEFF00")
+        );
+
+        let project_dir = root.join("proj");
+        let init = init_project_from_dump(
+            &dump_dir,
+            &project_dir,
+            Some("Studio Smoke Demo".to_string()),
+            vec!["peanuts".to_string(), "mnmf".to_string()],
+            false,
+        )
+        .unwrap();
+        assert!(init.ok);
+        assert_eq!(init.title_id, "0100000000ABC000");
+        assert!(project_dir.join("mistel.toml").is_file());
+
+        let out_pnk = root.join("demo.pnk");
+        let exp = export_project("peanuts", &project_dir, &out_pnk, false).unwrap();
+        assert!(exp.ok && exp.written);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn studio_adb_resolution_prefers_managed_and_reports_looked() {
+        let root = temp_dir("adb-status");
+        let managed = root.join("platform-tools");
+        let exe = managed.join(crate::device::install::adb_exe_name(std::env::consts::OS));
+        write_file(&exe, b"synthetic-adb");
+
+        let (resolved, status) = resolve_studio_adb_status(None, Some(&managed));
+        assert!(status.found);
+        assert!(status.managed);
+        assert_eq!(resolved.as_deref(), Some(exe.as_path()));
+        assert_eq!(status.path.as_deref(), Some(exe.to_string_lossy().as_ref()));
+
+        // Missing managed & explicit missing override falls back or reports looked paths cleanly.
+        let explicit = root.join("does-not-exist/adb");
+        let (_r2, status_missing) =
+            resolve_studio_adb_status(Some(&explicit), Some(&root.join("empty-managed")));
+        if !status_missing.found {
+            assert!(!status_missing.looked.is_empty());
+        }
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn studio_lab_validation_refuses_release_package() {
+        let err1 = validate_lab_target_with_adb(
+            None,
+            None,
+            "android-adb:SERIAL123:dev.nxnative.android.peanuts",
+        )
+        .unwrap_err();
+        let msg1 = err1.to_string().to_lowercase();
+        assert!(msg1.contains("dev.nxnative.android.peanuts"));
+        assert!(msg1.contains("release build"));
+
+        let err2 =
+            validate_lab_target_with_adb(None, None, "dev.nxnative.android.peanuts").unwrap_err();
+        let msg2 = err2.to_string().to_lowercase();
+        assert!(msg2.contains("dev.nxnative.android.peanuts"));
+        assert!(msg2.contains("release build"));
+
+        // Non-release test build is NOT blocked by the release guard; without a connected serial it
+        // reports unavailability rather than a release refusal.
+        if let Err(err3) = validate_lab_target_with_adb(
+            None,
+            None,
+            "android-adb:SERIAL123:dev.nxnative.android.test.peanuts",
+        ) {
+            let msg3 = err3.to_string().to_lowercase();
+            assert!(
+                !msg3.contains("release build"),
+                "unexpected release block: {msg3}"
+            );
+        }
     }
 }

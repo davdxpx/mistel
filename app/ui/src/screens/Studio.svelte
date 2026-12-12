@@ -9,11 +9,14 @@
   import Select from '../components/Select.svelte';
   import Tag from '../components/Tag.svelte';
   import { inTauri } from '$lib/status.svelte';
+  import { device } from '$lib/device/store.svelte';
   import { toasts } from '$lib/toasts.svelte';
+  import { workspace } from '$lib/workspace.svelte';
   import {
     ASPECT_PRESETS,
     COMMON_FEATURE_FLAGS,
     RECIPE_LAYERS,
+    SMOKE_ASPECT_PRESETS,
     conflictSummary,
     exportableTargets,
     extractExportModules,
@@ -23,6 +26,8 @@
     formatBytes,
     impactLabel,
     inferRecipeKind,
+    labTargetLabel,
+    labTargetTone,
     signatureBadge,
     targetDisplayLabel,
     trustBadge,
@@ -31,9 +36,16 @@
   import type { OperationMode, StudioSubView } from '$lib/studio/types';
 
   const SUB_VIEWS: { value: StudioSubView; label: string }[] = [
-    { value: 'verify', label: 'Verify' },
-    { value: 'export', label: 'Export & Diff' },
+    { value: 'init', label: 'Init' },
     { value: 'content', label: 'Content & Display' },
+    { value: 'lab', label: 'Device Lab' },
+    { value: 'export', label: 'Export & Diff' },
+    { value: 'verify', label: 'Verify' },
+  ];
+
+  const INIT_TARGETS: { id: string; label: string }[] = [
+    { id: 'peanuts', label: 'Peanuts Native (.pnk)' },
+    { id: 'mnmf', label: 'Mistel Mod (.mnmf)' },
   ];
 
   const MODE_OPTIONS: { value: OperationMode; label: string }[] = [
@@ -88,10 +100,23 @@
     Boolean(studio.panesJsonPath.trim() && studio.displayBlytPath.trim()),
   );
 
+  const selectedLabTarget = $derived(
+    studio.labTargets.find((t) => t.id === studio.labSelectedTargetId) ?? null,
+  );
+  const selectedLabTone = $derived(
+    selectedLabTarget ? labTargetTone(selectedLabTarget) : 'mute',
+  );
+
   let recipeOutputPath = $state('');
 
   onMount(() => {
     void studio.loadTargets();
+  });
+
+  $effect(() => {
+    if (studio.subView === 'lab' && !studio.labAdb && !studio.labDiscovering) {
+      void studio.discoverLab(device.adb);
+    }
   });
 
   async function pickDialog() {
@@ -250,6 +275,56 @@
     if (typeof picked === 'string') studio.displayBlytPath = picked;
   }
 
+  async function pickInitDump() {
+    const d = await pickDialog();
+    const picked = await d?.open({
+      directory: true,
+      multiple: false,
+      title: 'Select a local Switch game dump folder (with exefs/ or romfs/)',
+    });
+    if (typeof picked === 'string') studio.initDumpDir = picked;
+  }
+
+  async function pickInitProjectDir() {
+    const d = await pickDialog();
+    const picked = await d?.open({
+      directory: true,
+      multiple: false,
+      title: 'Select destination folder for mistel.toml project',
+    });
+    if (typeof picked === 'string') studio.initProjectDir = picked;
+  }
+
+  async function pickLabArtifact() {
+    const d = await pickDialog();
+    const picked = await d?.open({
+      multiple: false,
+      title: 'Select a .pnk, .mnmf, or .mncf artifact to stage',
+      filters: [{ name: 'Mistel artifacts', extensions: ['pnk', 'mnmf', 'mncf'] }],
+    });
+    if (typeof picked === 'string') studio.labArtifactPath = picked;
+  }
+
+  async function pickLabSmokeOut() {
+    const d = await pickDialog();
+    const picked = await d?.open({
+      directory: true,
+      multiple: false,
+      title: 'Select folder for smoke logs and screenshots (optional)',
+    });
+    if (typeof picked === 'string') studio.labSmokeOutDir = picked;
+  }
+
+  async function pickLabSeedsOut() {
+    const d = await pickDialog();
+    const picked = await d?.open({
+      directory: true,
+      multiple: false,
+      title: 'Select output folder for prewarm .seed files',
+    });
+    if (typeof picked === 'string') studio.labSeedsOut = picked;
+  }
+
   function formatRect(r: { x: number; y: number; w: number; h: number }): string {
     return `${Math.round(r.x)}, ${Math.round(r.y)} (${Math.round(r.w)} x ${Math.round(r.h)})`;
   }
@@ -262,7 +337,436 @@
   <Segment options={SUB_VIEWS} bind:value={studio.subView} label="Studio sections" />
 </PageHeader>
 
-{#if studio.subView === 'verify'}
+{#if studio.subView === 'init'}
+  <div class="split">
+    <aside class="panel">
+      <div class="sect">
+        <span class="h3">1. Switch dump</span>
+        <span class="note">Inspect a local game dump (exefs/ and romfs/) to read its Title ID, NSO Build ID, and engine layout.</span>
+        <div class="pickrow">
+          <Field label="Local dump folder" mono placeholder="path/to/0100000000ABC000" bind:value={studio.initDumpDir} />
+          <Button onclick={() => void pickInitDump()}>Browse</Button>
+        </div>
+        <div class="btns">
+          <Button disabled={studio.dumpBusy} onclick={() => void studio.inspectDump()}>
+            {studio.dumpBusy ? 'Inspecting...' : 'Inspect dump'}
+          </Button>
+        </div>
+        {#if studio.dumpError}<p class="msg badbox">{studio.dumpError}</p>{/if}
+      </div>
+
+      <div class="sect last">
+        <span class="h3">2. Initialize Mistel project</span>
+        <span class="note">Create a universal mistel.toml project folder (targets .pnk, .mnmf) without storing any game files.</span>
+        <div class="pickrow">
+          <Field label="Project output folder" mono placeholder="path/to/my-kit" bind:value={studio.initProjectDir} />
+          <Button onclick={() => void pickInitProjectDir()}>Browse</Button>
+        </div>
+        <Field label="Project name (optional)" placeholder="Auto-detected or custom name" bind:value={studio.initName} />
+
+        <div class="sect-tight">
+          <span class="lbl">Enabled target formats</span>
+          <div class="presets">
+            {#each INIT_TARGETS as t (t.id)}
+              <button
+                type="button"
+                class="preset"
+                class:on={studio.initTargets.includes(t.id)}
+                onclick={() => studio.toggleInitTarget(t.id)}
+              >
+                {t.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <Checkbox bind:checked={studio.initForce}>
+          <span>Overwrite existing files in destination folder</span>
+        </Checkbox>
+
+        <Button variant="pri" disabled={studio.initBusy} onclick={() => void studio.initProject()}>
+          {studio.initBusy ? 'Initializing...' : 'Initialize project'}
+        </Button>
+        {#if studio.initError}<p class="msg badbox">{studio.initError}</p>{/if}
+      </div>
+    </aside>
+
+    <section class="canvas">
+      {#if studio.initReport}
+        {@const ir = studio.initReport}
+        <div class="headband">
+          <div class="titleline">
+            <span class="h2">Project initialized</span>
+            <Tag mono>{ir.titleId}</Tag>
+            {#each ir.targets as tg (tg)}<Tag mono>{tg}</Tag>{/each}
+            <span class="st ok push"><i class="sq ok"></i>Ready</span>
+          </div>
+          <span class="meta mono">{ir.manifestPath}</span>
+          <div class="btns">
+            <Button variant="pri" onclick={() => (studio.subView = 'content')}>Edit Content &amp; Display</Button>
+            <Button onclick={() => (studio.subView = 'export')}>Export .pnk / .mnmf</Button>
+            <Button onclick={() => (studio.subView = 'lab')}>Open Device Lab</Button>
+          </div>
+        </div>
+
+        <div class="sect">
+          <dl class="kv">
+            <dt>Project folder</dt><dd class="mono">{ir.projectDir}</dd>
+            <dt>Builds detected</dt><dd class="mono">{ir.builds.join(', ') || 'none'}</dd>
+            <dt>Created files</dt><dd>{ir.createdFiles.length}</dd>
+          </dl>
+          {#if ir.warnings.length}
+            {#each ir.warnings as w, i (i)}<div class="msg warnbox">{w}</div>{/each}
+          {/if}
+          {#if ir.createdFiles.length}
+            <div class="tblwrap">
+              <table class="tbl">
+                <thead><tr><th>Scaffolded file</th></tr></thead>
+                <tbody>
+                  {#each ir.createdFiles as cf (cf)}
+                    <tr><td class="mono">{cf}</td></tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      {#if studio.dumpReport}
+        {@const dr = studio.dumpReport}
+        <div class="headband">
+          <div class="titleline">
+            <span class="h2">Dump inspection</span>
+            <Tag mono>{dr.titleId ?? 'unknown title ID'}</Tag>
+            {#if dr.romfs.engineHint}<Tag mono>{dr.romfs.engineHint}</Tag>{/if}
+          </div>
+          <span class="meta mono">{dr.path}</span>
+        </div>
+
+        <div class="sect">
+          <dl class="kv">
+            <dt>ExeFS present</dt><dd>{dr.exefsPresent ? 'Yes' : 'No'}</dd>
+            <dt>Main NSO build (16B)</dt><dd class="mono">{dr.mainBuildId16 ?? 'none'}</dd>
+            <dt>RomFS files / dirs</dt><dd>{dr.romfs.present ? `${dr.romfs.fileCount} files / ${dr.romfs.dirCount} dirs (${formatBytes(dr.romfs.totalBytes)})` : 'Not found'}</dd>
+            <dt>Detected markers</dt><dd class="mono">{dr.romfs.markers.join(', ') || 'none'}</dd>
+          </dl>
+          {#if dr.warnings.length}
+            {#each dr.warnings as w, i (i)}<div class="msg warnbox">{w}</div>{/each}
+          {/if}
+          {#if dr.modules.length}
+            <div class="tblwrap">
+              <table class="tbl">
+                <thead>
+                  <tr><th>Module</th><th>Size</th><th>NSO / Header</th><th>Build ID (16B)</th><th>Issues</th></tr>
+                </thead>
+                <tbody>
+                  {#each dr.modules as m (m.name)}
+                    <tr>
+                      <td class="mono">{m.name}</td>
+                      <td>{formatBytes(m.size)}</td>
+                      <td class="mono">{m.isNso ? (m.headerValid ? 'NSO0 ok' : 'NSO0 invalid') : 'raw'}</td>
+                      <td class="mono hash">{m.buildId16 ?? '-'}</td>
+                      <td>{m.issues.join('; ') || '-'}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      {#if !studio.dumpReport && !studio.initReport}
+        <div class="empty">
+          <span class="h2">Start a universal kit or mod project</span>
+          <span class="note">Select a local Switch game dump and an output directory on the left to inspect builds and scaffold mistel.toml, compat.toml, display/screen.toml, and content recipes without running any CLI commands.</span>
+        </div>
+      {/if}
+    </section>
+  </div>
+{:else if studio.subView === 'lab'}
+  <div class="split">
+    <aside class="panel">
+      <div class="sect">
+        <div class="subhead">
+          <span class="h3">ADB &amp; target discovery</span>
+          <Button disabled={studio.labDiscovering} onclick={() => void studio.discoverLab(device.adb)}>
+            {studio.labDiscovering ? 'Scanning...' : 'Refresh'}
+          </Button>
+        </div>
+
+        {#if studio.labAdb}
+          <div class="box">
+            <div class="titleline">
+              <span class="st {studio.labAdb.found ? 'ok' : 'warn'}">
+                <i class="sq {studio.labAdb.found ? 'ok' : 'warn'}"></i>
+                {studio.labAdb.found
+                  ? studio.labAdb.managed
+                    ? 'Managed ADB (platform-tools)'
+                    : 'System ADB'
+                  : 'ADB not found'}
+              </span>
+              {#if !studio.labAdb.found}
+                <Button onclick={() => workspace.go('settings')}>Open Settings</Button>
+              {/if}
+            </div>
+            {#if studio.labAdb.path}
+              <span class="meta mono hash">{studio.labAdb.path}</span>
+            {:else if studio.labAdb.looked.length}
+              <span class="note">Checked: {studio.labAdb.looked.join(', ')}. Install ADB in Settings -&gt; Devices.</span>
+            {/if}
+          </div>
+        {/if}
+
+        {#if studio.labError}<p class="msg badbox">{studio.labError}</p>{/if}
+
+        {#if studio.labTargets.length}
+          <div class="targetlist">
+            {#each studio.labTargets as t (t.id)}
+              <button
+                type="button"
+                class="targetcard"
+                class:sel={studio.labSelectedTargetId === t.id}
+                onclick={() => void studio.selectLabTarget(t.id, device.adb)}
+              >
+                <div class="titleline">
+                  <span class="h3">{labTargetLabel(t)}</span>
+                  <span class="st push {labTargetTone(t)}">
+                    <i class="sq {labTargetTone(t)}"></i>{t.usable ? 'Ready' : 'Blocked'}
+                  </span>
+                </div>
+                <span class="meta mono">{t.id}</span>
+                <span class="meta">Isolation: <span class="mono">{t.saveIsolation.envVar}</span> ({t.saveIsolation.strategy})</span>
+                {#if t.reason}<span class="meta bad">{t.reason}</span>{/if}
+              </button>
+            {/each}
+          </div>
+        {:else if !studio.labDiscovering}
+          <span class="note">No Android test builds or desktop test targets discovered yet. Connect your handheld over USB/Wi-Fi or configure Settings -&gt; Devices.</span>
+        {/if}
+
+        {#if studio.labDiagnostics.length}
+          <ul class="plainlist">
+            {#each studio.labDiagnostics as diag, i (i)}
+              <li class="msg warnbox mono">{diag}</li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
+
+      <div class="sect last">
+        <div class="subhead">
+          <span class="h3">Target verification</span>
+          <Button
+            disabled={studio.labValidating || !studio.labSelectedTargetId}
+            onclick={() => void studio.validateLabTarget(device.adb)}
+          >
+            {studio.labValidating ? 'Checking...' : 'Verify target'}
+          </Button>
+        </div>
+
+        {#if studio.labValidation}
+          {@const v = studio.labValidation}
+          <div class="msg {v.allowed ? 'okbox' : 'badbox'}">
+            <div><strong>{v.allowed ? 'Target allowed (Test/Dev build verified)' : 'Target refused'}</strong></div>
+            <div class="mono">{v.targetId}</div>
+            <div>Save isolation: <span class="mono">{v.saveIsolation.envVar}</span> -> <span class="mono">{v.saveIsolation.savePathHint ?? v.saveIsolation.strategy}</span></div>
+            <div class="note">{v.note}</div>
+          </div>
+        {:else if studio.labValidationError}
+          <p class="msg badbox">{studio.labValidationError}</p>
+        {:else}
+          <span class="note">Select a target above to confirm release-guard and DM_SAVE isolation before pushing or running smoke tests.</span>
+        {/if}
+      </div>
+    </aside>
+
+    <section class="canvas">
+      <div class="headband">
+        <div class="titleline">
+          <span class="h2">Device Lab</span>
+          {#if selectedLabTarget}
+            <Tag mono>{selectedLabTarget.target}</Tag>
+            <span class="st {selectedLabTone}"><i class="sq {selectedLabTone}"></i>{selectedLabTarget.label}</span>
+          {:else}
+            <Tag>No target selected</Tag>
+          {/if}
+        </div>
+        <span class="note">Push .pnk / .mnmf / .mncf builds to test/dev packages only, run DM_SAVE-isolated smoke passes across screen aspects, and pull compiled .seed caches.</span>
+      </div>
+
+      <div class="sect">
+        <span class="h3">1. Stage or push artifact</span>
+        <div class="pickrow">
+          <Field label="Artifact file (.pnk, .mnmf, .mncf)" mono placeholder="sample-v1.pnk" bind:value={studio.labArtifactPath} />
+          <Button onclick={() => void pickLabArtifact()}>Browse</Button>
+          {#if studio.exportReport?.written}
+            <Button onclick={() => (studio.labArtifactPath = studio.exportReport?.outputPath ?? '')}>
+              Use last export
+            </Button>
+          {/if}
+        </div>
+        <div class="btns">
+          <Checkbox bind:checked={studio.labPushDryRun}>
+            <span>Dry run (plan push without modifying device)</span>
+          </Checkbox>
+          <Button
+            variant="pri"
+            disabled={studio.labPushing || !studio.labSelectedTargetId}
+            onclick={() => void studio.pushLabArtifact(device.adb)}
+          >
+            {studio.labPushing ? 'Working...' : studio.labPushDryRun ? 'Plan push' : 'Push to device'}
+          </Button>
+        </div>
+        {#if studio.labPushError}<p class="msg badbox">{studio.labPushError}</p>{/if}
+        {#if studio.labPushReport}
+          {@const pr = studio.labPushReport}
+          <div class="box">
+            <div class="titleline">
+              <Tag mono>.{pr.artifactKind}</Tag>
+              <span class="st ok"><i class="sq ok"></i>{pr.pushed ? 'Staged on device' : 'Dry run ok'}</span>
+              <span class="meta">{formatBytes(pr.bytes)}</span>
+            </div>
+            <dl class="kv">
+              <dt>Destination</dt><dd class="mono">{pr.destination}</dd>
+              <dt>Save isolation</dt><dd class="mono">{pr.saveIsolation.envVar} ({pr.saveIsolation.strategy})</dd>
+              <dt>SHA-256</dt><dd class="mono hash">{pr.sha256}</dd>
+            </dl>
+            <span class="note">{pr.note}</span>
+          </div>
+        {/if}
+      </div>
+
+      <div class="sect">
+        <span class="h3">2. Save-isolated smoke run (DM_SAVE copy)</span>
+        <div class="two">
+          <Field label="Title ID (16 hex)" mono placeholder="0100000000ABC000" bind:value={studio.labTitleId} />
+          <Field label="Seconds per aspect (5-120)" mono placeholder="20" bind:value={studio.labSmokeSeconds} />
+        </div>
+        <div class="sect-tight">
+          <span class="lbl">Aspect passes ({studio.labSmokeAspects.length} selected)</span>
+          <div class="presets">
+            {#each SMOKE_ASPECT_PRESETS as asp (asp)}
+              <button
+                type="button"
+                class="preset"
+                class:on={studio.labSmokeAspects.includes(asp)}
+                onclick={() => studio.toggleSmokeAspect(asp)}
+              >
+                {asp}
+              </button>
+            {/each}
+          </div>
+        </div>
+        <div class="pickrow">
+          <Field label="Logs &amp; screenshots output folder (optional)" mono placeholder="smoke-out" bind:value={studio.labSmokeOutDir} />
+          <Button onclick={() => void pickLabSmokeOut()}>Browse</Button>
+          {#if studio.labSmokeOutDir}<Button onclick={() => (studio.labSmokeOutDir = '')}>Clear</Button>{/if}
+        </div>
+        <div class="btns">
+          <Checkbox bind:checked={studio.labSmokeDryRun}>
+            <span>Dry run (preview isolated ADB / runtime commands)</span>
+          </Checkbox>
+          <Button
+            variant="pri"
+            disabled={studio.labSmoking || !studio.labSelectedTargetId}
+            onclick={() => void studio.runLabSmoke(device.adb)}
+          >
+            {studio.labSmoking ? 'Running...' : studio.labSmokeDryRun ? 'Plan smoke' : 'Run smoke'}
+          </Button>
+        </div>
+        {#if studio.labSmokeError}<p class="msg badbox">{studio.labSmokeError}</p>{/if}
+        {#if studio.labSmokeReport}
+          {@const sr = studio.labSmokeReport}
+          <div class="box">
+            <div class="titleline">
+              <Tag mono>{sr.titleId}</Tag>
+              <span class="st {sr.ok ? 'ok' : 'bad'}"><i class="sq {sr.ok ? 'ok' : 'bad'}"></i>{sr.dryRun ? 'Dry run plan' : sr.ok ? 'Smoke passed' : 'Smoke issues'}</span>
+              <span class="st {sr.saveIsolated ? 'ok' : 'bad'}"><i class="sq {sr.saveIsolated ? 'ok' : 'bad'}"></i>{sr.saveIsolated ? 'Save isolated' : 'Save NOT isolated'}</span>
+              <span class="st {sr.envRestored ? 'ok' : 'warn'}"><i class="sq {sr.envRestored ? 'ok' : 'warn'}"></i>{sr.envRestored ? 'Env restored' : 'Env check'}</span>
+            </div>
+
+            {#if sr.runs.length}
+              <div class="tblwrap">
+                <table class="tbl">
+                  <thead>
+                    <tr><th>Aspect</th><th>Duration</th><th>FPS avg / p1</th><th>Missing shaders</th><th>Errors</th></tr>
+                  </thead>
+                  <tbody>
+                    {#each sr.runs as ar (ar.aspect)}
+                      <tr>
+                        <td class="mono">{ar.aspect}</td>
+                        <td>{ar.durationSecs}s</td>
+                        <td class="mono">{ar.fpsAvg !== null ? ar.fpsAvg.toFixed(1) : '-'} / {ar.fpsP1 !== null ? ar.fpsP1.toFixed(1) : '-'}</td>
+                        <td>{ar.missingShaders.length}</td>
+                        <td>{ar.errorLines.length}</td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            {/if}
+
+            {#if sr.plannedCommands.length}
+              <pre class="tomlpreview mono">{sr.plannedCommands.join('\n')}</pre>
+            {/if}
+            {#if sr.warnings.length}
+              {#each sr.warnings as sw, i (i)}<div class="msg warnbox">{sw}</div>{/each}
+            {/if}
+          </div>
+        {/if}
+      </div>
+
+      <div class="sect last">
+        <span class="h3">3. Pull prewarm shader seeds</span>
+        <div class="pickrow">
+          <Field label="Output folder for .seed files" mono placeholder="demo-project/seeds" bind:value={studio.labSeedsOut} />
+          <Button onclick={() => void pickLabSeedsOut()}>Browse</Button>
+        </div>
+        <div class="btns">
+          <Checkbox bind:checked={studio.labPullDryRun}>
+            <span>Dry run (list seeds without copying)</span>
+          </Checkbox>
+          <Button
+            disabled={studio.labPulling || !studio.labSelectedTargetId}
+            onclick={() => void studio.pullLabSeeds(device.adb)}
+          >
+            {studio.labPulling ? 'Pulling...' : studio.labPullDryRun ? 'Plan seed pull' : 'Pull seeds'}
+          </Button>
+        </div>
+        {#if studio.labPullError}<p class="msg badbox">{studio.labPullError}</p>{/if}
+        {#if studio.labPullReport}
+          {@const pl = studio.labPullReport}
+          <div class="box">
+            <div class="titleline">
+              <Tag mono>{pl.titleId}</Tag>
+              <span class="st ok"><i class="sq ok"></i>{pl.dryRun ? 'Dry run plan' : `Pulled ${pl.pulledCount} (${pl.skippedCount} unchanged)`}</span>
+            </div>
+            <span class="note">{pl.note}</span>
+            {#if pl.files.length}
+              <div class="tblwrap">
+                <table class="tbl">
+                  <thead><tr><th>File</th><th>Status</th><th>Size</th><th>Local path</th></tr></thead>
+                  <tbody>
+                    {#each pl.files as pf (pf.name)}
+                      <tr>
+                        <td class="mono">{pf.name}</td>
+                        <td class="mono">{pf.status}</td>
+                        <td>{formatBytes(pf.bytes)}</td>
+                        <td class="mono hash">{pf.localPath}</td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    </section>
+  </div>
+{:else if studio.subView === 'verify'}
   <div class="split">
     <aside class="panel">
       <div class="sect">
@@ -530,6 +1034,16 @@
             </span>
           </div>
           <span class="meta mono">{exp.written ? exp.outputPath : exp.projectDir}</span>
+          {#if exp.written}
+            <div class="btns">
+              <Button variant="pri" onclick={() => studio.sendArtifactToLab(exp.outputPath)}>
+                Test in Device Lab
+              </Button>
+              <Button onclick={() => studio.sendArtifactToVerify(exp.outputPath)}>
+                Inspect in Verify
+              </Button>
+            </div>
+          {/if}
         </div>
 
         <div class="sect">
@@ -1060,4 +1574,10 @@
   .preset { height: 28px; padding: 0 10px; border: 1px solid var(--rule2); border-radius: var(--radius); background: var(--paper); font-family: var(--monof); font-size: 13px; cursor: pointer; }
   .preset:hover { background: var(--wash); }
   .preset.on { background: var(--ink); border-color: var(--ink); color: #ffffff; }
+  .sect-tight { display: flex; flex-direction: column; gap: 6px; }
+  .lbl { font-size: 12px; color: var(--ink2); font-weight: 500; }
+  .targetlist { display: flex; flex-direction: column; gap: 6px; }
+  .targetcard { display: flex; flex-direction: column; gap: 4px; padding: 9px 10px; border: 1px solid var(--rule); border-radius: var(--radius); background: var(--paper); text-align: left; cursor: pointer; }
+  .targetcard:hover { background: var(--wash); }
+  .targetcard.sel { border-color: var(--ink); background: var(--sel); }
 </style>

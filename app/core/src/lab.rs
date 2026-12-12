@@ -759,6 +759,15 @@ impl AndroidAdbBackend {
         Self { adb_path: find_adb(), runner: Arc::new(SystemCommandRunner), step_sleep: Arc::new(std::thread::sleep) }
     }
 
+    /// Creates an ADB backend pinned to an explicit `adb` path when provided, falling back to `find_adb()`.
+    pub fn with_adb_path(adb_path: Option<PathBuf>) -> Self {
+        Self {
+            adb_path: adb_path.or_else(find_adb),
+            runner: Arc::new(SystemCommandRunner),
+            step_sleep: Arc::new(std::thread::sleep),
+        }
+    }
+
     pub fn with_runner(adb_path: Option<PathBuf>, runner: Arc<dyn CommandRunner>) -> Self {
         Self { adb_path, runner, step_sleep: Arc::new(std::thread::sleep) }
     }
@@ -2242,8 +2251,13 @@ impl LabRegistry {
     }
 
     pub fn with_defaults() -> Self {
+        Self::with_adb_path(None)
+    }
+
+    /// Creates a registry using the given `adb` binary path (falling back to environment discovery when `None`).
+    pub fn with_adb_path(adb_path: Option<PathBuf>) -> Self {
         let mut reg = Self::new();
-        reg.register(Box::new(AndroidAdbBackend::system()));
+        reg.register(Box::new(AndroidAdbBackend::with_adb_path(adb_path)));
         reg.register(Box::new(DesktopLocalBackend::from_env()));
         reg
     }
@@ -3094,5 +3108,12 @@ version = \"1.0.0\"\n\
         assert_eq!(std::fs::read(orig_save.join("slot0.sav")).unwrap(), b"PLAYER_ORIG_SAVE");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn registry_with_adb_path_preserves_release_guard() {
+        let reg = LabRegistry::with_adb_path(Some(PathBuf::from("/custom/platform-tools/adb")));
+        let err = reg.validate_push_target("android-adb:ABC123:dev.nxnative.android.peanuts").unwrap_err();
+        assert!(err.to_string().contains(ANDROID_RELEASE_BUILD));
     }
 }

@@ -40,6 +40,14 @@ describe('tauriStudio IPC bindings', () => {
       'Common.szs',
     );
     await tauriStudio.displayPlan('screen.toml', '20:9', 'docked', '0.02,0,0.02,0', 'panes.json', 'Hud.bflyt');
+    await tauriStudio.dumpInspect('dump/0100000000ABC000');
+    await tauriStudio.initProject('dump/0100000000ABC000', 'proj', 'Demo Game', ['peanuts', 'mnmf'], true);
+    await tauriStudio.adbStatus('/managed/adb');
+    await tauriStudio.labDiscover('/managed/adb');
+    await tauriStudio.labValidateTarget('/managed/adb', 'android-adb:SER1:dev.nxnative.android.test.peanuts');
+    await tauriStudio.labPush('/managed/adb', 'android-adb:SER1:dev.nxnative.android.test.peanuts', 'demo.pnk', true);
+    await tauriStudio.labPullSeeds('/managed/adb', 'android-adb:SER1:dev.nxnative.android.test.peanuts', '0100000000ABC000', 'proj/seeds', true);
+    await tauriStudio.labSmoke('/managed/adb', 'android-adb:SER1:dev.nxnative.android.test.peanuts', '0100000000ABC000', ['16:9', '20:9'], 20, 'smoke-out', true);
 
     expect(invoked).toEqual([
       { cmd: 'studio_targets', args: {} },
@@ -85,6 +93,54 @@ describe('tauriStudio IPC bindings', () => {
           insets: '0.02,0,0.02,0',
           panesJsonPath: 'panes.json',
           blytPath: 'Hud.bflyt',
+        },
+      },
+      { cmd: 'studio_dump_inspect', args: { dumpDir: 'dump/0100000000ABC000' } },
+      {
+        cmd: 'studio_init_project',
+        args: {
+          dumpDir: 'dump/0100000000ABC000',
+          projectDir: 'proj',
+          name: 'Demo Game',
+          targets: ['peanuts', 'mnmf'],
+          force: true,
+        },
+      },
+      { cmd: 'studio_adb_status', args: { adb: '/managed/adb' } },
+      { cmd: 'studio_lab_discover', args: { adb: '/managed/adb' } },
+      {
+        cmd: 'studio_lab_validate_target',
+        args: { adb: '/managed/adb', targetId: 'android-adb:SER1:dev.nxnative.android.test.peanuts' },
+      },
+      {
+        cmd: 'studio_lab_push',
+        args: {
+          adb: '/managed/adb',
+          targetId: 'android-adb:SER1:dev.nxnative.android.test.peanuts',
+          artifactPath: 'demo.pnk',
+          dryRun: true,
+        },
+      },
+      {
+        cmd: 'studio_lab_pull_seeds',
+        args: {
+          adb: '/managed/adb',
+          targetId: 'android-adb:SER1:dev.nxnative.android.test.peanuts',
+          titleId: '0100000000ABC000',
+          outDir: 'proj/seeds',
+          dryRun: true,
+        },
+      },
+      {
+        cmd: 'studio_lab_smoke',
+        args: {
+          adb: '/managed/adb',
+          targetId: 'android-adb:SER1:dev.nxnative.android.test.peanuts',
+          titleId: '0100000000ABC000',
+          aspects: ['16:9', '20:9'],
+          seconds: 20,
+          outDir: 'smoke-out',
+          dryRun: true,
         },
       },
     ]);

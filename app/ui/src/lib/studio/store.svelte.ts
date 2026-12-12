@@ -3,8 +3,10 @@ import { studioError, tauriStudio } from './api';
 import {
   buildRecipeDraftPreview,
   exportableTargets,
+  joinPath,
   normalizeInsetsInput,
   parseFeaturesInput,
+  parseSmokeSeconds,
   type RecipeDraftPreview,
 } from './model';
 import type {
@@ -12,13 +14,21 @@ import type {
   ContentListReport,
   ContentMergeReport,
   DisplayPlanReport,
+  DumpReport,
   KitDiffReport,
+  LabPullReport,
+  LabPushReport,
+  LabTarget,
   OperationMode,
+  ProjectInitReport,
   RecipeLayer,
   RecipeSaveReport,
+  SmokeReport,
+  StudioAdbStatus,
   StudioBackend,
   StudioSubView,
   TargetInfo,
+  TargetValidation,
   UniversalExportReport,
   UniversalVerifyReport,
 } from './types';
@@ -38,8 +48,61 @@ export class StudioStore {
   #contentSeq = 0;
   #saveSeq = 0;
   #displaySeq = 0;
+  #dumpSeq = 0;
+  #initSeq = 0;
+  #labSeq = 0;
+  #validateSeq = 0;
+  #pushSeq = 0;
+  #smokeSeq = 0;
+  #pullSeq = 0;
 
   subView = $state<StudioSubView>('verify');
+
+  // Init sub-view (Dump inspect -> Universal Project scaffold)
+  initDumpDir = $state('');
+  initProjectDir = $state('');
+  initName = $state('');
+  initTargets = $state<string[]>(['peanuts', 'mnmf']);
+  initForce = $state(false);
+  dumpBusy = $state(false);
+  dumpReport = $state<DumpReport | null>(null);
+  dumpError = $state<string | null>(null);
+  initBusy = $state(false);
+  initReport = $state<ProjectInitReport | null>(null);
+  initError = $state<string | null>(null);
+
+  // Device Lab sub-view (ADB status, target verification, safe push, smoke, seed pull)
+  labAdb = $state<StudioAdbStatus | null>(null);
+  labTargets = $state<LabTarget[]>([]);
+  labDiagnostics = $state<string[]>([]);
+  labSelectedTargetId = $state('');
+  labDiscovering = $state(false);
+  labError = $state<string | null>(null);
+
+  labValidation = $state<TargetValidation | null>(null);
+  labValidating = $state(false);
+  labValidationError = $state<string | null>(null);
+
+  labArtifactPath = $state('');
+  labPushDryRun = $state(true);
+  labPushing = $state(false);
+  labPushReport = $state<LabPushReport | null>(null);
+  labPushError = $state<string | null>(null);
+
+  labTitleId = $state('');
+  labSmokeAspects = $state<string[]>(['16:9', '20:9']);
+  labSmokeSeconds = $state('20');
+  labSmokeOutDir = $state('');
+  labSmokeDryRun = $state(true);
+  labSmoking = $state(false);
+  labSmokeReport = $state<SmokeReport | null>(null);
+  labSmokeError = $state<string | null>(null);
+
+  labSeedsOut = $state('');
+  labPullDryRun = $state(true);
+  labPulling = $state(false);
+  labPullReport = $state<LabPullReport | null>(null);
+  labPullError = $state<string | null>(null);
 
   // Target registry
   targets = $state<TargetInfo[]>([]);
@@ -468,6 +531,308 @@ export class StudioStore {
       return null;
     } finally {
       if (seq === this.#displaySeq) this.displayBusy = false;
+    }
+  }
+
+  toggleInitTarget(targetId: string): void {
+    const clean = targetId.trim();
+    if (!clean) return;
+    if (this.initTargets.includes(clean)) {
+      this.initTargets = this.initTargets.filter((t) => t !== clean);
+    } else {
+      this.initTargets = [...this.initTargets, clean];
+    }
+  }
+
+  async inspectDump(): Promise<DumpReport | null> {
+    const dumpDir = this.initDumpDir.trim();
+    if (!dumpDir) {
+      this.dumpError = 'Choose a local Switch dump folder (with exefs/ or romfs/).';
+      return null;
+    }
+    const seq = ++this.#dumpSeq;
+    this.dumpBusy = true;
+    this.dumpError = null;
+    try {
+      const report = await this.#api.dumpInspect(dumpDir);
+      if (seq !== this.#dumpSeq) return null;
+      this.dumpReport = report;
+      if (report.titleId && !this.labTitleId.trim()) {
+        this.labTitleId = report.titleId;
+      }
+      return report;
+    } catch (e) {
+      if (seq !== this.#dumpSeq) return null;
+      this.dumpReport = null;
+      this.dumpError = studioError(e);
+      return null;
+    } finally {
+      if (seq === this.#dumpSeq) this.dumpBusy = false;
+    }
+  }
+
+  async initProject(): Promise<ProjectInitReport | null> {
+    const dumpDir = this.initDumpDir.trim();
+    const projectDir = this.initProjectDir.trim();
+    if (!dumpDir) {
+      this.initError = 'Choose a local Switch dump folder first.';
+      return null;
+    }
+    if (!projectDir) {
+      this.initError = 'Choose a destination project folder.';
+      return null;
+    }
+    if (this.initTargets.length === 0) {
+      this.initError = 'Select at least one target adapter (peanuts or mnmf).';
+      return null;
+    }
+    const seq = ++this.#initSeq;
+    this.initBusy = true;
+    this.initError = null;
+    try {
+      const report = await this.#api.initProject(
+        dumpDir,
+        projectDir,
+        optText(this.initName),
+        [...this.initTargets],
+        this.initForce,
+      );
+      if (seq !== this.#initSeq) return null;
+      this.initReport = report;
+      const resolvedProj = report.projectDir || projectDir;
+      this.projectDir = resolvedProj;
+      this.verifyDump = dumpDir;
+      this.screenTomlPath = joinPath(resolvedProj, 'display', 'screen.toml');
+      if (report.titleId) this.labTitleId = report.titleId;
+      this.labSeedsOut = joinPath(resolvedProj, 'seeds');
+      toasts.show(`Initialized Mistel project for ${report.titleId}`, 'ok');
+      return report;
+    } catch (e) {
+      if (seq !== this.#initSeq) return null;
+      this.initReport = null;
+      this.initError = studioError(e);
+      return null;
+    } finally {
+      if (seq === this.#initSeq) this.initBusy = false;
+    }
+  }
+
+  sendArtifactToLab(path: string): void {
+    const clean = path.trim();
+    if (clean) this.labArtifactPath = clean;
+    this.subView = 'lab';
+  }
+
+  sendArtifactToVerify(path: string): void {
+    const clean = path.trim();
+    if (clean) this.verifyPath = clean;
+    this.subView = 'verify';
+  }
+
+  async refreshAdbStatus(adbOverride: string | null = null): Promise<StudioAdbStatus | null> {
+    try {
+      const status = await this.#api.adbStatus(adbOverride);
+      this.labAdb = status;
+      return status;
+    } catch (e) {
+      this.labError = studioError(e);
+      return null;
+    }
+  }
+
+  async discoverLab(adbOverride: string | null = null): Promise<void> {
+    const seq = ++this.#labSeq;
+    this.labDiscovering = true;
+    this.labError = null;
+    try {
+      const report = await this.#api.labDiscover(adbOverride);
+      if (seq !== this.#labSeq) return;
+      this.labAdb = report.adb;
+      this.labTargets = report.targets;
+      this.labDiagnostics = report.diagnostics;
+      const hasSelected = report.targets.some((t) => t.id === this.labSelectedTargetId);
+      if (!hasSelected) {
+        const preferred = report.targets.find((t) => t.usable) ?? report.targets[0];
+        this.labSelectedTargetId = preferred?.id ?? '';
+      }
+      if (this.labSelectedTargetId) {
+        await this.validateLabTarget(adbOverride);
+      } else {
+        this.labValidation = null;
+        this.labValidationError = null;
+      }
+    } catch (e) {
+      if (seq !== this.#labSeq) return;
+      this.labError = studioError(e);
+    } finally {
+      if (seq === this.#labSeq) this.labDiscovering = false;
+    }
+  }
+
+  async selectLabTarget(targetId: string, adbOverride: string | null = null): Promise<void> {
+    this.labSelectedTargetId = targetId.trim();
+    this.labPushReport = null;
+    this.labPushError = null;
+    this.labSmokeReport = null;
+    this.labSmokeError = null;
+    this.labPullReport = null;
+    this.labPullError = null;
+    if (this.labSelectedTargetId) {
+      await this.validateLabTarget(adbOverride);
+    } else {
+      this.labValidation = null;
+      this.labValidationError = null;
+    }
+  }
+
+  async validateLabTarget(adbOverride: string | null = null): Promise<TargetValidation | null> {
+    const targetId = this.labSelectedTargetId.trim();
+    if (!targetId) {
+      this.labValidation = null;
+      this.labValidationError = 'Select a discovered test target first.';
+      return null;
+    }
+    const seq = ++this.#validateSeq;
+    this.labValidating = true;
+    this.labValidationError = null;
+    try {
+      const res = await this.#api.labValidateTarget(adbOverride, targetId);
+      if (seq !== this.#validateSeq) return null;
+      this.labValidation = res;
+      return res;
+    } catch (e) {
+      if (seq !== this.#validateSeq) return null;
+      this.labValidation = null;
+      this.labValidationError = studioError(e);
+      return null;
+    } finally {
+      if (seq === this.#validateSeq) this.labValidating = false;
+    }
+  }
+
+  async pushLabArtifact(adbOverride: string | null = null): Promise<LabPushReport | null> {
+    const targetId = this.labSelectedTargetId.trim();
+    const artifact = this.labArtifactPath.trim();
+    if (!targetId) {
+      this.labPushError = 'Select a verified test target first.';
+      return null;
+    }
+    if (!artifact) {
+      this.labPushError = 'Choose a .pnk, .mnmf, or .mncf artifact to push.';
+      return null;
+    }
+    const seq = ++this.#pushSeq;
+    this.labPushing = true;
+    this.labPushError = null;
+    try {
+      const report = await this.#api.labPush(adbOverride, targetId, artifact, this.labPushDryRun);
+      if (seq !== this.#pushSeq) return null;
+      this.labPushReport = report;
+      toasts.show(report.dryRun ? 'Push plan verified (dry run)' : 'Artifact staged to test target', 'ok');
+      return report;
+    } catch (e) {
+      if (seq !== this.#pushSeq) return null;
+      this.labPushReport = null;
+      this.labPushError = studioError(e);
+      return null;
+    } finally {
+      if (seq === this.#pushSeq) this.labPushing = false;
+    }
+  }
+
+  toggleSmokeAspect(aspect: string): void {
+    const clean = aspect.trim();
+    if (!clean) return;
+    if (this.labSmokeAspects.includes(clean)) {
+      this.labSmokeAspects = this.labSmokeAspects.filter((a) => a !== clean);
+    } else {
+      this.labSmokeAspects = [...this.labSmokeAspects, clean];
+    }
+  }
+
+  async runLabSmoke(adbOverride: string | null = null): Promise<SmokeReport | null> {
+    const targetId = this.labSelectedTargetId.trim();
+    const titleId = this.labTitleId.trim();
+    if (!targetId) {
+      this.labSmokeError = 'Select a verified test target first.';
+      return null;
+    }
+    if (!titleId) {
+      this.labSmokeError = 'Enter a 16-hex Title ID (for example 0100000000ABC000).';
+      return null;
+    }
+    if (this.labSmokeAspects.length === 0) {
+      this.labSmokeError = 'Select at least one aspect ratio to smoke test.';
+      return null;
+    }
+    const seq = ++this.#smokeSeq;
+    this.labSmoking = true;
+    this.labSmokeError = null;
+    try {
+      const report = await this.#api.labSmoke(
+        adbOverride,
+        targetId,
+        titleId,
+        [...this.labSmokeAspects],
+        parseSmokeSeconds(this.labSmokeSeconds),
+        optText(this.labSmokeOutDir),
+        this.labSmokeDryRun,
+      );
+      if (seq !== this.#smokeSeq) return null;
+      this.labSmokeReport = report;
+      toasts.show(report.dryRun ? 'Smoke run planned (dry run)' : 'Save-isolated smoke run finished', 'ok');
+      return report;
+    } catch (e) {
+      if (seq !== this.#smokeSeq) return null;
+      this.labSmokeReport = null;
+      this.labSmokeError = studioError(e);
+      return null;
+    } finally {
+      if (seq === this.#smokeSeq) this.labSmoking = false;
+    }
+  }
+
+  async pullLabSeeds(adbOverride: string | null = null): Promise<LabPullReport | null> {
+    const targetId = this.labSelectedTargetId.trim();
+    const titleId = this.labTitleId.trim();
+    const outDir = this.labSeedsOut.trim();
+    if (!targetId) {
+      this.labPullError = 'Select a verified test target first.';
+      return null;
+    }
+    if (!titleId) {
+      this.labPullError = 'Enter a 16-hex Title ID.';
+      return null;
+    }
+    if (!outDir) {
+      this.labPullError = 'Choose an output directory for pulled seeds.';
+      return null;
+    }
+    const seq = ++this.#pullSeq;
+    this.labPulling = true;
+    this.labPullError = null;
+    try {
+      const report = await this.#api.labPullSeeds(
+        adbOverride,
+        targetId,
+        titleId,
+        outDir,
+        this.labPullDryRun,
+      );
+      if (seq !== this.#pullSeq) return null;
+      this.labPullReport = report;
+      toasts.show(
+        report.dryRun ? 'Seed pull planned (dry run)' : `Pulled ${report.pulledCount} seed file(s)`,
+        'ok',
+      );
+      return report;
+    } catch (e) {
+      if (seq !== this.#pullSeq) return null;
+      this.labPullReport = null;
+      this.labPullError = studioError(e);
+      return null;
+    } finally {
+      if (seq === this.#pullSeq) this.labPulling = false;
     }
   }
 }

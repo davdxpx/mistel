@@ -166,7 +166,7 @@ async fn mncf_save(path: PathBuf, text: String) -> Result<(), String> {
 
 // ---- Test on a device (device.rs): adb is called from here, never from the interface ----
 
-fn managed_dir(app: &AppHandle) -> Option<PathBuf> {
+pub(crate) fn managed_dir(app: &AppHandle) -> Option<PathBuf> {
     app.path()
         .app_data_dir()
         .ok()
@@ -840,7 +840,15 @@ pub fn run() {
             studio::studio_content_preview,
             studio::studio_content_apply,
             studio::studio_content_save_recipe,
-            studio::studio_display_plan
+            studio::studio_display_plan,
+            studio::studio_dump_inspect,
+            studio::studio_init_project,
+            studio::studio_adb_status,
+            studio::studio_lab_discover,
+            studio::studio_lab_validate_target,
+            studio::studio_lab_push,
+            studio::studio_lab_pull_seeds,
+            studio::studio_lab_smoke
         ])
         .build(tauri::generate_context!())
         .expect("the Mistel window could not start")

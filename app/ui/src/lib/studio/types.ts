@@ -1,4 +1,4 @@
-export type StudioSubView = 'verify' | 'export' | 'content';
+export type StudioSubView = 'init' | 'content' | 'lab' | 'export' | 'verify';
 
 export interface TargetInfo {
   id: string;
@@ -367,4 +367,190 @@ export interface StudioBackend {
     panesJsonPath: string | null,
     blytPath?: string | null,
   ): Promise<DisplayPlanReport>;
+  dumpInspect(dumpDir: string): Promise<DumpReport>;
+  initProject(
+    dumpDir: string,
+    projectDir: string,
+    name: string | null,
+    targets: string[],
+    force: boolean,
+  ): Promise<ProjectInitReport>;
+  adbStatus(adb: string | null): Promise<StudioAdbStatus>;
+  labDiscover(adb: string | null): Promise<StudioLabDiscoveryReport>;
+  labValidateTarget(adb: string | null, targetId: string): Promise<TargetValidation>;
+  labPush(
+    adb: string | null,
+    targetId: string,
+    artifactPath: string,
+    dryRun: boolean,
+  ): Promise<LabPushReport>;
+  labPullSeeds(
+    adb: string | null,
+    targetId: string,
+    titleId: string,
+    outDir: string,
+    dryRun: boolean,
+  ): Promise<LabPullReport>;
+  labSmoke(
+    adb: string | null,
+    targetId: string,
+    titleId: string,
+    aspects: string[],
+    seconds: number | null,
+    outDir: string | null,
+    dryRun: boolean,
+  ): Promise<SmokeReport>;
+}
+
+export interface DumpModuleInfo {
+  name: string;
+  size: number;
+  isNso: boolean;
+  headerValid: boolean;
+  uncompressed: boolean;
+  flags: number | null;
+  buildIdShort: string | null;
+  buildId16: string | null;
+  buildId32: string | null;
+  issues: string[];
+}
+
+export interface RomfsSummary {
+  present: boolean;
+  fileCount: number;
+  dirCount: number;
+  totalBytes: number;
+  truncated: boolean;
+  engineHint: string | null;
+  markers: string[];
+  sampleFiles: string[];
+}
+
+export interface DumpReport {
+  path: string;
+  titleId: string | null;
+  mainBuildIdShort: string | null;
+  mainBuildId16: string | null;
+  mainBuildId32: string | null;
+  exefsPresent: boolean;
+  modules: DumpModuleInfo[];
+  romfs: RomfsSummary;
+  warnings: string[];
+}
+
+export interface ProjectInitReport {
+  ok: boolean;
+  projectDir: string;
+  manifestPath: string;
+  titleId: string;
+  builds: string[];
+  targets: string[];
+  createdFiles: string[];
+  warnings: string[];
+}
+
+export interface StudioAdbStatus {
+  found: boolean;
+  path: string | null;
+  managed: boolean;
+  looked: string[];
+}
+
+export type LabTargetKind = 'android-adb' | 'desktop-local';
+
+export interface SaveIsolation {
+  envVar: string;
+  strategy: string;
+  isolated: boolean;
+  savePathHint: string | null;
+}
+
+export interface LabTarget {
+  id: string;
+  kind: LabTargetKind;
+  label: string;
+  target: string;
+  serial: string | null;
+  arch: string;
+  usable: boolean;
+  reason: string | null;
+  saveIsolation: SaveIsolation;
+  metadata: Record<string, string>;
+}
+
+export interface TargetValidation {
+  targetId: string;
+  kind: LabTargetKind;
+  allowed: boolean;
+  saveIsolation: SaveIsolation;
+  note: string;
+}
+
+export interface StudioLabDiscoveryReport {
+  adb: StudioAdbStatus;
+  targets: LabTarget[];
+  diagnostics: string[];
+}
+
+export interface LabPushReport {
+  ok: boolean;
+  targetId: string;
+  kind: LabTargetKind;
+  artifactPath: string;
+  artifactKind: string;
+  sha256: string;
+  bytes: number;
+  destination: string;
+  dryRun: boolean;
+  pushed: boolean;
+  saveIsolation: SaveIsolation;
+  note: string;
+}
+
+export interface PulledSeedFile {
+  name: string;
+  remotePath: string;
+  localPath: string;
+  sha256: string;
+  bytes: number;
+  status: string;
+}
+
+export interface LabPullReport {
+  ok: boolean;
+  targetId: string;
+  kind: LabTargetKind;
+  titleId: string;
+  outDir: string;
+  dryRun: boolean;
+  files: PulledSeedFile[];
+  pulledCount: number;
+  skippedCount: number;
+  note: string;
+}
+
+export interface SmokeAspectRun {
+  aspect: string;
+  started: boolean;
+  stopped: boolean;
+  durationSecs: number;
+  fpsSamples: number[];
+  fpsAvg: number | null;
+  fpsP1: number | null;
+  missingShaders: string[];
+  errorLines: string[];
+  screenshotPath: string | null;
+  logExcerpt: string[];
+}
+
+export interface SmokeReport {
+  ok: boolean;
+  targetId: string;
+  titleId: string;
+  dryRun: boolean;
+  saveIsolated: boolean;
+  envRestored: boolean;
+  runs: SmokeAspectRun[];
+  plannedCommands: string[];
+  warnings: string[];
 }

@@ -177,6 +177,146 @@ function makeBackend(over: Partial<StudioBackend> = {}): StudioBackend {
       ui: null,
       warnings: [],
     })),
+    dumpInspect: vi.fn(async (dumpDir) => ({
+      path: dumpDir,
+      titleId: '0100000000ABC000',
+      mainBuildIdShort: 'A1B2C3D4E5F60718',
+      mainBuildId16: 'A1B2C3D4E5F6071899AABBCCDDEEFF00',
+      mainBuildId32: null,
+      exefsPresent: true,
+      modules: [
+        {
+          name: 'main',
+          size: 1024,
+          isNso: true,
+          headerValid: true,
+          uncompressed: false,
+          flags: 0x3f,
+          buildIdShort: 'A1B2C3D4E5F60718',
+          buildId16: 'A1B2C3D4E5F6071899AABBCCDDEEFF00',
+          buildId32: null,
+          issues: [],
+        },
+      ],
+      romfs: {
+        present: true,
+        fileCount: 4,
+        dirCount: 2,
+        totalBytes: 2048,
+        truncated: false,
+        engineHint: 'ue4',
+        markers: ['Example/Content/Paks/Example-Switch.pak'],
+        sampleFiles: [],
+      },
+      warnings: [],
+    })),
+    initProject: vi.fn(async (_dumpDir, projectDir, _name, targets) => ({
+      ok: true,
+      projectDir,
+      manifestPath: `${projectDir}/mistel.toml`,
+      titleId: '0100000000ABC000',
+      builds: ['1.0.0'],
+      targets,
+      createdFiles: ['mistel.toml', 'compat.toml', 'display/screen.toml'],
+      warnings: [],
+    })),
+    adbStatus: vi.fn(async () => ({
+      found: true,
+      path: '/data/platform-tools/adb',
+      managed: true,
+      looked: [],
+    })),
+    labDiscover: vi.fn(async () => ({
+      adb: { found: true, path: '/data/platform-tools/adb', managed: true, looked: [] },
+      targets: [
+        {
+          id: 'android-adb:SER1:dev.nxnative.android.test.peanuts',
+          kind: 'android-adb' as const,
+          label: 'AYN Thor (Test)',
+          target: 'dev.nxnative.android.test.peanuts',
+          serial: 'SER1',
+          arch: 'arm64-v8a',
+          usable: true,
+          reason: null,
+          saveIsolation: { envVar: 'DM_SAVE', strategy: 'dm-save-copy', isolated: true, savePathHint: 'files/saves-mistel/0100000000ABC000' },
+          metadata: {},
+        },
+        {
+          id: 'android-adb:SER1:dev.nxnative.android.peanuts',
+          kind: 'android-adb' as const,
+          label: 'AYN Thor (Release)',
+          target: 'dev.nxnative.android.peanuts',
+          serial: 'SER1',
+          arch: 'arm64-v8a',
+          usable: false,
+          reason: 'Refusing release package',
+          saveIsolation: { envVar: 'DM_SAVE', strategy: 'dm-save-copy', isolated: true, savePathHint: null },
+          metadata: {},
+        },
+      ],
+      diagnostics: [],
+    })),
+    labValidateTarget: vi.fn(async (_adb, targetId) => {
+      if (targetId.endsWith('dev.nxnative.android.peanuts')) {
+        throw { message: 'refusing release package dev.nxnative.android.peanuts' };
+      }
+      return {
+        targetId,
+        kind: 'android-adb' as const,
+        allowed: true,
+        saveIsolation: { envVar: 'DM_SAVE', strategy: 'dm-save-copy', isolated: true, savePathHint: 'files/saves-mistel' },
+        note: 'Verified test build target',
+      };
+    }),
+    labPush: vi.fn(async (_adb, targetId, artifactPath, dryRun) => ({
+      ok: true,
+      targetId,
+      kind: 'android-adb' as const,
+      artifactPath,
+      artifactKind: 'pnk',
+      sha256: 'd'.repeat(64),
+      bytes: 4096,
+      destination: '/data/local/tmp/sample.pnk',
+      dryRun,
+      pushed: !dryRun,
+      saveIsolation: { envVar: 'DM_SAVE', strategy: 'dm-save-copy', isolated: true, savePathHint: 'files/saves-mistel' },
+      note: 'Isolated test stage',
+    })),
+    labPullSeeds: vi.fn(async (_adb, targetId, titleId, outDir, dryRun) => ({
+      ok: true,
+      targetId,
+      kind: 'android-adb' as const,
+      titleId,
+      outDir,
+      dryRun,
+      files: [{ name: 'turnip.seed', remotePath: '/sdcard/turnip.seed', localPath: `${outDir}/turnip.seed`, sha256: 'e'.repeat(64), bytes: 512, status: dryRun ? 'planned' : 'pulled' }],
+      pulledCount: dryRun ? 0 : 1,
+      skippedCount: 0,
+      note: 'Seeds ready',
+    })),
+    labSmoke: vi.fn(async (_adb, targetId, titleId, aspects, seconds, _outDir, dryRun) => ({
+      ok: true,
+      targetId,
+      titleId,
+      dryRun,
+      saveIsolated: true,
+      envRestored: true,
+      runs: aspects.map((aspect: string) => ({
+        aspect,
+        started: !dryRun,
+        stopped: !dryRun,
+        durationSecs: seconds ?? 20,
+        fpsSamples: dryRun ? [] : [60.0],
+        fpsAvg: dryRun ? null : 60.0,
+        fpsP1: dryRun ? null : 58.5,
+        missingShaders: [],
+        errorLines: [],
+        screenshotPath: null,
+        logExcerpt: [],
+      })),
+      plannedCommands: ['adb -s SER1 shell am start ...'],
+      warnings: [],
+    })),
     ...over,
   };
 }
@@ -373,5 +513,63 @@ describe('StudioStore', () => {
     });
     await p1;
     expect(s.verifyReport?.identity.name).toBe('Second');
+  });
+
+  it('inspects a dump, initializes a project, and prefills Export, Display, and Lab state', async () => {
+    const api = makeBackend();
+    const s = new StudioStore(api);
+    s.initDumpDir = 'D:\\dumps\\0100000000ABC000';
+    const dump = await s.inspectDump();
+    expect(dump?.titleId).toBe('0100000000ABC000');
+    expect(s.labTitleId).toBe('0100000000ABC000');
+
+    s.initProjectDir = 'D:\\projects\\demo';
+    s.toggleInitTarget('mnmf');
+    expect(s.initTargets).toEqual(['peanuts']);
+    s.toggleInitTarget('mnmf');
+
+    const init = await s.initProject();
+    expect(init?.ok).toBe(true);
+    expect(s.projectDir).toBe('D:\\projects\\demo');
+    expect(s.verifyDump).toBe('D:\\dumps\\0100000000ABC000');
+    expect(s.screenTomlPath).toBe('D:\\projects\\demo\\display\\screen.toml');
+    expect(s.labSeedsOut).toBe('D:\\projects\\demo\\seeds');
+
+    s.sendArtifactToLab('dist/demo.pnk');
+    expect(s.labArtifactPath).toBe('dist/demo.pnk');
+    expect(s.subView).toBe('lab');
+  });
+
+  it('discovers ADB/lab targets, enforces release guard, and plans push, smoke, and seed pull', async () => {
+    const api = makeBackend();
+    const s = new StudioStore(api);
+    await s.discoverLab('/managed/adb');
+    expect(s.labAdb?.managed).toBe(true);
+    expect(s.labSelectedTargetId).toBe('android-adb:SER1:dev.nxnative.android.test.peanuts');
+    expect(s.labValidation?.allowed).toBe(true);
+
+    // Selecting release package triggers backend refusal cleanly without crashing.
+    await s.selectLabTarget('android-adb:SER1:dev.nxnative.android.peanuts', '/managed/adb');
+    expect(s.labValidation).toBeNull();
+    expect(s.labValidationError).toContain('dev.nxnative.android.peanuts');
+
+    // Switch back to usable test build and execute push, smoke, and seed pull.
+    await s.selectLabTarget('android-adb:SER1:dev.nxnative.android.test.peanuts', '/managed/adb');
+    s.labArtifactPath = 'demo.pnk';
+    s.labTitleId = '0100000000ABC000';
+    s.labSeedsOut = 'proj/seeds';
+
+    const pushRep = await s.pushLabArtifact('/managed/adb');
+    expect(pushRep?.ok).toBe(true);
+    expect(pushRep?.dryRun).toBe(true);
+
+    s.labSmokeDryRun = false;
+    s.labSmokeSeconds = '25';
+    const smokeRep = await s.runLabSmoke('/managed/adb');
+    expect(smokeRep?.saveIsolated).toBe(true);
+    expect(smokeRep?.runs[0].fpsAvg).toBe(60.0);
+
+    const pullRep = await s.pullLabSeeds('/managed/adb');
+    expect(pullRep?.files[0].name).toBe('turnip.seed');
   });
 });

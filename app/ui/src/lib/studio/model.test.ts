@@ -11,8 +11,12 @@ import {
   formatBytes,
   impactLabel,
   inferRecipeKind,
+  joinPath,
+  labTargetLabel,
+  labTargetTone,
   normalizeInsetsInput,
   parseFeaturesInput,
+  parseSmokeSeconds,
   signatureBadge,
   suggestedTargetString,
   targetDisplayLabel,
@@ -21,6 +25,7 @@ import {
 import type {
   ContentListReport,
   ContentMergeReport,
+  LabTarget,
   TargetInfo,
   UniversalExportReport,
   UniversalVerifyReport,
@@ -237,5 +242,31 @@ describe('studio model helpers', () => {
     expect(preview.toml).toContain('format = "mistel-content-patch/1"');
     expect(preview.toml).toContain('when = "feature:peanuts_online"');
     expect(preview.toml).toContain('1042 = { de = "Peanuts Online" }');
+  });
+
+  it('joins paths cleanly, clamps smoke seconds, and formats lab targets', () => {
+    expect(joinPath('D:\\demo\\proj\\', 'display', 'screen.toml')).toBe('D:\\demo\\proj\\display\\screen.toml');
+    expect(joinPath('/work/proj/', '/seeds')).toBe('/work/proj/seeds');
+    expect(parseSmokeSeconds('')).toBe(20);
+    expect(parseSmokeSeconds('2')).toBe(5);
+    expect(parseSmokeSeconds('999')).toBe(120);
+    expect(parseSmokeSeconds('45')).toBe(45);
+
+    const readyTarget: LabTarget = {
+      id: 'android-adb:SER1:dev.nxnative.android.test.peanuts',
+      kind: 'android-adb',
+      label: 'AYN Thor (Test)',
+      target: 'dev.nxnative.android.test.peanuts',
+      serial: 'SER1',
+      arch: 'arm64-v8a',
+      usable: true,
+      reason: null,
+      saveIsolation: { envVar: 'DM_SAVE', strategy: 'dm-save-copy', isolated: true, savePathHint: null },
+      metadata: {},
+    };
+    const blockedTarget: LabTarget = { ...readyTarget, usable: false, reason: 'Release build blocked' };
+    expect(labTargetLabel(readyTarget)).toBe('AYN Thor (Test) (ADB, arm64-v8a)');
+    expect(labTargetTone(readyTarget)).toBe('ok');
+    expect(labTargetTone(blockedTarget)).toBe('bad');
   });
 });

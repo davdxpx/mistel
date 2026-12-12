@@ -1,6 +1,7 @@
 import type {
   ContentListReport,
   ContentMergeReport,
+  LabTarget,
   RecipeDraft,
   RecipeKind,
   RecipeLayer,
@@ -34,6 +35,8 @@ export interface ExportModuleDigestRow {
 }
 
 export const ASPECT_PRESETS = ['16:9', '16:10', '20:9', '21:9', '4:3', '1:1'] as const;
+
+export const SMOKE_ASPECT_PRESETS = ['16:9', '20:9', '21:9', '4:3', '1:1'] as const;
 
 export const COMMON_FEATURE_FLAGS = ['peanuts_online'] as const;
 
@@ -566,4 +569,31 @@ export function extractExportModules(report: UniversalExportReport): ExportModul
       };
     })
     .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Joins path segments while preserving `/` or `\\` separator conventions of `base`. */
+export function joinPath(base: string, ...parts: string[]): string {
+  const cleanBase = base.trim().replace(/[\\/]+$/, '');
+  const sep = cleanBase.includes('\\') && !cleanBase.includes('/') ? '\\' : '/';
+  const cleanedParts = parts.map((p) => p.replace(/^[\\/]+|[\\/]+$/g, '')).filter(Boolean);
+  if (!cleanBase) return cleanedParts.join(sep);
+  return [cleanBase, ...cleanedParts].join(sep);
+}
+
+/** Clamps smoke run duration into Mistel's safe 5..120s window (defaults to 20s). */
+export function parseSmokeSeconds(raw: string | number): number {
+  const n = typeof raw === 'number' ? raw : Number.parseInt(String(raw).trim(), 10);
+  if (!Number.isFinite(n) || n <= 0) return 20;
+  return Math.max(5, Math.min(120, Math.round(n)));
+}
+
+/** Formats a discovered lab target for concise selection lists. */
+export function labTargetLabel(target: LabTarget): string {
+  const kindTag = target.kind === 'android-adb' ? 'ADB' : 'Desktop';
+  return `${target.label} (${kindTag}, ${target.arch})`;
+}
+
+/** Semantic status tone for a discovered lab target. */
+export function labTargetTone(target: LabTarget): BadgeTone {
+  return target.usable ? 'ok' : 'bad';
 }
