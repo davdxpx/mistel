@@ -12,6 +12,10 @@ The crate `mistel-core`: what the Mistel desktop app does without its window. Th
 | `trust` | The public keys of other authors the player trusts, kept as a trust list of the spec (`mncf-keys/1`); reads keys from `.pub` files, trust lists and pasted base64, and refuses secret key files |
 | `check` | Checks a file against the spec, and with code modules its patterns and `expect` |
 | `library` | Scans folders for `.mncf` files and `.mncp` packs and dump folders for code modules, groups them by game and game version, and says for each cheat on each version whether it fits, needs a port, stays off or is not there. A rescan reads only what changed |
+| `dump` | Inspects local Switch dump folders in read-only mode (Title ID, NSO0 Build IDs, RomFS summary) without reading keys |
+| `kit_verify` | Verifies `.pnk` v1 kit archives (offset-0 `kit.toml`, path and size limits, module SHA-256 digests, `kit.sig`, `compat.toml`, and optional dump match) |
+| `lab` | Pluggable `LabBackend` registry for Android ADB test/dev builds (`dev.nxnative.android.test.peanuts`, `dev.nxnative.android.peanutsdev`, refusing release `dev.nxnative.android.peanuts`) and local PC-native test targets with `DM_SAVE` isolation |
+| `agent` | Unified JSON tool registry and dispatcher shared by `mistel-cli` and the local MCP server |
 
 ## Tests
 

@@ -1,0 +1,21 @@
+[package]
+name = "mistel-cli"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+description = "Command-line and local MCP server interface for Mistel"
+repository = "https://github.com/davdxpx/mistel"
+publish = false
+
+[[bin]]
+name = "mistel-cli"
+path = "src/main.rs"
+
+[dependencies]
+mistel-core = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+mncf = { path = "../../format/lib/rust" }

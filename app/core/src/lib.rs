@@ -8,10 +8,14 @@
 
 #![deny(unsafe_code)]
 
+pub mod agent;
 pub mod check;
+pub mod dump;
 pub mod error;
 pub mod keys;
 pub mod keystore;
+pub mod kit_verify;
+pub mod lab;
 pub mod library;
 pub mod pack;
 pub mod port;
