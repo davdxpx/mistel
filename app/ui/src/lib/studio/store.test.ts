@@ -682,16 +682,16 @@ describe('Kit Studio next steps', () => {
   it('shows a coded core error as a problem in its step and clears it on success', async () => {
     const coded = {
       kind: 'coded',
-      code: 'kit.mod_layer',
-      message: 'content/x.toml: layer mod is not allowed in a .pnk',
+      code: 'recipe.unknown_layer',
+      message: 'content/x.toml: unknown layer mod_content',
       problem: {
-        code: 'kit.mod_layer',
-        title: 'A mod recipe is in this kit project',
-        fix: 'Mod recipes belong in a .mnmf.',
+        code: 'recipe.unknown_layer',
+        title: 'A recipe has an unknown layer',
+        fix: 'Use kit_content or display.',
         actions: [{ id: 'open_recipe', label: 'Open the recipe' }],
         severity: 'blocker',
         step: 'export',
-        detail: 'content/x.toml: layer mod is not allowed in a .pnk',
+        detail: 'content/x.toml: unknown layer mod_content',
       },
     };
     let fail = true;
@@ -705,7 +705,7 @@ describe('Kit Studio next steps', () => {
     s.projectDir = 'proj';
     s.exportTarget = 'peanuts';
     await s.exportKit(true);
-    expect(s.problems.export?.code).toBe('kit.mod_layer');
+    expect(s.problems.export?.code).toBe('recipe.unknown_layer');
     expect(s.problems.export?.actions[0].id).toBe('open_recipe');
     expect(s.problemCount).toBe(1);
     fail = false;

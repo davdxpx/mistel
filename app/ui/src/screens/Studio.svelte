@@ -119,9 +119,6 @@
       case 'open_recipe':
         studio.subView = 'content';
         return;
-      case 'move_to_mod':
-        toasts.show('Mod recipes belong in a mod project; this kit export leaves them out once moved', 'warn');
-        return;
       case 'choose_output':
         return chooseOutput();
       case 'try_again':

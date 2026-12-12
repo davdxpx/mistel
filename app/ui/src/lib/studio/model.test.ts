@@ -319,10 +319,10 @@ describe('Kit Studio model: gates, checks, insets, runs', () => {
   it('checks before export follow the last report and problem', () => {
     const open = exportChecks({ report: null, problem: null, signing: true });
     expect(open.every((c) => c.state === 'open')).toBe(true);
-    const problem = { code: 'kit.mod_layer', title: '', fix: '', actions: [], severity: 'blocker' as const, step: 'export' as const, detail: '' };
+    const problem = { code: 'recipe.unknown_layer', title: '', fix: '', actions: [], severity: 'blocker' as const, step: 'export' as const, detail: '' };
     const failed = exportChecks({ report: null, problem, signing: false });
-    expect(failed.find((c) => c.id === 'no_mod')?.state).toBe('fail');
-    expect(failed.find((c) => c.id === 'layers_known')?.state).toBe('open');
+    expect(failed.find((c) => c.id === 'layers_known')?.state).toBe('fail');
+    expect(failed.find((c) => c.id === 'output')?.state).toBe('open');
   });
 
   it('insets text and sliders agree', () => {

@@ -633,7 +633,7 @@ export function validationHeadline(v: TargetValidation): string {
   return 'Target allowlisted (device check runs on push/smoke)';
 }
 
-/** The recipe layers Kit Studio writes. Mod recipes are the Mod editor's and never go into a kit. */
+/** The recipe layers Kit Studio writes for a build kit. */
 export const KIT_RECIPE_LAYERS: { value: RecipeLayer; label: string }[] = [
   { value: 'kit_content', label: 'kit_content' },
   { value: 'display', label: 'display' },
@@ -729,7 +729,6 @@ export function exportChecks(input: {
     { id: 'zero', label: 'No game files, keys or compiled shaders', state: state(['forbidden', 'zero_data']) },
     { id: 'order', label: input.signing ? 'kit.toml first, kit.sig second, both stored' : 'kit.toml first, stored', state: state(['container', 'zip']) },
     { id: 'layers_known', label: 'Every recipe has a known layer', state: state(['recipe.unknown_layer']) },
-    { id: 'no_mod', label: 'No mod recipes in the kit', state: state(['kit.mod_layer']) },
     { id: 'digests', label: 'Module digests match their files', state: state(['digest', 'schema']) },
     { id: 'output', label: 'Output next to the project, not inside it', state: state(['export.output_inside']) },
     { id: 'signer', label: input.signing ? 'Signed with a key of yours' : 'Unsigned: for your own tests', state: input.signing ? state(['sign.no_key', 'sign.key_locked']) : 'open' },

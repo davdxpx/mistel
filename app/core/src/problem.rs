@@ -113,23 +113,7 @@ const CATALOGUE: &[Entry] = &[
         step: Some("content"),
         severity: Severity::Blocker,
         title: "A recipe has an unknown layer",
-        fix: "Use kit_content or display in a kit, and mod in a mod.",
-        actions: &[("open_recipe", "Open the recipe")],
-    },
-    Entry {
-        code: "kit.mod_layer",
-        step: Some("export"),
-        severity: Severity::Blocker,
-        title: "A mod recipe is in this kit project",
-        fix: "Mod recipes belong in a .mnmf. Move the recipe to a mod project, or change its layer to kit_content.",
-        actions: &[("open_recipe", "Open the recipe"), ("move_to_mod", "Move to a mod project")],
-    },
-    Entry {
-        code: "mod.kit_layer",
-        step: Some("export"),
-        severity: Severity::Blocker,
-        title: "A recipe in this mod mixes in kit layers",
-        fix: "A .mnmf carries mod recipes only. Split the kit part into the game's build kit.",
+        fix: "Use kit_content or display. The detail names the file and the layer it found.",
         actions: &[("open_recipe", "Open the recipe")],
     },
     Entry {
@@ -226,10 +210,10 @@ mod tests {
 
     #[test]
     fn coded_errors_keep_their_text_as_detail_and_unknown_ones_fall_back() {
-        let p = problem_for(&Error::coded("kit.mod_layer", "content/x.toml: layer mod"));
-        assert_eq!(p.code, "kit.mod_layer");
-        assert_eq!(p.step, Some("export"));
-        assert_eq!(p.detail, "content/x.toml: layer mod");
+        let p = problem_for(&Error::coded("recipe.unknown_layer", "content/x.toml: unknown layer \"mod_content\""));
+        assert_eq!(p.code, "recipe.unknown_layer");
+        assert_eq!(p.step, Some("content"));
+        assert_eq!(p.detail, "content/x.toml: unknown layer \"mod_content\"");
         assert_eq!(p.actions[0].id, "open_recipe");
 
         let plain = problem_for(&Error::Value("odd".into()));

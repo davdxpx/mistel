@@ -600,7 +600,6 @@ kinds = ["text"]
         write_file(
             &project.join("content/text.toml"),
             br#"format = "mistel-content-patch/1"
-layer = "mod"
 
 [[patch]]
 id = "label"
@@ -631,20 +630,15 @@ expect_format = "msbt"
 
         let reg = TargetRegistry::with_defaults();
         let mnmf_out = root.join("clean.mnmf");
-        // The .mnmf carries mod-layer recipes only (content/online.toml has no layer, so it is the kit's).
-        write_file(
-            &project.join("content/mod_label.toml"),
-            b"format = \"mistel-content-patch/1\"\nlayer = \"mod\"\n\n[[patch]]\nid = \"mod-label\"\nkind = \"msbt\"\ntarget = \"romfs:UI/Common.msbt\"\nexpect_format = \"msbt\"\n",
-        );
         reg.export("mnmf", &project, &mnmf_out, false).unwrap();
 
-        // Tamper content/mod_label.toml inside .mnmf without updating files.tsv
+        // Tamper content/online.toml inside .mnmf without updating files.tsv
         let raw = std::fs::read(&mnmf_out).unwrap();
         let arch = Archive::open(&raw).unwrap();
         let mut modified_entries: Vec<(String, Vec<u8>)> = Vec::new();
         for e in &arch.entries {
             let mut data = arch.read(e, MAX_ARCHIVE_BYTES).unwrap();
-            if e.name == "content/mod_label.toml" {
+            if e.name == "content/online.toml" {
                 data.extend_from_slice(b"\n# tampered\n");
             }
             modified_entries.push((e.name.clone(), data));

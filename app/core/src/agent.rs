@@ -313,7 +313,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "targets": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional kit target sections to include (defaults to [\"peanuts\"]; mods are made in their own project)."
+                        "description": "Optional kit target sections to include (defaults to [\"peanuts\"])."
                     },
                     "version": {
                         "type": "string",

@@ -21,7 +21,7 @@ use pnk::diff::default_module_impact;
 use pnk::{canonical_module_digest, sign_kit_toml, TrustPolicy, UpdateImpact, MAX_ARCHIVE_BYTES, MAX_MANIFEST_BYTES};
 use serde::{Deserialize, Serialize};
 
-use crate::content_patch::{recipe_layers, PatchLayer};
+use crate::content_patch::recipe_layers;
 use crate::error::{io_error, write_atomic, Error, Result};
 use crate::kit_verify::{verify_kit_bytes, KitVerifyReport};
 use crate::project::{ensure_output_outside_project, validate_project_tree, write_deterministic_zip};
@@ -285,21 +285,9 @@ fn write_pnk_zip(
     write_deterministic_zip(&ordered, MAX_ARCHIVE_BYTES)
 }
 
-/// Where a content recipe goes for a `.pnk`: kit recipes (kit_content, display) are packed; a mod recipe is left out
-/// when the project also exports a `.mnmf` (that target takes it) and refused otherwise, so a mod never ships inside a
-/// kit and applies as kit content on every device. A recipe that mixes mod and kit layers is always refused.
-fn kit_recipe_route(rel: &str, bytes: &[u8], routes_mods: bool) -> Result<bool> {
-    let layers = recipe_layers(rel, bytes)?;
-    if !layers.contains(&PatchLayer::Mod) {
-        return Ok(true);
-    }
-    if routes_mods && layers.len() == 1 {
-        return Ok(false);
-    }
-    Err(Error::coded(
-        "kit.mod_layer",
-        format!("{rel}: layer mod is not allowed in a .pnk; mod recipes belong in a .mnmf"),
-    ))
+/// Every content recipe in a kit must name layers the patcher knows; an unknown one would only fail on the device.
+fn ensure_known_recipe_layers(rel: &str, bytes: &[u8]) -> Result<()> {
+    recipe_layers(rel, bytes).map(|_| ())
 }
 
 fn build_peanuts_kit_bytes_inner(
@@ -317,11 +305,8 @@ fn build_peanuts_kit_bytes_inner(
     for (rel, data) in &tree.files {
         let module = module_for_path(rel)
             .ok_or_else(|| Error::Value(format!("file {rel:?} does not belong to a recognized .pnk module")))?;
-        if rel.starts_with("content/")
-            && rel.ends_with(".toml")
-            && !kit_recipe_route(rel, data, tree.project.mnmf.is_some())?
-        {
-            continue;
+        if rel.starts_with("content/") && rel.ends_with(".toml") {
+            ensure_known_recipe_layers(rel, data)?;
         }
         module_entries.entry(module.to_string()).or_default().push((rel.as_str(), data.as_slice()));
         if rel == "compat.toml" {
@@ -781,7 +766,7 @@ mod tests {
     }
 
     #[test]
-    fn kit_export_refuses_mod_and_unknown_recipe_layers() {
+    fn kit_export_refuses_unknown_recipe_layers() {
         let root = temp_dir("kit-layer-guard");
         let project = root.join("project");
         create_full_synthetic_project(&project, "1.0.0");
@@ -791,16 +776,12 @@ mod tests {
             )
         };
         let out = root.join("out.pnk");
-        write_file(&project.join("content/extra.toml"), recipe("layer = \"mod\"").as_bytes());
-        let err = export_peanuts_kit(&project, &out, ExportOptions { dry_run: true }).unwrap_err();
-        assert_eq!(err.code(), Some("kit.mod_layer"));
-        assert!(err.to_string().contains("content/extra.toml"));
-
         write_file(&project.join("content/extra.toml"), recipe("layer = \"mod_content\"").as_bytes());
         let err = export_peanuts_kit(&project, &out, ExportOptions { dry_run: true }).unwrap_err();
         assert_eq!(err.code(), Some("recipe.unknown_layer"));
+        assert!(err.to_string().contains("content/extra.toml"));
 
-        // The patcher's aliases hold here too: `kit` is kit_content, no layer at all is kit_content.
+        // The patcher's names hold here too: `kit` is kit_content, no layer at all is kit_content.
         write_file(&project.join("content/extra.toml"), recipe("layer = \"kit\"").as_bytes());
         assert!(export_peanuts_kit(&project, &out, ExportOptions { dry_run: true }).is_ok());
         write_file(&project.join("content/extra.toml"), recipe("").as_bytes());

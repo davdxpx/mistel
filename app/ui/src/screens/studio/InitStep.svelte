@@ -84,7 +84,6 @@
               <span style="font-weight:500">{targetDisplayLabel(t)}</span><span class="meta">{t.description}</span>
             </label>
           {/each}
-          <div class="ks-bn">Mods and cheats are made under Make mods and Make cheats. A kit project never ships them.</div>
         </div>
 
         <div class="ks-pick">

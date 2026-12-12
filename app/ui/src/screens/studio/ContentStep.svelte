@@ -92,11 +92,6 @@
         <span class="meta">{rows.length} of {Object.keys(cl.entries).length}, {preview.changedCount} changed</span>
         {#if preview.changedCount}<Button class="sm" onclick={() => studio.resetAllEdits()}>Reset all</Button>{/if}
       </div>
-      {#if kind === 'byml'}
-        <div class="ks-pad" style="padding-bottom:0">
-          <div class="note warn">Parameter values change how the game plays. Kit recipes carry platform integration such as labels and prompts; a gameplay change belongs in a mod.</div>
-        </div>
-      {/if}
       <TableHead columns={COLS} labels={['Key', 'In the game file', 'Your value', 'What players see']} />
       {#each rows.slice(0, 300) as r (r.key)}
         {@const fin = studio.contentEdits[r.key] !== undefined ? { value: r.current, by: 'you', conflict: false } : finalByKey[r.key]}
@@ -152,7 +147,7 @@
           <div class="ks-bn">No saved recipes yet.</div>
         {/each}
       </div>
-      <div class="ks-line"><Button onclick={addRecipes}>Add a recipe</Button><span class="meta">Kit recipes only; mods are tested in the Mod editor.</span></div>
+      <div class="ks-line"><Button onclick={addRecipes}>Add a recipe</Button></div>
       {#if merge}
         {#if merge.conflicts.length}
           {#each merge.conflicts as c (c.target + c.key)}
