@@ -3,9 +3,9 @@
 //! Security guardrails enforced unconditionally:
 //! - Safe local inspection, verification, diffing, display planning, content preview, unsigned project/kit export,
 //!   and allowlisted test-sandbox lab bridge tools only
-//!   (`dump.inspect`, `lab.targets`, `lab.push_artifact`, `lab.pull_seeds`, `check.file`, `kit.verify`,
-//!   `kit.export`, `kit.diff`, `targets.list`, `project.export`, `artifact.verify`, `display.plan`,
-//!   `content.list`, `content.preview`).
+//!   (`dump.inspect`, `lab.targets`, `lab.push_artifact`, `lab.pull_seeds`, `lab.run_smoke`, `check.file`,
+//!   `kit.verify`, `kit.export`, `kit.diff`, `targets.list`, `project.init`, `project.export`,
+//!   `artifact.verify`, `display.plan`, `content.list`, `content.preview`).
 //! - No signing tools, no private-key or OS keychain access, no dump mutation, and no release-package push.
 
 use std::path::{Path, PathBuf};
@@ -19,7 +19,8 @@ use crate::display_plan::{self, OperationMode, SafeInsets};
 use crate::dump;
 use crate::kit_export::{self, ExportOptions};
 use crate::kit_verify;
-use crate::lab::LabRegistry;
+use crate::lab::{LabRegistry, SmokeOptions};
+use crate::project::{self, ProjectInitOptions};
 use crate::targets::TargetRegistry;
 
 /// Tool descriptor compatible with both CLI schema inspection and MCP `tools/list`.
@@ -165,6 +166,44 @@ pub fn list_tools() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "lab.run_smoke".to_string(),
+            description: "Run a safe, save-isolated smoke session across one or more aspects on an allowlisted test/dev target (unconditionally refuses dev.nxnative.android.peanuts).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target_id": {
+                        "type": "string",
+                        "description": "Target id (for example android-adb:<serial>:dev.nxnative.android.test.peanuts or desktop-local:<id>)."
+                    },
+                    "title_id": {
+                        "type": "string",
+                        "description": "16-hex-character Switch Title ID (for example 0100000000ABC000)."
+                    },
+                    "aspects": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of aspect ratios to test (defaults to [\"16:9\"])."
+                    },
+                    "seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 120,
+                        "description": "Optional duration in seconds per aspect (1..=120, default 20)."
+                    },
+                    "out_dir": {
+                        "type": "string",
+                        "description": "Optional directory for captured smoke PNG screenshots."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "When true, validate target and return planned smoke commands without launching."
+                    }
+                },
+                "required": ["target_id", "title_id"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
             name: "check.file".to_string(),
             description: "Check an .mncf cheat file against the mncf/1 specification.".to_string(),
             input_schema: json!({
@@ -250,6 +289,38 @@ pub fn list_tools() -> Vec<ToolDefinition> {
             input_schema: json!({
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "project.init".to_string(),
+            description: "Scaffold a zero-game-data mistel-project/1 tree from a local Switch dump folder in read-only mode.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "dump_dir": {
+                        "type": "string",
+                        "description": "Path to the local Switch dump directory (read-only)."
+                    },
+                    "output_dir": {
+                        "type": "string",
+                        "description": "Destination directory for the initialized Mistel project."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Optional display name for the project."
+                    },
+                    "targets": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional target adapter sections to include (defaults to [\"peanuts\", \"mnmf\"])."
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "When true, overwrite an existing mistel.toml."
+                    }
+                },
+                "required": ["dump_dir", "output_dir"],
                 "additionalProperties": false
             }),
         },
@@ -444,6 +515,20 @@ fn optional_bool(args: &Value, field: &str, default: bool) -> std::result::Resul
     }
 }
 
+fn optional_u32(args: &Value, field: &str, default: u32) -> std::result::Result<u32, ToolError> {
+    let obj =
+        args.as_object().ok_or_else(|| ToolError::InvalidArguments("tool arguments must be a JSON object".into()))?;
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(n)) => {
+            n.as_u64().and_then(|v| u32::try_from(v).ok()).filter(|&v| v >= 1).ok_or_else(|| {
+                ToolError::InvalidArguments(format!("field {field:?} must be a positive 32-bit integer"))
+            })
+        }
+        Some(_) => Err(ToolError::InvalidArguments(format!("field {field:?} must be an integer"))),
+    }
+}
+
 fn optional_insets(args: &Value, field: &str) -> std::result::Result<SafeInsets, ToolError> {
     let obj =
         args.as_object().ok_or_else(|| ToolError::InvalidArguments("tool arguments must be a JSON object".into()))?;
@@ -551,6 +636,22 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
                 .map_err(|e| ToolError::Execution(e.to_string()))?;
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
         }
+        "lab.run_smoke" => {
+            let target_id = required_string(&args, "target_id")?;
+            let title_id = required_string(&args, "title_id")?;
+            let aspects = optional_string_list(&args, "aspects")?;
+            let seconds = optional_u32(&args, "seconds", 20)?;
+            let out_dir = optional_string(&args, "out_dir")?.map(PathBuf::from);
+            let dry_run = optional_bool(&args, "dry_run", false)?;
+            let report = ctx
+                .lab
+                .run_smoke(
+                    target_id,
+                    &SmokeOptions { title_id: title_id.to_string(), aspects, seconds, out_dir, dry_run },
+                )
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
         "check.file" => {
             let path = required_string(&args, "path")?;
             let (ok, lines) =
@@ -597,6 +698,20 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
             }
             let targets = ctx.targets.list_targets();
             Ok(json!({ "targets": targets }))
+        }
+        "project.init" => {
+            let dump_dir = required_string(&args, "dump_dir")?;
+            let output_dir = required_string(&args, "output_dir")?;
+            let name = optional_string(&args, "name")?.map(str::to_string);
+            let targets = optional_string_list(&args, "targets")?;
+            let force = optional_bool(&args, "force", false)?;
+            let report = project::init_from_dump(
+                Path::new(dump_dir),
+                Path::new(output_dir),
+                &ProjectInitOptions { name, targets, force },
+            )
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
         }
         "project.export" => {
             let target = required_string(&args, "target")?;
@@ -689,11 +804,13 @@ mod tests {
                 "lab.targets",
                 "lab.push_artifact",
                 "lab.pull_seeds",
+                "lab.run_smoke",
                 "check.file",
                 "kit.verify",
                 "kit.export",
                 "kit.diff",
                 "targets.list",
+                "project.init",
                 "project.export",
                 "artifact.verify",
                 "display.plan",
@@ -862,6 +979,36 @@ mod tests {
         .unwrap();
         assert_eq!(pull_res["pulledCount"], 1);
         assert_eq!(std::fs::read(out_seeds.join("pre.seed")).unwrap(), seed_bytes);
+
+        assert!(matches!(
+            call_tool(
+                &ctx,
+                "lab.run_smoke",
+                json!({
+                    "target_id": "dev.nxnative.android.peanuts",
+                    "title_id": "0100000000ABC000",
+                    "dry_run": true
+                })
+            ),
+            Err(ToolError::Execution(msg)) if msg.contains("release build")
+        ));
+
+        let smoke_res = call_tool(
+            &ctx,
+            "lab.run_smoke",
+            json!({
+                "target_id": "desktop-local:pc",
+                "title_id": "0100000000ABC000",
+                "aspects": ["16:9", "20:9"],
+                "seconds": 5,
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(smoke_res["ok"], true);
+        assert_eq!(smoke_res["dryRun"], true);
+        assert_eq!(smoke_res["saveIsolated"], true);
+        assert_eq!(smoke_res["runs"].as_array().unwrap().len(), 2);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

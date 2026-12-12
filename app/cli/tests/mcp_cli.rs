@@ -480,11 +480,13 @@ fn mcp_stdio_roundtrip_and_guardrails() {
             "lab.targets",
             "lab.push_artifact",
             "lab.pull_seeds",
+            "lab.run_smoke",
             "check.file",
             "kit.verify",
             "kit.export",
             "kit.diff",
             "targets.list",
+            "project.init",
             "project.export",
             "artifact.verify",
             "display.plan",
@@ -920,6 +922,59 @@ fn mcp_stdio_roundtrip_and_guardrails() {
         assert_eq!(bad_resp["result"]["structuredContent"]["ok"], false);
     }
 
+    // 11b. tools/call project.init -> project.export (peanuts + mnmf) -> artifact.verify
+    let mcp_init_dir = root.join("mcp-init-proj");
+    let init_proj_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 114,
+            "method": "tools/call",
+            "params": {
+                "name": "project.init",
+                "arguments": {
+                    "dump_dir": dump.to_string_lossy(),
+                    "output_dir": mcp_init_dir.to_string_lossy(),
+                    "name": "MCP Scaffolded"
+                }
+            }
+        }),
+    );
+    assert_eq!(init_proj_resp["result"]["isError"], false);
+    assert_eq!(init_proj_resp["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        init_proj_resp["result"]["structuredContent"]["titleId"],
+        "0100000000ABC000"
+    );
+
+    let mcp_init_pnk = root.join("mcp-init.pnk");
+    let mcp_init_mnmf = root.join("mcp-init.mnmf");
+    for (req_id, tgt, out_p) in [
+        (115, "peanuts", &mcp_init_pnk),
+        (116, "mnmf", &mcp_init_mnmf),
+    ] {
+        let exp_r = send_and_recv(
+            &mut stdin,
+            &mut reader,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "project.export",
+                    "arguments": {
+                        "target": tgt,
+                        "project_dir": mcp_init_dir.to_string_lossy(),
+                        "output_path": out_p.to_string_lossy()
+                    }
+                }
+            }),
+        );
+        assert_eq!(exp_r["result"]["isError"], false);
+        assert_eq!(exp_r["result"]["structuredContent"]["ok"], true);
+    }
+
     // 12. Forbidden signing tool call is rejected cleanly
     let sign_resp = send_and_recv(
         &mut stdin,
@@ -953,6 +1008,15 @@ fn mcp_stdio_roundtrip_and_guardrails() {
                 "target": "android-adb:SYNTH0001TEST:dev.nxnative.android.peanuts",
                 "title_id": "0100000000ABC000",
                 "out_dir": root.join("refused-seeds").to_string_lossy()
+            }),
+        ),
+        (
+            24,
+            "lab.run_smoke",
+            json!({
+                "target_id": "dev.nxnative.android.peanuts",
+                "title_id": "0100000000ABC000",
+                "dry_run": true
             }),
         ),
     ] {
@@ -1633,5 +1697,175 @@ fn cli_subcommands_emit_expected_json() {
         b"BOOT_SEED_V1"
     );
 
+    // mistel-cli init + export to both peanuts and mnmf + refuse overwrite without --force
+    let cli_init_proj = root.join("cli-init-proj");
+    let out = Command::new(cli_bin())
+        .args([
+            "init",
+            &dump.to_string_lossy(),
+            "-o",
+            &cli_init_proj.to_string_lossy(),
+            "--name",
+            "CLI Init Quest",
+            "--targets",
+            "peanuts,mnmf",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let init_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(init_json["ok"], true);
+    assert_eq!(init_json["titleId"], "0100000000ABC000");
+
+    // Refuses overwrite without --force
+    let out = Command::new(cli_bin())
+        .args([
+            "init",
+            &dump.to_string_lossy(),
+            "-o",
+            &cli_init_proj.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+
+    // Accepts --force
+    let out = Command::new(cli_bin())
+        .args([
+            "init",
+            &dump.to_string_lossy(),
+            "-o",
+            &cli_init_proj.to_string_lossy(),
+            "--force",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // mistel-cli lab smoke --dry-run + release refusal
+    let out = Command::new(cli_bin())
+        .args([
+            "lab",
+            "smoke",
+            "--target",
+            "dev.nxnative.android.peanuts",
+            "--title",
+            "0100000000ABC000",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+
+    let out = Command::new(cli_bin())
+        .args([
+            "lab",
+            "smoke",
+            "--target",
+            "desktop-local:pc-test",
+            "--title",
+            "0100000000ABC000",
+            "--aspect",
+            "16:9,20:9",
+            "--seconds",
+            "15",
+            "--out",
+            &root.join("smoke-shots").to_string_lossy(),
+            "--dry-run",
+            "--json",
+        ])
+        .env("MISTEL_DESKTOP_TARGETS", &desktop_cfg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let smoke_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(smoke_json["ok"], true);
+    assert_eq!(smoke_json["dryRun"], true);
+    assert_eq!(smoke_json["saveIsolated"], true);
+    assert_eq!(smoke_json["runs"].as_array().unwrap().len(), 2);
+
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn mcp_lab_run_smoke_dry_run_over_stdio() {
+    let root = temp_dir("mcp-smoke");
+    let sandbox = root.join("pc-sandbox");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    let exe = root.join("pc-test.bin");
+    write_file(&exe, b"exe");
+    let desktop_cfg = root.join("desktop-targets.json");
+    write_file(
+        &desktop_cfg,
+        serde_json::to_vec(&json!([{
+            "id": "pc-test",
+            "label": "PC Test",
+            "executable": exe,
+            "saveSandboxDir": sandbox,
+            "testOnly": true
+        }]))
+        .unwrap()
+        .as_slice(),
+    );
+
+    let mut child = Command::new(cli_bin())
+        .arg("mcp")
+        .env("MISTEL_ADB", root.join("missing-adb"))
+        .env("MISTEL_DESKTOP_TARGETS", &desktop_cfg)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "lab.run_smoke",
+            "arguments": {
+                "target_id": "desktop-local:pc-test",
+                "title_id": "0100000000ABC000",
+                "aspects": ["16:9", "20:9"],
+                "seconds": 10,
+                "dry_run": true
+            }
+        }
+    });
+    writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).unwrap();
+    assert!(n > 0);
+    let resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(resp["result"]["isError"], false);
+    assert_eq!(resp["result"]["structuredContent"]["ok"], true);
+    assert_eq!(resp["result"]["structuredContent"]["dryRun"], true);
+    assert_eq!(resp["result"]["structuredContent"]["saveIsolated"], true);
+    assert_eq!(
+        resp["result"]["structuredContent"]["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
     std::fs::remove_dir_all(&root).unwrap();
 }

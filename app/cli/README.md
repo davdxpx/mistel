@@ -5,6 +5,7 @@ The crate `mistel-cli`: command-line tool and local stdio Model Context Protocol
 ## Commands
 
 ```bash
+mistel-cli init <dump-dir> -o <project-dir> [--name <name>] [--targets peanuts,mnmf] [--force] [--json]
 mistel-cli targets list [--json]
 mistel-cli export --target <peanuts|mnmf> <project-dir> -o <out> [--dry-run] [--json]
 mistel-cli export peanuts <project-dir> -o <out.pnk> [--dry-run] [--json]
@@ -15,6 +16,7 @@ mistel-cli dump inspect <dir> [--json]
 mistel-cli lab targets [--json]
 mistel-cli lab push <artifact> --target <id> [--dry-run] [--json]
 mistel-cli lab pull-seeds --target <id> --title <title_id> --out <dir> [--dry-run] [--json]
+mistel-cli lab smoke --target <id> --title <title_id> [--aspect 16:9,20:9] [--seconds 20] [--out <dir>] [--dry-run] [--json]
 mistel-cli check <file.mncf> [--json]
 mistel-cli display plan <screen.toml> --aspect <ratio> [--mode handheld|docked] [--insets l,t,r,b] [--panes <panes.json>] [--blyt <file.bflyt|file.szs!layout.bflyt>] [--json]
 mistel-cli content list <file> [--inner <member>] [--json]
@@ -25,8 +27,8 @@ mistel-cli mcp
 
 ## Security boundaries
 
-- Safe local inspection, verification, diffing, display planning, content preview, unsigned project/kit export, and allowlisted test-sandbox lab bridge tools only (`dump.inspect`, `lab.targets`, `lab.push_artifact`, `lab.pull_seeds`, `check.file`, `kit.verify`, `kit.export`, `kit.diff`, `targets.list`, `project.export`, `artifact.verify`, `display.plan`, `content.list`, `content.preview`).
-- No signing tool, no OS keychain or private key access, no dump mutation over MCP, and no release-package push (`lab push` and `lab pull-seeds` unconditionally refuse `dev.nxnative.android.peanuts`).
+- Safe local inspection, verification, diffing, display planning, content preview, unsigned project/kit scaffolding and export, and allowlisted test-sandbox lab bridge tools only (`dump.inspect`, `lab.targets`, `lab.push_artifact`, `lab.pull_seeds`, `lab.run_smoke`, `check.file`, `kit.verify`, `kit.export`, `kit.diff`, `targets.list`, `project.init`, `project.export`, `artifact.verify`, `display.plan`, `content.list`, `content.preview`).
+- No signing tool, no OS keychain or private key access, no dump mutation over MCP, and no release-package push (`lab push`, `lab pull-seeds`, and `lab smoke` unconditionally refuse `dev.nxnative.android.peanuts`).
 - `content apply` writes atomically to `--output` and refuses if `--output` resolves to `--input`.
 - `kit.export` and `project.export` always produce unsigned archives and reject game binaries, archives, and keys.
 - Android ADB target validation allows only debuggable `dev.nxnative.android.test.peanuts` and `dev.nxnative.android.peanutsdev`, with `DM_SAVE` isolation.

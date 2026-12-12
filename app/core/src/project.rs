@@ -9,7 +9,7 @@ use mncf::value::{Table, Value};
 use mncf::write::{key, string};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{io_error, read, Error, Result};
+use crate::error::{io_error, read, write_atomic, Error, Result};
 
 /// Maximum compressed archive size across Mistel targets (64 MiB).
 pub const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
@@ -126,6 +126,31 @@ pub struct MistelProject {
 pub struct ProjectTree {
     pub project: MistelProject,
     pub files: BTreeMap<String, Vec<u8>>,
+}
+
+/// Options for scaffolding a new universal Mistel project from a local Switch dump.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectInitOptions {
+    pub name: Option<String>,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Report returned after scaffolding and validating a new Mistel project directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectInitReport {
+    pub ok: bool,
+    pub project_dir: PathBuf,
+    pub manifest_path: PathBuf,
+    pub title_id: String,
+    pub builds: Vec<String>,
+    pub targets: Vec<String>,
+    pub created_files: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 /// Validates a relative archive/project entry path (forbids traversal, backslashes, leading slashes, control chars).
@@ -683,6 +708,228 @@ pub fn validate_project_tree(project_dir: &Path) -> Result<ProjectTree> {
     Ok(ProjectTree { project, files: contents })
 }
 
+/// Loads and validates a Mistel project directory (`mistel.toml` or legacy `kit.toml`),
+/// returning its parsed [`MistelProject`] metadata.
+pub fn load_project(project_dir: &Path) -> Result<MistelProject> {
+    Ok(validate_project_tree(project_dir)?.project)
+}
+
+fn normalize_init_targets(raw: &[String]) -> Result<Vec<String>> {
+    if raw.is_empty() {
+        return Ok(vec!["peanuts".to_string(), "mnmf".to_string()]);
+    }
+    let mut out = Vec::new();
+    for item in raw {
+        let norm = item.trim().to_ascii_lowercase();
+        if !matches!(norm.as_str(), "peanuts" | "mnmf") {
+            return Err(Error::Value(format!("unsupported init target {item:?}; expected \"peanuts\" or \"mnmf\"")));
+        }
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+fn select_romfs_marker(sample_files: &[String]) -> Option<String> {
+    let preferred_suffixes =
+        [".pak", "globalgamemanagers", ".msbt", ".byml", ".bgyml", ".bfsar", ".bflyt", ".szs", ".zs"];
+    let preferred = sample_files.iter().find(|p| {
+        let lower = p.to_ascii_lowercase();
+        preferred_suffixes.iter().any(|s| lower.ends_with(s)) && is_valid_rel_path(p, false) && !is_forbidden_entry(p)
+    });
+    preferred
+        .cloned()
+        .or_else(|| sample_files.iter().find(|p| is_valid_rel_path(p, false) && !is_forbidden_entry(p)).cloned())
+}
+
+/// Scaffolds a clean, zero-game-data `mistel-project/1` tree at `project_dir` by inspecting
+/// `dump_dir` in strictly read-only mode, then validates the generated project before returning.
+pub fn init_from_dump(dump_dir: &Path, project_dir: &Path, opts: &ProjectInitOptions) -> Result<ProjectInitReport> {
+    let targets = normalize_init_targets(&opts.targets)?;
+    let has_peanuts = targets.iter().any(|t| t == "peanuts");
+    let has_mnmf = targets.iter().any(|t| t == "mnmf");
+
+    let manifest_path = project_dir.join("mistel.toml");
+    if manifest_path.exists() && !opts.force {
+        return Err(Error::Value(format!("{} already exists (pass force=true to overwrite)", manifest_path.display())));
+    }
+
+    let dump = crate::dump::inspect_dump(dump_dir)?;
+    let mut warnings = dump.warnings.clone();
+
+    let title_id = match dump.title_id.as_deref() {
+        Some(tid) if is_hex(tid, 16, 16, false) => tid.to_ascii_uppercase(),
+        _ => {
+            warnings.push(
+                "could not detect 16-hex Title ID from dump path; using placeholder 0100000000000000".to_string(),
+            );
+            "0100000000000000".to_string()
+        }
+    };
+
+    let main_build_id = dump
+        .main_build_id_16
+        .clone()
+        .or_else(|| dump.main_build_id_32.clone())
+        .or_else(|| dump.main_build_id_short.clone());
+    let sdk_build_id = dump
+        .modules
+        .iter()
+        .find(|m| m.name == "sdk")
+        .and_then(|m| m.build_id_16.clone().or_else(|| m.build_id_32.clone()).or_else(|| m.build_id_short.clone()));
+    if main_build_id.is_none() {
+        warnings.push("no readable main NSO0 build ID found in dump; [builds] left empty".to_string());
+    }
+
+    let engine = dump.romfs.engine_hint.as_deref().unwrap_or("unknown").to_string();
+    let romfs_marker = select_romfs_marker(&dump.romfs.sample_files);
+
+    let proj_name = opts
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Game {title_id}"));
+    let proj_id = format!("mistel/{}", title_id.to_ascii_lowercase());
+
+    let mut mistel_toml = String::new();
+    mistel_toml.push_str("format = \"mistel-project/1\"\n");
+    mistel_toml.push_str(&format!("id = {}\n", string(&proj_id)));
+    mistel_toml.push_str(&format!("title_id = {}\n", string(&title_id)));
+    mistel_toml.push_str(&format!("name = {}\n", string(&proj_name)));
+    mistel_toml.push_str("version = \"0.1.0\"\n");
+    mistel_toml.push_str(&format!(
+        "summary = {}\n",
+        string(&format!("Starter Mistel project initialized from local dump {title_id}."))
+    ));
+
+    mistel_toml.push_str("\n[game]\n");
+    mistel_toml.push_str("platform = \"switch\"\n");
+    mistel_toml.push_str(&format!("program_id = {}\n", string(&title_id)));
+    mistel_toml.push_str(&format!("engine = {}\n", string(&engine)));
+    push_kv_opt(&mut mistel_toml, "romfs_marker", romfs_marker.as_deref());
+
+    if let Some(main_bid) = main_build_id {
+        let mut builds_map = BTreeMap::new();
+        builds_map.insert(
+            "1.0.0".to_string(),
+            ProjectBuild {
+                version: "1.0.0".to_string(),
+                main: main_bid,
+                sdk: sdk_build_id,
+                status: "experimental".to_string(),
+                shaders: if has_peanuts { Some("base".to_string()) } else { None },
+                seeds: None,
+            },
+        );
+        push_builds_section(&mut mistel_toml, &builds_map, has_peanuts);
+    }
+
+    let caps = ProjectCapabilities {
+        runtime_tuning: true,
+        typed_patches: true,
+        raw_code_cuts: false,
+        content_recipes: true,
+        native_screen_fill: true,
+        custom_readers: false,
+        anchors: false,
+    };
+    push_capabilities_section(&mut mistel_toml, &caps);
+
+    if has_peanuts {
+        mistel_toml.push_str("\n[targets.peanuts]\n");
+        mistel_toml.push_str("core_api = 2\n");
+        mistel_toml.push_str("min_app = \"0.3.0\"\n");
+        mistel_toml.push_str("profile_schema = 7\n");
+        mistel_toml.push_str("shader_chain = 1\n");
+    }
+    if has_mnmf {
+        mistel_toml.push_str("\n[targets.mnmf]\n");
+        mistel_toml.push_str("kinds = [\"content\"]\n");
+    }
+
+    let compat_toml = "\
+format = \"pnk-compat/1\"\n\
+\n\
+[overall]\n\
+status = \"boots\"\n\
+confidence = \"experimental\"\n\
+tested_versions = []\n\
+summary = \"Starter compatibility report ready for device verification.\"\n";
+
+    let screen_toml = "\
+format = \"pnk-display/1\"\n\
+\n\
+[support]\n\
+min_aspect = 1.0\n\
+max_aspect = 2.4\n\
+modes = [\"native_fill\", \"16:9\"]\n\
+grade = \"full\"\n\
+respect_safe_insets = true\n\
+\n\
+[resolution]\n\
+strategy = \"hor_plus_vert_plus\"\n\
+base_handheld = [1280, 720]\n\
+base_docked = [1920, 1080]\n\
+align = 8\n\
+\n\
+[camera]\n\
+wider_fov_mode = \"maintain_y_fov\"\n\
+taller_fov_mode = \"maintain_x_fov\"\n\
+unconstrain_aspect = true\n\
+movies = \"aspect_fit\"\n";
+
+    let mut files_to_write: Vec<(&str, Vec<u8>)> = vec![
+        ("mistel.toml", mistel_toml.into_bytes()),
+        ("compat.toml", compat_toml.as_bytes().to_vec()),
+        ("display/screen.toml", screen_toml.as_bytes().to_vec()),
+    ];
+    if has_peanuts {
+        let game_tsv = format!("title\t{title_id}\nengine\t{engine}\n");
+        files_to_write.push(("profile/game.tsv", game_tsv.into_bytes()));
+    }
+
+    for (rel, _) in &files_to_write {
+        if !is_valid_rel_path(rel, false) || is_forbidden_entry(rel) {
+            return Err(Error::Value(format!("refusing unsafe or forbidden scaffold entry {rel:?}")));
+        }
+    }
+
+    std::fs::create_dir_all(project_dir).map_err(|e| io_error(project_dir, &e))?;
+    std::fs::create_dir_all(project_dir.join("content")).map_err(|e| io_error(&project_dir.join("content"), &e))?;
+    std::fs::create_dir_all(project_dir.join("display")).map_err(|e| io_error(&project_dir.join("display"), &e))?;
+    if has_peanuts {
+        std::fs::create_dir_all(project_dir.join("profile")).map_err(|e| io_error(&project_dir.join("profile"), &e))?;
+    }
+
+    let mut created_files = Vec::with_capacity(files_to_write.len());
+    for (rel, bytes) in &files_to_write {
+        let dest = project_dir.join(rel);
+        write_atomic(&dest, bytes)?;
+        created_files.push((*rel).to_string());
+    }
+    created_files.sort();
+
+    // Validate the generated tree, zero-game-data contract, and starter pnk manifests.
+    let loaded = load_project(project_dir)?;
+    let tree = validate_project_tree(project_dir)?;
+    pnk::parse_compat_report(compat_toml.as_bytes())?;
+    pnk::parse_screen_config(screen_toml.as_bytes())?;
+
+    Ok(ProjectInitReport {
+        ok: true,
+        project_dir: project_dir.to_path_buf(),
+        manifest_path,
+        title_id: loaded.title_id,
+        builds: tree.project.builds.keys().cloned().collect(),
+        targets,
+        created_files,
+        warnings,
+    })
+}
+
 /// Checks that `output_path` is not placed inside `project_dir` when writing to disk.
 pub fn ensure_output_outside_project(project_dir: &Path, output_path: &Path) -> Result<()> {
     if let Ok(canon_proj) = std::fs::canonicalize(project_dir) {
@@ -885,5 +1132,128 @@ runtime_tuning = true
             assert!(err.to_string().contains("zero-game-data"), "got: {err}");
             std::fs::remove_dir_all(&root).unwrap();
         }
+    }
+
+    fn synthetic_nso_bytes(build_id: &[u8; 32]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x120];
+        buf[0..4].copy_from_slice(b"NSO0");
+        buf[0x10..0x14].copy_from_slice(&0x100u32.to_le_bytes());
+        buf[0x18..0x1C].copy_from_slice(&0x10u32.to_le_bytes());
+        buf[0x20..0x24].copy_from_slice(&0x110u32.to_le_bytes());
+        buf[0x24..0x28].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[0x28..0x2C].copy_from_slice(&0x10u32.to_le_bytes());
+        buf[0x30..0x34].copy_from_slice(&0x120u32.to_le_bytes());
+        buf[0x34..0x38].copy_from_slice(&0x2000u32.to_le_bytes());
+        buf[0x40..0x60].copy_from_slice(build_id);
+        buf
+    }
+
+    fn create_synthetic_dump_dir(root: &Path) -> PathBuf {
+        let dump = root.join("0100000000ABC000");
+        let exefs = dump.join("exefs");
+        let romfs = dump.join("romfs").join("Example").join("Content").join("Paks");
+        std::fs::create_dir_all(&exefs).unwrap();
+        std::fs::create_dir_all(&romfs).unwrap();
+
+        let mut main_bid = [0u8; 32];
+        main_bid[..16].copy_from_slice(&[
+            0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00,
+        ]);
+        let mut sdk_bid = [0u8; 32];
+        sdk_bid[..16].copy_from_slice(&[
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        ]);
+        write_file(&exefs.join("main"), &synthetic_nso_bytes(&main_bid));
+        write_file(&exefs.join("sdk"), &synthetic_nso_bytes(&sdk_bid));
+        write_file(&romfs.join("Example-Switch.pak"), b"synthetic pak");
+        dump
+    }
+
+    #[test]
+    fn init_from_dump_scaffolds_universal_project_and_exports_both_targets() {
+        let root = temp_dir("init-e2e");
+        let dump = create_synthetic_dump_dir(&root);
+        let project_dir = root.join("scaffolded-project");
+
+        let report = init_from_dump(&dump, &project_dir, &ProjectInitOptions::default()).unwrap();
+        assert!(report.ok);
+        assert_eq!(report.title_id, "0100000000ABC000");
+        assert_eq!(report.builds, vec!["1.0.0"]);
+        assert_eq!(report.targets, vec!["peanuts", "mnmf"]);
+        assert_eq!(report.created_files, vec!["compat.toml", "display/screen.toml", "mistel.toml", "profile/game.tsv"]);
+        assert!(project_dir.join("content").is_dir());
+
+        // Zero CR bytes in generated manifests.
+        for rel in &report.created_files {
+            let bytes = std::fs::read(project_dir.join(rel)).unwrap();
+            assert!(!bytes.contains(&b'\r'), "{rel} must use LF line endings only");
+        }
+
+        let loaded = load_project(&project_dir).unwrap();
+        assert_eq!(loaded.game.engine, "ue4");
+        assert_eq!(loaded.game.romfs_marker.as_deref(), Some("Example/Content/Paks/Example-Switch.pak"));
+        assert!(loaded.capabilities.content_recipes);
+        assert!(loaded.capabilities.native_screen_fill);
+        assert!(loaded.capabilities.runtime_tuning);
+        assert!(loaded.capabilities.typed_patches);
+        assert!(!loaded.capabilities.raw_code_cuts);
+        assert_eq!(loaded.builds["1.0.0"].main, "A1B2C3D4E5F6071899AABBCCDDEEFF00");
+        assert_eq!(loaded.builds["1.0.0"].sdk.as_deref(), Some("11223344556677889900AABBCCDDEEFF"));
+
+        // Export to both peanuts (.pnk) and mnmf (.mnmf) and verify both against the dump.
+        let reg = crate::targets::TargetRegistry::with_defaults();
+        let pnk_out = root.join("scaffolded.pnk");
+        let mnmf_out = root.join("scaffolded.mnmf");
+
+        let exp_pnk = reg.export("peanuts", &project_dir, &pnk_out, false).unwrap();
+        assert!(exp_pnk.ok && exp_pnk.written && !exp_pnk.signed);
+        let exp_mnmf = reg.export("mnmf", &project_dir, &mnmf_out, false).unwrap();
+        assert!(exp_mnmf.ok && exp_mnmf.written && !exp_mnmf.signed);
+
+        let ver_pnk = crate::targets::verify_artifact(&pnk_out, Some(&dump), None).unwrap();
+        assert!(ver_pnk.ok, "pnk verify errors: {:?}", ver_pnk.errors);
+        assert_eq!(ver_pnk.identity.title_id.as_deref(), Some("0100000000ABC000"));
+        assert_eq!(ver_pnk.details["dumpMatch"]["matchedBuildVersion"], "1.0.0");
+
+        let ver_mnmf = crate::targets::verify_artifact(&mnmf_out, Some(&dump), None).unwrap();
+        assert!(ver_mnmf.ok, "mnmf verify errors: {:?}", ver_mnmf.errors);
+        assert_eq!(ver_mnmf.identity.title_id.as_deref(), Some("0100000000ABC000"));
+        assert_eq!(ver_mnmf.details["dumpMatch"]["matchedBuildVersion"], "1.0.0");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn init_from_dump_refuses_overwrite_without_force_and_honors_force() {
+        let root = temp_dir("init-force");
+        let dump = create_synthetic_dump_dir(&root);
+        let project_dir = root.join("proj");
+
+        let first = init_from_dump(&dump, &project_dir, &ProjectInitOptions::default()).unwrap();
+        assert!(first.ok);
+        let manifest_before = std::fs::read(&first.manifest_path).unwrap();
+
+        let err = init_from_dump(&dump, &project_dir, &ProjectInitOptions::default()).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "got: {err}");
+        assert_eq!(std::fs::read(&first.manifest_path).unwrap(), manifest_before);
+
+        let forced = init_from_dump(
+            &dump,
+            &project_dir,
+            &ProjectInitOptions {
+                name: Some("Custom Quest".to_string()),
+                targets: vec!["mnmf".to_string()],
+                force: true,
+            },
+        )
+        .unwrap();
+        assert!(forced.ok);
+        assert_eq!(forced.targets, vec!["mnmf"]);
+        let reloaded = load_project(&project_dir).unwrap();
+        assert_eq!(reloaded.name, "Custom Quest");
+        assert!(reloaded.peanuts.is_none());
+        assert!(reloaded.mnmf.is_some());
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

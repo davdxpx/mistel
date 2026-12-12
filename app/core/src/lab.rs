@@ -29,6 +29,12 @@ pub const ANDROID_RELEASE_BUILD: &str = "dev.nxnative.android.peanuts";
 
 /// Environment variable used by Peanuts Native and Mistel test runs to isolate saves.
 pub const DM_SAVE_ENV: &str = "DM_SAVE";
+/// Environment variable used by Peanuts Native to override picture aspect ratio in test runs.
+pub const DM_VK_PICTURE_ASPECT_ENV: &str = "DM_VK_PICTURE_ASPECT";
+/// Default duration in seconds for one smoke test aspect run.
+pub const DEFAULT_SMOKE_SECONDS: u32 = 20;
+/// Maximum allowed duration in seconds for one smoke test aspect run.
+pub const MAX_SMOKE_SECONDS: u32 = 120;
 
 const ADB_TIMEOUT: Duration = Duration::from_secs(5);
 const ADB_TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -157,6 +163,52 @@ pub struct LabPullReport {
     pub note: String,
 }
 
+/// Options controlling a safe [`LabRegistry::run_smoke`] session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmokeOptions {
+    pub title_id: String,
+    #[serde(default)]
+    pub aspects: Vec<String>,
+    #[serde(default)]
+    pub seconds: u32,
+    pub out_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Metrics, log findings, and optional screenshot produced for one aspect pass in a smoke run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmokeAspectRun {
+    pub aspect: String,
+    pub started: bool,
+    pub stopped: bool,
+    pub duration_secs: u32,
+    pub fps_samples: Vec<f64>,
+    pub fps_avg: Option<f64>,
+    pub fps_p1: Option<f64>,
+    pub missing_shaders: Vec<String>,
+    pub error_lines: Vec<String>,
+    pub screenshot_path: Option<PathBuf>,
+    pub log_excerpt: Vec<String>,
+}
+
+/// Structured report returned by [`LabRegistry::run_smoke`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmokeReport {
+    pub ok: bool,
+    pub target_id: String,
+    pub title_id: String,
+    pub dry_run: bool,
+    pub save_isolated: bool,
+    pub env_restored: bool,
+    pub runs: Vec<SmokeAspectRun>,
+    pub planned_commands: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 /// Pluggable execution/target backend.
 pub trait LabBackend: Send + Sync {
     fn kind(&self) -> TargetKind;
@@ -178,6 +230,7 @@ pub trait LabBackend: Send + Sync {
         out_dir: &Path,
         dry_run: bool,
     ) -> Option<Result<LabPullReport>>;
+    fn run_smoke(&self, target_id: &str, opts: &SmokeOptions) -> Option<Result<SmokeReport>>;
 }
 
 /// Validates a 16-hex-character Switch Title ID and returns it in canonical uppercase form.
@@ -188,6 +241,11 @@ pub fn check_title_id(title_id: &str) -> Result<String> {
     } else {
         Err(Error::Value(format!("{title_id:?} is not a valid 16-digit hexadecimal title ID")))
     }
+}
+
+/// Validates a 16-hex-character Switch Title ID and returns it in canonical uppercase form.
+pub fn validate_title_id(title_id: &str) -> Result<String> {
+    check_title_id(title_id)
 }
 
 fn plain_device_name(name: &str) -> Result<&str> {
@@ -454,19 +512,265 @@ fn android_package_label(package: &str) -> String {
     }
 }
 
+/// Validates a smoke aspect string such as `"16:9"`, `"20:9"`, or `"2.222"`.
+pub fn validate_smoke_aspect(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 16
+        || !trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b':')
+    {
+        return Err(Error::Value(format!("invalid smoke aspect ratio {raw:?}")));
+    }
+    let ratio = if let Some((w_str, h_str)) = trimmed.split_once(':') {
+        if h_str.contains(':') {
+            return Err(Error::Value(format!("invalid smoke aspect ratio {raw:?}")));
+        }
+        let w: f64 = w_str.parse().map_err(|_| Error::Value(format!("invalid smoke aspect ratio {raw:?}")))?;
+        let h: f64 = h_str.parse().map_err(|_| Error::Value(format!("invalid smoke aspect ratio {raw:?}")))?;
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return Err(Error::Value(format!("invalid smoke aspect ratio {raw:?}")));
+        }
+        w / h
+    } else {
+        trimmed.parse::<f64>().map_err(|_| Error::Value(format!("invalid smoke aspect ratio {raw:?}")))?
+    };
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return Err(Error::Value(format!("invalid smoke aspect ratio {raw:?}")));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn aspect_filename_slug(aspect: &str) -> String {
+    aspect
+        .chars()
+        .map(|c| {
+            if c == ':' {
+                'x'
+            } else if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Extracts positive finite FPS samples from Peanuts / `nxnative` / `stats` log lines.
+pub fn parse_fps_from_logs(log: &str) -> Vec<f64> {
+    let mut samples = Vec::new();
+    for line in log.lines() {
+        let lower = line.to_ascii_lowercase();
+        let parsed = if let Some(idx) = lower.find("fps") {
+            let head = lower[..idx].trim_end();
+            let start = head.rfind(|c: char| !(c.is_ascii_digit() || c == '.')).map_or(0, |p| p + 1);
+            let token = &head[start..];
+            if token.is_empty() {
+                None
+            } else {
+                token.parse::<f64>().ok()
+            }
+        } else {
+            None
+        }
+        .or_else(|| {
+            for pat in ["fps=", "fps:"] {
+                if let Some(idx) = lower.find(pat) {
+                    let tail = lower[idx + pat.len()..].trim_start();
+                    let end = tail.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(tail.len());
+                    if end > 0 {
+                        if let Ok(v) = tail[..end].parse::<f64>() {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+            None
+        });
+        if let Some(fps) = parsed {
+            if fps.is_finite() && fps > 0.0 && fps <= 1000.0 {
+                samples.push(fps);
+            }
+        }
+    }
+    samples
+}
+
+fn summarize_fps(samples: &[f64]) -> (Option<f64>, Option<f64>) {
+    if samples.is_empty() {
+        return (None, None);
+    }
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+    let avg = samples.iter().sum::<f64>() / samples.len() as f64;
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let idx = ((sorted.len() as f64 * 0.01).floor() as usize).min(sorted.len() - 1);
+    let p1 = sorted[idx];
+    (Some(round2(avg)), Some(round2(p1)))
+}
+
+fn logcat_level(line: &str) -> Option<char> {
+    let slash = line.find('/')?;
+    let level = line[..slash].chars().last()?;
+    let open = line[slash..].find('(')? + slash;
+    if line[open..].contains("): ") && matches!(level, 'V' | 'D' | 'I' | 'W' | 'E' | 'F') {
+        Some(level)
+    } else {
+        None
+    }
+}
+
+/// Collects missing-shader notices and error/warning lines from runtime log output.
+pub fn collect_error_and_shader_lines(log: &str) -> (Vec<String>, Vec<String>) {
+    let mut missing_shaders = Vec::new();
+    let mut error_lines = Vec::new();
+    for raw in log.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let is_missing_shader = lower.contains("missing shader")
+            || lower.contains("shader not found")
+            || lower.contains("unmatched shader")
+            || lower.contains("shader miss")
+            || lower.contains("unknown shader")
+            || (lower.contains("shader") && (lower.contains("missing") || lower.contains("failed")));
+        if is_missing_shader && !missing_shaders.iter().any(|s| s == trimmed) {
+            missing_shaders.push(trimmed.to_string());
+        }
+
+        let level = logcat_level(trimmed);
+        let is_error = matches!(level, Some('E' | 'F'))
+            || trimmed.contains("[RED]")
+            || lower.contains("fatal")
+            || lower.contains("sigsegv")
+            || lower.contains("sigabrt")
+            || lower.contains("panic")
+            || lower.contains("crash")
+            || ((lower.contains("error:") || lower.contains(" error ")) && !lower.contains("0 error"));
+        if is_error && !error_lines.iter().any(|s| s == trimmed) {
+            error_lines.push(trimmed.to_string());
+        }
+    }
+    (missing_shaders, error_lines)
+}
+
+fn smoke_log_excerpt(log: &str) -> Vec<String> {
+    let mut lines: Vec<String> = log.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    if lines.len() > 40 {
+        let drain_end = lines.len() - 40;
+        lines.drain(..drain_end);
+    }
+    lines
+}
+
+fn build_smoke_env_text(env_before: Option<&str>, save_copy: &str, aspect: &str) -> String {
+    let mut out = String::new();
+    if let Some(before) = env_before {
+        for line in before.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with(&format!("{DM_SAVE_ENV}="))
+                || trimmed.starts_with(&format!("{DM_VK_PICTURE_ASPECT_ENV}="))
+            {
+                continue;
+            }
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out.push_str(&format!("{DM_SAVE_ENV}={save_copy}\n"));
+    if aspect != "16:9" {
+        out.push_str(&format!("{DM_VK_PICTURE_ASPECT_ENV}={aspect}\n"));
+    }
+    out
+}
+
+fn normalize_smoke_inputs(opts: &SmokeOptions) -> Result<(String, Vec<String>, u32, Vec<String>)> {
+    let norm_title = validate_title_id(&opts.title_id)?;
+    let mut warnings = Vec::new();
+    let aspects = if opts.aspects.is_empty() {
+        vec!["16:9".to_string()]
+    } else {
+        let mut out = Vec::with_capacity(opts.aspects.len());
+        for raw in &opts.aspects {
+            let a = validate_smoke_aspect(raw)?;
+            if !out.contains(&a) {
+                out.push(a);
+            }
+        }
+        out
+    };
+    let duration_secs = if opts.seconds == 0 {
+        DEFAULT_SMOKE_SECONDS
+    } else if opts.seconds > MAX_SMOKE_SECONDS {
+        warnings
+            .push(format!("requested smoke duration {} s clamped to maximum {} s", opts.seconds, MAX_SMOKE_SECONDS));
+        MAX_SMOKE_SECONDS
+    } else {
+        opts.seconds
+    };
+    Ok((norm_title, aspects, duration_secs, warnings))
+}
+
+fn next_smoke_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    format!("mistel-smoke-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+fn planned_smoke_runs(
+    aspects: Vec<String>,
+    duration_secs: u32,
+    norm_title: &str,
+    out_dir: Option<&PathBuf>,
+) -> Vec<SmokeAspectRun> {
+    aspects
+        .into_iter()
+        .map(|aspect| {
+            let screenshot_path =
+                out_dir.map(|d| d.join(format!("smoke-{norm_title}-{}.png", aspect_filename_slug(&aspect))));
+            SmokeAspectRun {
+                aspect,
+                started: false,
+                stopped: false,
+                duration_secs,
+                fps_samples: Vec::new(),
+                fps_avg: None,
+                fps_p1: None,
+                missing_shaders: Vec::new(),
+                error_lines: Vec::new(),
+                screenshot_path,
+                log_excerpt: Vec::new(),
+            }
+        })
+        .collect()
+}
+
 /// Android ADB lab backend enforcing the strict test/dev package allowlist and `DM_SAVE` isolation.
 pub struct AndroidAdbBackend {
     adb_path: Option<PathBuf>,
     runner: Arc<dyn CommandRunner>,
+    step_sleep: Arc<dyn Fn(Duration) + Send + Sync>,
 }
 
 impl AndroidAdbBackend {
     pub fn system() -> Self {
-        Self { adb_path: find_adb(), runner: Arc::new(SystemCommandRunner) }
+        Self { adb_path: find_adb(), runner: Arc::new(SystemCommandRunner), step_sleep: Arc::new(std::thread::sleep) }
     }
 
     pub fn with_runner(adb_path: Option<PathBuf>, runner: Arc<dyn CommandRunner>) -> Self {
-        Self { adb_path, runner }
+        Self { adb_path, runner, step_sleep: Arc::new(std::thread::sleep) }
+    }
+
+    pub fn with_no_sleep(mut self) -> Self {
+        self.step_sleep = Arc::new(|_| {});
+        self
+    }
+
+    pub fn with_sleeper(mut self, step_sleep: Arc<dyn Fn(Duration) + Send + Sync>) -> Self {
+        self.step_sleep = step_sleep;
+        self
     }
 
     fn resolve_usable_target(&self, target_id: &str) -> Option<Result<(String, String, SaveIsolation)>> {
@@ -1000,6 +1304,401 @@ impl LabBackend for AndroidAdbBackend {
             note,
         }))
     }
+
+    fn run_smoke(&self, target_id: &str, opts: &SmokeOptions) -> Option<Result<SmokeReport>> {
+        let (norm_title, aspects, duration_secs, mut warnings) = match normalize_smoke_inputs(opts) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let (serial, package, _) = match self.resolve_usable_target(target_id)? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let Some(adb) = &self.adb_path else {
+            return Some(Err(Error::Value("adb executable not found".into())));
+        };
+
+        let canonical_target = format!("android-adb:{serial}:{package}");
+        let files_dir = format!("/sdcard/Android/data/{package}/files");
+        let env_path = format!("{files_dir}/env-{norm_title}.txt");
+        let save_copy = format!("{files_dir}/saves-mistel/{norm_title}");
+
+        let mut planned_commands = Vec::new();
+        for aspect in &aspects {
+            planned_commands.push(format!("write {env_path} ({DM_SAVE_ENV}={save_copy}, aspect={aspect})"));
+            planned_commands.push(format!(
+                "adb -s {serial} shell am start -n {package}/dev.peanuts.ctl.Command -e cmd play -e title_id {norm_title}"
+            ));
+            planned_commands.push(format!(
+                "adb -s {serial} shell am start -n {package}/dev.peanuts.ctl.Command -e cmd game -e do ctl -e line stats"
+            ));
+            planned_commands.push(format!("adb -s {serial} logcat -d -v time -s nxnative:I peanuts-ctl:I"));
+            if let Some(out_dir) = &opts.out_dir {
+                let png = out_dir.join(format!("smoke-{norm_title}-{}.png", aspect_filename_slug(aspect)));
+                planned_commands.push(format!("adb -s {serial} exec-out screencap -p > {}", png.display()));
+            }
+            planned_commands.push(format!(
+                "adb -s {serial} shell am start -n {package}/dev.peanuts.ctl.Command -e cmd game -e do stop -e confirm true"
+            ));
+        }
+        planned_commands.push(format!("restore {env_path}"));
+
+        if opts.dry_run {
+            let runs = planned_smoke_runs(aspects, duration_secs, &norm_title, opts.out_dir.as_ref());
+            return Some(Ok(SmokeReport {
+                ok: true,
+                target_id: canonical_target,
+                title_id: norm_title,
+                dry_run: true,
+                save_isolated: true,
+                env_restored: true,
+                runs,
+                planned_commands,
+                warnings,
+            }));
+        }
+
+        let env_before = match read_android_env_file(self.runner.as_ref(), adb, &serial, &package, &env_path) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+
+        let copy_script = format!(
+            "rm -rf {save_copy} && mkdir -p {save_copy} && \
+             if [ -d {files_dir}/saves/{norm_title} ]; then cp -r {files_dir}/saves/{norm_title}/. {save_copy}/; fi && \
+             echo @@copied"
+        );
+        let copy_line = format!("run-as {package} sh -c {}", shell_quote(&copy_script));
+        let copy_out = match self.runner.run(adb, &["-s", &serial, "exec-out", &copy_line], None, ADB_TRANSFER_TIMEOUT)
+        {
+            Ok(o) => o,
+            Err(e) => return Some(Err(Error::Value(format!("failed to prepare isolated save copy: {e}")))),
+        };
+        if !copy_out.ok || !copy_out.text().contains("@@copied") {
+            return Some(Err(Error::Value(format!(
+                "failed to prepare isolated save copy in {package}: {}",
+                if copy_out.stderr.trim().is_empty() {
+                    copy_out.text().trim().to_string()
+                } else {
+                    copy_out.stderr.trim().to_string()
+                }
+            ))));
+        }
+
+        let mut guard = AndroidEnvGuard {
+            runner: self.runner.as_ref(),
+            adb,
+            serial: &serial,
+            package: &package,
+            env_path: env_path.clone(),
+            env_before: env_before.clone(),
+            game_started: false,
+            restored: false,
+        };
+
+        let mut runs = Vec::with_capacity(aspects.len());
+        for aspect in aspects {
+            let env_text = build_smoke_env_text(env_before.as_deref(), &save_copy, &aspect);
+            if let Err(e) =
+                write_android_env_file(self.runner.as_ref(), adb, &serial, &package, &env_path, Some(&env_text))
+            {
+                return Some(Err(e));
+            }
+
+            let play_id = next_smoke_token();
+            let play_cmd = format!(
+                "am start -n {package}/dev.peanuts.ctl.Command -e cmd play -e title_id {norm_title} -e id {play_id}"
+            );
+            let play_out = match self.runner.run(adb, &["-s", &serial, "shell", &play_cmd], None, ADB_TIMEOUT) {
+                Ok(o) => o,
+                Err(e) => return Some(Err(Error::Value(format!("failed to start {norm_title}: {e}")))),
+            };
+            let play_text = play_out.text();
+            if !play_out.ok || play_text.contains("Error:") || play_text.contains("SecurityException") {
+                return Some(Err(Error::Value(format!(
+                    "Peanuts did not start {norm_title}: {}",
+                    if play_out.stderr.trim().is_empty() {
+                        play_text.trim().to_string()
+                    } else {
+                        play_out.stderr.trim().to_string()
+                    }
+                ))));
+            }
+            guard.game_started = true;
+
+            (self.step_sleep)(Duration::from_secs(u64::from(duration_secs)));
+
+            let stats_id = next_smoke_token();
+            let stats_cmd = format!(
+                "am start -n {package}/dev.peanuts.ctl.Command -e cmd game -e do ctl -e line stats -e id {stats_id}"
+            );
+            let stats_out = match self.runner.run(adb, &["-s", &serial, "shell", &stats_cmd], None, ADB_TIMEOUT) {
+                Ok(o) => o,
+                Err(e) => return Some(Err(Error::Value(format!("failed to query ctl stats: {e}")))),
+            };
+            let stats_text = stats_out.text();
+            if !stats_out.ok || stats_text.contains("Error:") || stats_text.contains("SecurityException") {
+                return Some(Err(Error::Value(format!(
+                    "Peanuts control stats failed: {}",
+                    if stats_out.stderr.trim().is_empty() {
+                        stats_text.trim().to_string()
+                    } else {
+                        stats_out.stderr.trim().to_string()
+                    }
+                ))));
+            }
+
+            (self.step_sleep)(Duration::from_millis(250));
+
+            let log_out = match self.runner.run(
+                adb,
+                &["-s", &serial, "logcat", "-d", "-v", "time", "-s", "nxnative:I", "peanuts-ctl:I"],
+                None,
+                ADB_TIMEOUT,
+            ) {
+                Ok(o) if o.ok => o.text(),
+                Ok(o) => {
+                    warnings.push(format!("logcat read failed for aspect {aspect}: {}", o.stderr.trim()));
+                    String::new()
+                }
+                Err(e) => {
+                    warnings.push(format!("logcat read error for aspect {aspect}: {e}"));
+                    String::new()
+                }
+            };
+
+            let fps_samples = parse_fps_from_logs(&log_out);
+            let (fps_avg, fps_p1) = summarize_fps(&fps_samples);
+            let (missing_shaders, error_lines) = collect_error_and_shader_lines(&log_out);
+            let log_excerpt = smoke_log_excerpt(&log_out);
+
+            let mut screenshot_path = None;
+            if let Some(out_dir) = &opts.out_dir {
+                match self.runner.run(adb, &["-s", &serial, "exec-out", "screencap", "-p"], None, ADB_TRANSFER_TIMEOUT)
+                {
+                    Ok(o) if o.ok && !o.stdout.is_empty() => {
+                        if let Err(e) = std::fs::create_dir_all(out_dir).map_err(|e| io_error(out_dir, &e)) {
+                            return Some(Err(e));
+                        }
+                        let png = out_dir.join(format!("smoke-{norm_title}-{}.png", aspect_filename_slug(&aspect)));
+                        if let Err(e) = write_atomic(&png, &o.stdout) {
+                            return Some(Err(e));
+                        }
+                        screenshot_path = Some(png);
+                    }
+                    Ok(o) => warnings.push(format!("screencap skipped for aspect {aspect}: {}", o.stderr.trim())),
+                    Err(e) => warnings.push(format!("screencap failed for aspect {aspect}: {e}")),
+                }
+            }
+
+            let stop_id = next_smoke_token();
+            let stop_cmd = format!(
+                "am start -n {package}/dev.peanuts.ctl.Command -e cmd game -e do stop -e confirm true -e id {stop_id}"
+            );
+            let stop_out = match self.runner.run(adb, &["-s", &serial, "shell", &stop_cmd], None, ADB_TIMEOUT) {
+                Ok(o) => o,
+                Err(e) => return Some(Err(Error::Value(format!("failed to stop {norm_title}: {e}")))),
+            };
+            let stop_text = stop_out.text();
+            if !stop_out.ok || stop_text.contains("Error:") || stop_text.contains("SecurityException") {
+                return Some(Err(Error::Value(format!(
+                    "Peanuts failed to stop {norm_title}: {}",
+                    if stop_out.stderr.trim().is_empty() {
+                        stop_text.trim().to_string()
+                    } else {
+                        stop_out.stderr.trim().to_string()
+                    }
+                ))));
+            }
+            guard.game_started = false;
+
+            runs.push(SmokeAspectRun {
+                aspect,
+                started: true,
+                stopped: true,
+                duration_secs,
+                fps_samples,
+                fps_avg,
+                fps_p1,
+                missing_shaders,
+                error_lines,
+                screenshot_path,
+                log_excerpt,
+            });
+        }
+
+        if let Err(e) = guard.restore_now() {
+            return Some(Err(e));
+        }
+
+        let ok = runs.iter().all(|r| r.started && r.stopped);
+        Some(Ok(SmokeReport {
+            ok,
+            target_id: canonical_target,
+            title_id: norm_title,
+            dry_run: false,
+            save_isolated: true,
+            env_restored: true,
+            runs,
+            planned_commands,
+            warnings,
+        }))
+    }
+}
+
+fn read_android_env_file(
+    runner: &dyn CommandRunner,
+    adb: &Path,
+    serial: &str,
+    package: &str,
+    env_path: &str,
+) -> Result<Option<String>> {
+    let read_script = format!(
+        "[ -f {env_path} ] && {{ echo @@there; cat {env_path} 2>/dev/null || echo @@unreadable; }} || echo @@absent"
+    );
+    let as_app = format!("run-as {package} sh -c {}", shell_quote(&read_script));
+    let mut text = match runner.run(adb, &["-s", serial, "exec-out", &as_app], None, ADB_TIMEOUT) {
+        Ok(o) if o.ok => o.text(),
+        _ => String::new(),
+    };
+    if (!text.starts_with("@@there") && !text.starts_with("@@absent")) || text.contains("@@unreadable") {
+        let plain = format!("sh -c {}", shell_quote(&read_script));
+        text = runner
+            .run(adb, &["-s", serial, "exec-out", &plain], None, ADB_TIMEOUT)
+            .map_err(|e| Error::Value(format!("failed to read {env_path}: {e}")))?
+            .text();
+    }
+    if text.contains("@@unreadable") {
+        return Err(Error::Value(format!("{env_path} cannot be read; refusing to overwrite before saving backup")));
+    }
+    if let Some(body) = text.strip_prefix("@@there\n") {
+        Ok(Some(body.to_string()))
+    } else if text.starts_with("@@there") {
+        Ok(Some(String::new()))
+    } else {
+        Ok(None)
+    }
+}
+
+fn write_android_env_file(
+    runner: &dyn CommandRunner,
+    adb: &Path,
+    serial: &str,
+    package: &str,
+    env_path: &str,
+    content: Option<&str>,
+) -> Result<()> {
+    match content {
+        Some(body) => {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let stage_path = format!("/data/local/tmp/mistel-env-{}-{n}", std::process::id());
+            let _guard = RemoteStageGuard { runner, adb, serial, stage_path: stage_path.clone() };
+            let sha = sha256_hex(body.as_bytes());
+
+            let exec_in_cmd = format!("cat > {stage_path}");
+            let in_out = runner
+                .run(adb, &["-s", serial, "exec-in", &exec_in_cmd], Some(body.as_bytes()), ADB_TRANSFER_TIMEOUT)
+                .map_err(|e| Error::Value(format!("adb exec-in failed for {env_path}: {e}")))?;
+            if !in_out.ok {
+                return Err(Error::Value(format!("adb exec-in failed for {env_path}: {}", in_out.stderr.trim())));
+            }
+
+            let sum_cmd = format!("sha256sum {stage_path}");
+            let sum_out = runner
+                .run(adb, &["-s", serial, "exec-out", &sum_cmd], None, ADB_TIMEOUT)
+                .map_err(|e| Error::Value(format!("device sha256sum failed for {env_path}: {e}")))?;
+            if !sum_out.ok || sum_out.text().split_whitespace().next() != Some(sha.as_str()) {
+                return Err(Error::Value(format!("staged env SHA-256 mismatch for {env_path}")));
+            }
+
+            let write_script =
+                format!("cp {stage_path} {env_path}.mistel && mv {env_path}.mistel {env_path} && echo @@ok");
+            for as_app in [false, true] {
+                let cmd = if as_app {
+                    format!("run-as {package} sh -c {}", shell_quote(&write_script))
+                } else {
+                    format!("sh -c {}", shell_quote(&write_script))
+                };
+                if let Ok(o) = runner.run(adb, &["-s", serial, "exec-out", &cmd], None, ADB_TIMEOUT) {
+                    if o.ok && o.text().contains("@@ok") {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(Error::Value(format!("failed to write {env_path}")))
+        }
+        None => {
+            let rm_script = format!("rm -f {env_path} && [ ! -e {env_path} ] && echo @@ok");
+            for as_app in [false, true] {
+                let cmd = if as_app {
+                    format!("run-as {package} sh -c {}", shell_quote(&rm_script))
+                } else {
+                    format!("sh -c {}", shell_quote(&rm_script))
+                };
+                if let Ok(o) = runner.run(adb, &["-s", serial, "exec-out", &cmd], None, ADB_TIMEOUT) {
+                    if o.ok && o.text().contains("@@ok") {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(Error::Value(format!("failed to remove {env_path}")))
+        }
+    }
+}
+
+struct AndroidEnvGuard<'a> {
+    runner: &'a dyn CommandRunner,
+    adb: &'a Path,
+    serial: &'a str,
+    package: &'a str,
+    env_path: String,
+    env_before: Option<String>,
+    game_started: bool,
+    restored: bool,
+}
+
+impl AndroidEnvGuard<'_> {
+    fn restore_now(&mut self) -> Result<()> {
+        let res = write_android_env_file(
+            self.runner,
+            self.adb,
+            self.serial,
+            self.package,
+            &self.env_path,
+            self.env_before.as_deref(),
+        );
+        if res.is_ok() {
+            self.restored = true;
+        }
+        res
+    }
+}
+
+impl Drop for AndroidEnvGuard<'_> {
+    fn drop(&mut self) {
+        if self.game_started {
+            let stop_id = next_smoke_token();
+            let stop_cmd = format!(
+                "am start -n {}/dev.peanuts.ctl.Command -e cmd game -e do stop -e confirm true -e id {}",
+                self.package, stop_id
+            );
+            let _ = self.runner.run(self.adb, &["-s", self.serial, "shell", &stop_cmd], None, ADB_TIMEOUT);
+            self.game_started = false;
+        }
+        if !self.restored {
+            let _ = write_android_env_file(
+                self.runner,
+                self.adb,
+                self.serial,
+                self.package,
+                &self.env_path,
+                self.env_before.as_deref(),
+            );
+            self.restored = true;
+        }
+    }
 }
 
 /// Configuration for a local PC-native test runtime target.
@@ -1021,15 +1720,34 @@ fn default_host_arch() -> String {
 }
 
 /// Local PC-native lab backend for future desktop runtimes and isolated save sandboxes.
-#[derive(Debug, Default)]
 pub struct DesktopLocalBackend {
     specs: Vec<DesktopTargetSpec>,
     diagnostics: Vec<String>,
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl Default for DesktopLocalBackend {
+    fn default() -> Self {
+        Self { specs: Vec::new(), diagnostics: Vec::new(), runner: Arc::new(SystemCommandRunner) }
+    }
+}
+
+impl std::fmt::Debug for DesktopLocalBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopLocalBackend")
+            .field("specs", &self.specs)
+            .field("diagnostics", &self.diagnostics)
+            .finish()
+    }
 }
 
 impl DesktopLocalBackend {
     pub fn new(specs: Vec<DesktopTargetSpec>) -> Self {
-        Self { specs, diagnostics: Vec::new() }
+        Self { specs, diagnostics: Vec::new(), runner: Arc::new(SystemCommandRunner) }
+    }
+
+    pub fn with_runner(specs: Vec<DesktopTargetSpec>, runner: Arc<dyn CommandRunner>) -> Self {
+        Self { specs, diagnostics: Vec::new(), runner }
     }
 
     /// Loads desktop target descriptors from `MISTEL_DESKTOP_TARGETS` (JSON file or directory of JSON files).
@@ -1078,7 +1796,7 @@ impl DesktopLocalBackend {
                 Err(e) => diagnostics.push(format!("desktop-local: failed to read {}: {e}", path.display())),
             }
         }
-        Self { specs, diagnostics }
+        Self { specs, diagnostics, runner: Arc::new(SystemCommandRunner) }
     }
 
     fn validate_spec(&self, spec: &DesktopTargetSpec) -> std::result::Result<(), String> {
@@ -1358,6 +2076,158 @@ impl LabBackend for DesktopLocalBackend {
             note,
         }))
     }
+
+    fn run_smoke(&self, target_id: &str, opts: &SmokeOptions) -> Option<Result<SmokeReport>> {
+        let (norm_title, aspects, duration_secs, mut warnings) = match normalize_smoke_inputs(opts) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let matched = self.specs.iter().find(|s| Self::target_id_for(s) == target_id || s.id == target_id);
+        let spec = match matched {
+            Some(s) => s,
+            None => {
+                if target_id.starts_with("desktop-local:") {
+                    return Some(Err(Error::Value(format!("desktop target {target_id:?} is not configured"))));
+                }
+                return None;
+            }
+        };
+        if let Err(msg) = self.validate_spec(spec) {
+            return Some(Err(Error::Value(msg)));
+        }
+
+        let canonical_target = Self::target_id_for(spec);
+        let save_copy = spec.save_sandbox_dir.join("saves-mistel").join(&norm_title);
+        let save_copy_str = save_copy.display().to_string();
+        let exe_str = spec.executable.display().to_string();
+
+        let mut planned_commands = Vec::new();
+        for aspect in &aspects {
+            let aspect_flag =
+                if aspect == "16:9" { String::new() } else { format!(" {DM_VK_PICTURE_ASPECT_ENV}={aspect}") };
+            planned_commands.push(format!(
+                "{DM_SAVE_ENV}={save_copy_str}{aspect_flag} {exe_str} --smoke --title-id {norm_title} --aspect {aspect} --seconds {duration_secs}"
+            ));
+        }
+
+        if opts.dry_run {
+            let runs = planned_smoke_runs(aspects, duration_secs, &norm_title, opts.out_dir.as_ref());
+            return Some(Ok(SmokeReport {
+                ok: true,
+                target_id: canonical_target,
+                title_id: norm_title,
+                dry_run: true,
+                save_isolated: true,
+                env_restored: true,
+                runs,
+                planned_commands,
+                warnings,
+            }));
+        }
+
+        if let Err(e) = std::fs::create_dir_all(&save_copy).map_err(|e| io_error(&save_copy, &e)) {
+            return Some(Err(e));
+        }
+        let orig_save = spec.save_sandbox_dir.join("saves").join(&norm_title);
+        if orig_save.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&orig_save) {
+                for entry in rd.flatten() {
+                    let src = entry.path();
+                    if src.is_file() {
+                        if let Some(name) = src.file_name() {
+                            if let Ok(bytes) = read(&src) {
+                                let _ = write_atomic(&save_copy.join(name), &bytes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut runs = Vec::with_capacity(aspects.len());
+        let timeout = Duration::from_secs(u64::from(duration_secs).saturating_add(15));
+        for aspect in aspects {
+            let dur_str = duration_secs.to_string();
+            let save_arg = format!("{DM_SAVE_ENV}={save_copy_str}");
+            let aspect_arg = format!("{DM_VK_PICTURE_ASPECT_ENV}={aspect}");
+            let mut args: Vec<&str> = vec![
+                "--smoke",
+                "--title-id",
+                &norm_title,
+                "--aspect",
+                &aspect,
+                "--seconds",
+                &dur_str,
+                "--dm-save",
+                &save_arg,
+            ];
+            if aspect != "16:9" {
+                args.push("--dm-aspect");
+                args.push(&aspect_arg);
+            }
+            let out_png = opts
+                .out_dir
+                .as_ref()
+                .map(|d| d.join(format!("smoke-{norm_title}-{}.png", aspect_filename_slug(&aspect))));
+            let out_png_str = out_png.as_ref().map(|p| p.display().to_string());
+            if let Some(ref png) = out_png_str {
+                if let Some(dir) = &opts.out_dir {
+                    if let Err(e) = std::fs::create_dir_all(dir).map_err(|e| io_error(dir, &e)) {
+                        return Some(Err(e));
+                    }
+                }
+                args.push("--screenshot");
+                args.push(png);
+            }
+
+            let out = match self.runner.run(&spec.executable, &args, None, timeout) {
+                Ok(o) => o,
+                Err(e) => return Some(Err(Error::Value(format!("desktop smoke launch failed: {e}")))),
+            };
+            if !out.ok {
+                return Some(Err(Error::Value(format!(
+                    "desktop smoke run failed for aspect {aspect}: {}",
+                    out.stderr.trim()
+                ))));
+            }
+            let combined_log =
+                if out.stderr.trim().is_empty() { out.text() } else { format!("{}\n{}", out.text(), out.stderr) };
+            let fps_samples = parse_fps_from_logs(&combined_log);
+            let (fps_avg, fps_p1) = summarize_fps(&fps_samples);
+            let (missing_shaders, error_lines) = collect_error_and_shader_lines(&combined_log);
+            let log_excerpt = smoke_log_excerpt(&combined_log);
+            let screenshot_path = out_png.filter(|p| p.is_file());
+            if opts.out_dir.is_some() && screenshot_path.is_none() {
+                warnings.push(format!("desktop target did not write screenshot for aspect {aspect}"));
+            }
+
+            runs.push(SmokeAspectRun {
+                aspect,
+                started: true,
+                stopped: true,
+                duration_secs,
+                fps_samples,
+                fps_avg,
+                fps_p1,
+                missing_shaders,
+                error_lines,
+                screenshot_path,
+                log_excerpt,
+            });
+        }
+
+        Some(Ok(SmokeReport {
+            ok: runs.iter().all(|r| r.started && r.stopped),
+            target_id: canonical_target,
+            title_id: norm_title,
+            dry_run: false,
+            save_isolated: true,
+            env_restored: true,
+            runs,
+            planned_commands,
+            warnings,
+        }))
+    }
 }
 
 /// Aggregates registered lab backends and validates push/launch targets uniformly.
@@ -1439,6 +2309,19 @@ impl LabRegistry {
 
         for backend in &self.backends {
             if let Some(res) = backend.pull_seeds(target_id, &norm_title, out_dir, dry_run) {
+                return res;
+            }
+        }
+        Err(Error::Value(format!("unknown or unsupported lab target {target_id:?}")))
+    }
+
+    /// Runs a safe, save-isolated smoke session across one or more aspects on an allowlisted lab target.
+    pub fn run_smoke(&self, target_id: &str, opts: &SmokeOptions) -> Result<SmokeReport> {
+        let _norm_title = validate_title_id(&opts.title_id)?;
+        let _validation = self.validate_push_target(target_id)?;
+
+        for backend in &self.backends {
+            if let Some(res) = backend.run_smoke(target_id, opts) {
                 return res;
             }
         }
@@ -1828,6 +2711,387 @@ version = \"1.0.0\"\n\
         assert_eq!(pull2.pulled_count, 0);
         assert_eq!(pull2.skipped_count, 1);
         assert_eq!(pull2.files[0].status, "skipped_unchanged");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn smoke_parsers_extract_fps_shaders_and_errors() {
+        let log = "\
+12-06 14:02:11.123 I/nxnative( 4242): [dm] cheats: 6 cheats (1 master, 2 on, 0 broken, 6 runnable)
+12-06 14:02:12.001 W/nxnative( 4242): [dm] [RED] cheat \"Jump\": code mismatch, turning it off
+12-06 14:02:15.000 I/nxnative( 4242): [vk] ctl: stats at frame 1200, last 60 frames: 60.0 fps (60.0 presented)
+12-06 14:02:20.000 I/nxnative( 4242): [vk] ctl: stats at frame 1500, last 60 frames: 58.0 fps (58.0 presented)
+12-06 14:02:25.000 E/nxnative( 4242): [vk] missing shader 0123456789abcdef
+12-06 14:02:26.000 I/nxnative( 4242): [vk] fps=62.0
+";
+        let fps = parse_fps_from_logs(log);
+        assert_eq!(fps, vec![60.0, 58.0, 62.0]);
+        let (avg, p1) = summarize_fps(&fps);
+        assert_eq!(avg, Some(60.0));
+        assert_eq!(p1, Some(58.0));
+
+        let (shaders, errs) = collect_error_and_shader_lines(log);
+        assert_eq!(shaders.len(), 1);
+        assert!(shaders[0].contains("missing shader 0123456789abcdef"));
+        assert_eq!(errs.len(), 2);
+        assert!(errs[0].contains("[RED]"));
+        assert!(errs[1].contains("E/nxnative"));
+    }
+
+    #[test]
+    fn android_run_smoke_enforces_allowlist_and_restores_env_on_success_and_failure() {
+        struct StatefulSmokeAdb {
+            env_file: std::sync::Mutex<Option<String>>,
+            staged_bytes: std::sync::Mutex<Option<Vec<u8>>>,
+            play_env_snapshots: std::sync::Mutex<Vec<String>>,
+            calls: RecordedCalls,
+            fail_on_stats: bool,
+            log_text: String,
+        }
+
+        impl CommandRunner for StatefulSmokeAdb {
+            fn run(
+                &self,
+                _program: &Path,
+                args: &[&str],
+                stdin: Option<&[u8]>,
+                _timeout: Duration,
+            ) -> std::result::Result<CommandOutput, String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((args.iter().map(|s| (*s).to_string()).collect(), stdin.map(|b| b.to_vec())));
+                let joined = args.join(" ");
+
+                if joined.contains("devices -l") {
+                    return Ok(CommandOutput {
+                        ok: true,
+                        stdout: b"List of devices attached\nSYNTH0001TEST device model:Test\n".to_vec(),
+                        stderr: String::new(),
+                    });
+                }
+                if joined.contains("getprop") {
+                    return Ok(CommandOutput {
+                        ok: true,
+                        stdout: b"pkg=dev.nxnative.android.peanuts\npkgFlags=[ HAS_CODE ]\n\
+                                  pkg=dev.nxnative.android.test.peanuts\npkgFlags=[ DEBUGGABLE ]\n"
+                            .to_vec(),
+                        stderr: String::new(),
+                    });
+                }
+                if joined.contains("echo @@there") && joined.contains("echo @@absent") {
+                    let guard = self.env_file.lock().unwrap();
+                    let out = match guard.as_deref() {
+                        Some(body) => format!("@@there\n{body}"),
+                        None => "@@absent\n".to_string(),
+                    };
+                    return Ok(CommandOutput { ok: true, stdout: out.into_bytes(), stderr: String::new() });
+                }
+                if joined.contains("echo @@copied") {
+                    return Ok(CommandOutput { ok: true, stdout: b"@@copied\n".to_vec(), stderr: String::new() });
+                }
+                if joined.contains("exec-in") && joined.contains("/data/local/tmp/mistel-env-") {
+                    *self.staged_bytes.lock().unwrap() = stdin.map(|b| b.to_vec());
+                    return Ok(CommandOutput { ok: true, stdout: Vec::new(), stderr: String::new() });
+                }
+                if joined.contains("sha256sum /data/local/tmp/mistel-env-") {
+                    let data = self.staged_bytes.lock().unwrap().clone().unwrap_or_default();
+                    let sha = sha256_hex(&data);
+                    return Ok(CommandOutput {
+                        ok: true,
+                        stdout: format!("{sha}  staged\n").into_bytes(),
+                        stderr: String::new(),
+                    });
+                }
+                if joined.contains("rm -f /data/local/tmp/mistel-env-") {
+                    *self.staged_bytes.lock().unwrap() = None;
+                    return Ok(CommandOutput { ok: true, stdout: Vec::new(), stderr: String::new() });
+                }
+                if joined.contains(".mistel") && joined.contains("echo @@ok") {
+                    let data = self.staged_bytes.lock().unwrap().clone().unwrap_or_default();
+                    *self.env_file.lock().unwrap() = Some(String::from_utf8_lossy(&data).into_owned());
+                    return Ok(CommandOutput { ok: true, stdout: b"@@ok\n".to_vec(), stderr: String::new() });
+                }
+                if joined.contains("rm -f /sdcard/Android/data/") && joined.contains("echo @@ok") {
+                    *self.env_file.lock().unwrap() = None;
+                    return Ok(CommandOutput { ok: true, stdout: b"@@ok\n".to_vec(), stderr: String::new() });
+                }
+                if joined.contains("am start") && joined.contains("-e cmd play") {
+                    let snap = self.env_file.lock().unwrap().clone().unwrap_or_default();
+                    self.play_env_snapshots.lock().unwrap().push(snap);
+                    return Ok(CommandOutput {
+                        ok: true,
+                        stdout: b"Starting: Intent\n".to_vec(),
+                        stderr: String::new(),
+                    });
+                }
+                if joined.contains("am start") && joined.contains("-e do ctl -e line stats") {
+                    if self.fail_on_stats {
+                        return Ok(CommandOutput {
+                            ok: false,
+                            stdout: b"Error: control command failed\n".to_vec(),
+                            stderr: "control failure".to_string(),
+                        });
+                    }
+                    return Ok(CommandOutput {
+                        ok: true,
+                        stdout: b"Starting: Intent\n".to_vec(),
+                        stderr: String::new(),
+                    });
+                }
+                if joined.contains("logcat -d") {
+                    return Ok(CommandOutput {
+                        ok: true,
+                        stdout: self.log_text.as_bytes().to_vec(),
+                        stderr: String::new(),
+                    });
+                }
+                if joined.contains("screencap -p") {
+                    return Ok(CommandOutput {
+                        ok: true,
+                        stdout: b"\x89PNG\r\n\x1a\nSYNTH".to_vec(),
+                        stderr: String::new(),
+                    });
+                }
+                if joined.contains("am start") && joined.contains("-e do stop -e confirm true") {
+                    return Ok(CommandOutput {
+                        ok: true,
+                        stdout: b"Starting: Intent\n".to_vec(),
+                        stderr: String::new(),
+                    });
+                }
+                Err(format!("unexpected adb call: {joined}"))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("mistel-lab-smoke-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_dir = dir.join("shots");
+
+        let sample_log = "\
+12-06 14:02:11.123 I/nxnative( 4242): [vk] ctl: stats at frame 600, last 60 frames: 60.0 fps
+12-06 14:02:15.123 I/nxnative( 4242): [vk] ctl: stats at frame 900, last 60 frames: 58.0 fps
+12-06 14:02:18.000 E/nxnative( 4242): [vk] missing shader deadbeef00001111
+12-06 14:02:19.000 W/nxnative( 4242): [dm] [RED] cheat \"Speed\": expect mismatch
+";
+
+        let runner = Arc::new(StatefulSmokeAdb {
+            env_file: std::sync::Mutex::new(Some("CUSTOM_FLAG=1\n".to_string())),
+            staged_bytes: std::sync::Mutex::new(None),
+            play_env_snapshots: std::sync::Mutex::new(Vec::new()),
+            calls: std::sync::Mutex::new(Vec::new()),
+            fail_on_stats: false,
+            log_text: sample_log.to_string(),
+        });
+
+        let mut reg = LabRegistry::new();
+        reg.register(Box::new(
+            AndroidAdbBackend::with_runner(Some(PathBuf::from("adb")), Arc::clone(&runner) as Arc<dyn CommandRunner>)
+                .with_no_sleep(),
+        ));
+
+        let release_target = "android-adb:SYNTH0001TEST:dev.nxnative.android.peanuts";
+        let test_target = "android-adb:SYNTH0001TEST:dev.nxnative.android.test.peanuts";
+
+        // 1. Unconditionally refuse release build even in dry_run.
+        for dry_run in [true, false] {
+            let err = reg
+                .run_smoke(
+                    release_target,
+                    &SmokeOptions {
+                        title_id: "0100000000ABC000".to_string(),
+                        aspects: vec!["16:9".to_string()],
+                        seconds: 5,
+                        out_dir: None,
+                        dry_run,
+                    },
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("release build"));
+        }
+
+        // 2. Dry run computes planned commands without mutating device state.
+        let dry = reg
+            .run_smoke(
+                test_target,
+                &SmokeOptions {
+                    title_id: "0100000000abc000".to_string(),
+                    aspects: vec!["16:9".to_string(), "20:9".to_string()],
+                    seconds: 10,
+                    out_dir: Some(out_dir.clone()),
+                    dry_run: true,
+                },
+            )
+            .unwrap();
+        assert!(dry.ok && dry.dry_run && dry.save_isolated && dry.env_restored);
+        assert_eq!(dry.title_id, "0100000000ABC000");
+        assert_eq!(dry.runs.len(), 2);
+        assert!(dry.planned_commands.iter().any(|c| c.contains("cmd play")));
+        assert!(dry.planned_commands.iter().any(|c| c.contains("do ctl -e line stats")));
+        assert!(dry.planned_commands.iter().any(|c| c.contains("do stop -e confirm true")));
+        assert_eq!(runner.env_file.lock().unwrap().as_deref(), Some("CUSTOM_FLAG=1\n"));
+        assert!(runner.play_env_snapshots.lock().unwrap().is_empty());
+
+        // 3. Live multi-aspect run: isolates DM_SAVE, sets DM_VK_PICTURE_ASPECT only for non-16:9,
+        //    collects FPS/errors/screenshots, and restores original env-<title_id>.txt.
+        let live = reg
+            .run_smoke(
+                test_target,
+                &SmokeOptions {
+                    title_id: "0100000000abc000".to_string(),
+                    aspects: vec!["16:9".to_string(), "20:9".to_string()],
+                    seconds: 5,
+                    out_dir: Some(out_dir.clone()),
+                    dry_run: false,
+                },
+            )
+            .unwrap();
+        assert!(live.ok && !live.dry_run && live.save_isolated && live.env_restored);
+        assert_eq!(live.runs.len(), 2);
+        assert_eq!(live.runs[0].aspect, "16:9");
+        assert!(live.runs[0].started && live.runs[0].stopped);
+        assert_eq!(live.runs[0].fps_avg, Some(59.0));
+        assert_eq!(live.runs[0].fps_p1, Some(58.0));
+        assert_eq!(live.runs[0].missing_shaders.len(), 1);
+        assert_eq!(live.runs[0].error_lines.len(), 2);
+        assert_eq!(
+            live.runs[0].screenshot_path.as_deref(),
+            Some(out_dir.join("smoke-0100000000ABC000-16x9.png").as_path())
+        );
+        assert_eq!(
+            live.runs[1].screenshot_path.as_deref(),
+            Some(out_dir.join("smoke-0100000000ABC000-20x9.png").as_path())
+        );
+        assert!(out_dir.join("smoke-0100000000ABC000-16x9.png").is_file());
+        assert!(out_dir.join("smoke-0100000000ABC000-20x9.png").is_file());
+
+        let snaps = runner.play_env_snapshots.lock().unwrap();
+        assert_eq!(snaps.len(), 2);
+        assert!(snaps[0].contains("CUSTOM_FLAG=1"));
+        assert!(snaps[0].contains(
+            "DM_SAVE=/sdcard/Android/data/dev.nxnative.android.test.peanuts/files/saves-mistel/0100000000ABC000"
+        ));
+        assert!(!snaps[0].contains("DM_VK_PICTURE_ASPECT"));
+        assert!(snaps[1].contains("DM_VK_PICTURE_ASPECT=20:9"));
+        assert_eq!(runner.env_file.lock().unwrap().as_deref(), Some("CUSTOM_FLAG=1\n"));
+
+        // 4. Mid-run control failure: stops running game and restores env-<title_id>.txt
+        //    (tested both when env existed and when env was originally absent).
+        for initial_env in [Some("KEEP_ME=true\n".to_string()), None] {
+            let fail_runner = Arc::new(StatefulSmokeAdb {
+                env_file: std::sync::Mutex::new(initial_env.clone()),
+                staged_bytes: std::sync::Mutex::new(None),
+                play_env_snapshots: std::sync::Mutex::new(Vec::new()),
+                calls: std::sync::Mutex::new(Vec::new()),
+                fail_on_stats: true,
+                log_text: String::new(),
+            });
+            let mut fail_reg = LabRegistry::new();
+            fail_reg.register(Box::new(
+                AndroidAdbBackend::with_runner(
+                    Some(PathBuf::from("adb")),
+                    Arc::clone(&fail_runner) as Arc<dyn CommandRunner>,
+                )
+                .with_no_sleep(),
+            ));
+            let err = fail_reg
+                .run_smoke(
+                    test_target,
+                    &SmokeOptions {
+                        title_id: "0100000000ABC000".to_string(),
+                        aspects: vec!["20:9".to_string()],
+                        seconds: 5,
+                        out_dir: None,
+                        dry_run: false,
+                    },
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("control stats failed"), "got: {err}");
+            assert_eq!(*fail_runner.env_file.lock().unwrap(), initial_env);
+            assert!(fail_runner
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(a, _)| a.join(" ").contains("-e do stop -e confirm true")));
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn desktop_run_smoke_dry_run_and_live_with_isolated_sandbox() {
+        let dir = std::env::temp_dir().join(format!("mistel-lab-desktop-smoke-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sandbox = dir.join("sandbox");
+        let orig_save = sandbox.join("saves").join("0100000000ABC000");
+        std::fs::create_dir_all(&orig_save).unwrap();
+        std::fs::write(orig_save.join("slot0.sav"), b"PLAYER_ORIG_SAVE").unwrap();
+        let exe = dir.join("pc-runtime-test.bin");
+        std::fs::write(&exe, b"synthetic runtime").unwrap();
+
+        let runner = Arc::new(FakeRunner::new(vec![(
+            vec!["--smoke"],
+            CommandOutput {
+                ok: true,
+                stdout: b"[vk] ctl: stats: 60.0 fps\n[vk] ctl: stats: 57.0 fps\n".to_vec(),
+                stderr: String::new(),
+            },
+        )]));
+
+        let mut reg = LabRegistry::new();
+        reg.register(Box::new(DesktopLocalBackend::with_runner(
+            vec![DesktopTargetSpec {
+                id: "pc-test".to_string(),
+                label: "PC Test".to_string(),
+                executable: exe,
+                save_sandbox_dir: sandbox.clone(),
+                arch: "x86_64".to_string(),
+                test_only: true,
+            }],
+            Arc::clone(&runner) as Arc<dyn CommandRunner>,
+        )));
+
+        let dry = reg
+            .run_smoke(
+                "desktop-local:pc-test",
+                &SmokeOptions {
+                    title_id: "0100000000ABC000".to_string(),
+                    aspects: vec!["16:9".to_string(), "20:9".to_string()],
+                    seconds: 200,
+                    out_dir: None,
+                    dry_run: true,
+                },
+            )
+            .unwrap();
+        assert!(dry.ok && dry.dry_run && dry.save_isolated && dry.env_restored);
+        assert_eq!(dry.runs[0].duration_secs, MAX_SMOKE_SECONDS);
+        assert!(!dry.warnings.is_empty());
+        assert!(dry.planned_commands[1].contains("DM_VK_PICTURE_ASPECT=20:9"));
+        assert!(runner.calls.lock().unwrap().is_empty());
+
+        let live = reg
+            .run_smoke(
+                "desktop-local:pc-test",
+                &SmokeOptions {
+                    title_id: "0100000000abc000".to_string(),
+                    aspects: vec!["20:9".to_string()],
+                    seconds: 5,
+                    out_dir: None,
+                    dry_run: false,
+                },
+            )
+            .unwrap();
+        assert!(live.ok && !live.dry_run && live.save_isolated && live.env_restored);
+        assert_eq!(live.runs[0].fps_avg, Some(58.5));
+        assert_eq!(live.runs[0].fps_p1, Some(57.0));
+        assert_eq!(
+            std::fs::read(sandbox.join("saves-mistel").join("0100000000ABC000").join("slot0.sav")).unwrap(),
+            b"PLAYER_ORIG_SAVE"
+        );
+        assert_eq!(std::fs::read(orig_save.join("slot0.sav")).unwrap(), b"PLAYER_ORIG_SAVE");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
