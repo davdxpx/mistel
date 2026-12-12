@@ -16,7 +16,8 @@ use mistel_core::display_plan::DisplayPlanReport;
 use mistel_core::dump::DumpReport;
 use mistel_core::kit_export::KitExportReport;
 use mistel_core::kit_verify::{KitDiffReport, KitVerifyReport};
-use mistel_core::lab::{LabDiscoveryReport, LabPullReport, LabPushReport};
+use mistel_core::lab::{LabDiscoveryReport, LabPullReport, LabPushReport, SmokeReport};
+use mistel_core::project::ProjectInitReport;
 use mistel_core::targets::{TargetInfo, UniversalExportReport, UniversalVerifyReport};
 use serde_json::{json, Value};
 
@@ -24,6 +25,7 @@ const USAGE: &str = "\
 mistel-cli: command-line and local MCP server for Mistel
 
 Usage:
+  mistel-cli init <dump-dir> -o <project-dir> [--name <name>] [--targets peanuts,mnmf] [--force] [--json]
   mistel-cli targets list [--json]
   mistel-cli export --target <peanuts|mnmf> <project-dir> -o <out> [--dry-run] [--json]
   mistel-cli export peanuts <project-dir> -o <out.pnk> [--dry-run] [--json]
@@ -34,6 +36,7 @@ Usage:
   mistel-cli lab targets [--json]
   mistel-cli lab push <artifact> --target <id> [--dry-run] [--json]
   mistel-cli lab pull-seeds --target <id> --title <title_id> --out <dir> [--dry-run] [--json]
+  mistel-cli lab smoke --target <id> --title <title_id> [--aspect 16:9,20:9] [--seconds 20] [--out <dir>] [--dry-run] [--json]
   mistel-cli check <file.mncf> [--json]
   mistel-cli display plan <screen.toml> --aspect <ratio> [--mode handheld|docked] [--insets l,t,r,b] [--panes <panes.json>] [--blyt <file.bflyt|file.szs!layout.bflyt>] [--json]
   mistel-cli content list <file> [--inner <member>] [--json]
@@ -154,6 +157,54 @@ fn print_lab_pull_text(report: &LabPullReport) {
         );
     }
     println!("note: {}", report.note);
+}
+
+fn print_project_init_text(report: &ProjectInitReport) {
+    println!("ok: {}", report.ok);
+    println!("project_dir: {}", report.project_dir.display());
+    println!("manifest: {}", report.manifest_path.display());
+    println!("title_id: {}", report.title_id);
+    println!("targets: {}", report.targets.join(", "));
+    if !report.builds.is_empty() {
+        println!("builds: {}", report.builds.join(", "));
+    }
+    for f in &report.created_files {
+        println!("  created {f}");
+    }
+    for w in &report.warnings {
+        println!("warning: {w}");
+    }
+}
+
+fn print_smoke_text(report: &SmokeReport) {
+    println!("ok: {}", report.ok);
+    println!(
+        "target: {} (title_id={}, dry_run={}, save_isolated={}, env_restored={})",
+        report.target_id,
+        report.title_id,
+        report.dry_run,
+        report.save_isolated,
+        report.env_restored
+    );
+    for r in &report.runs {
+        println!(
+            "  aspect {}: started={}, stopped={}, duration={}s, fps_avg={:?}, fps_p1={:?}, missing_shaders={}, errors={}",
+            r.aspect,
+            r.started,
+            r.stopped,
+            r.duration_secs,
+            r.fps_avg,
+            r.fps_p1,
+            r.missing_shaders.len(),
+            r.error_lines.len()
+        );
+        if let Some(png) = &r.screenshot_path {
+            println!("    screenshot: {}", png.display());
+        }
+    }
+    for w in &report.warnings {
+        println!("warning: {w}");
+    }
 }
 
 fn print_kit_text(report: &KitVerifyReport) {
@@ -470,6 +521,89 @@ fn run(args: &[String]) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        ["init", rest @ ..] => {
+            let mut dump_dir: Option<&str> = None;
+            let mut output_dir: Option<&str> = None;
+            let mut name: Option<&str> = None;
+            let mut targets: Vec<String> = Vec::new();
+            let mut force = false;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--force" {
+                    force = true;
+                    i += 1;
+                } else if arg == "-o" || arg == "--output" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli init: {arg} requires <project-dir>");
+                        return ExitCode::from(2);
+                    }
+                    output_dir = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--name" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli init: --name requires <name>");
+                        return ExitCode::from(2);
+                    }
+                    name = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--targets" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli init: --targets requires <peanuts,mnmf>");
+                        return ExitCode::from(2);
+                    }
+                    for part in rest[i + 1].split(',') {
+                        let t = part.trim();
+                        if !t.is_empty() {
+                            targets.push(t.to_string());
+                        }
+                    }
+                    i += 2;
+                } else if arg.starts_with('-') || dump_dir.is_some() {
+                    eprintln!("mistel-cli init: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    dump_dir = Some(arg);
+                    i += 1;
+                }
+            }
+            let Some(dump_dir) = dump_dir else {
+                eprintln!("mistel-cli init: missing <dump-dir>");
+                return ExitCode::from(2);
+            };
+            let Some(output_dir) = output_dir else {
+                eprintln!("mistel-cli init: missing -o <project-dir>");
+                return ExitCode::from(2);
+            };
+            let mut params = serde_json::Map::new();
+            params.insert("dump_dir".to_string(), json!(dump_dir));
+            params.insert("output_dir".to_string(), json!(output_dir));
+            if let Some(n) = name {
+                params.insert("name".to_string(), json!(n));
+            }
+            if !targets.is_empty() {
+                params.insert("targets".to_string(), json!(targets));
+            }
+            params.insert("force".to_string(), json!(force));
+            match call_tool(&ctx, "project.init", Value::Object(params)) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<ProjectInitReport>(val) {
+                        print_project_init_text(&rep);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli init: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         ["dump", "inspect", rest @ ..] => {
             let mut dir: Option<&str> = None;
             let mut as_json = false;
@@ -660,6 +794,110 @@ fn run(args: &[String]) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("mistel-cli lab pull-seeds: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["lab", "smoke", rest @ ..] => {
+            let mut target: Option<&str> = None;
+            let mut title_id: Option<&str> = None;
+            let mut aspects: Vec<String> = Vec::new();
+            let mut seconds: Option<u32> = None;
+            let mut out_dir: Option<&str> = None;
+            let mut dry_run = false;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--dry-run" {
+                    dry_run = true;
+                    i += 1;
+                } else if arg == "--target" || arg == "-t" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli lab smoke: {arg} requires <id>");
+                        return ExitCode::from(2);
+                    }
+                    target = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--title" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli lab smoke: --title requires <title_id>");
+                        return ExitCode::from(2);
+                    }
+                    title_id = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--aspect" || arg == "--aspects" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli lab smoke: {arg} requires <ratio[,ratio...]>");
+                        return ExitCode::from(2);
+                    }
+                    for part in rest[i + 1].split(',') {
+                        let a = part.trim();
+                        if !a.is_empty() {
+                            aspects.push(a.to_string());
+                        }
+                    }
+                    i += 2;
+                } else if arg == "--seconds" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli lab smoke: --seconds requires <n>");
+                        return ExitCode::from(2);
+                    }
+                    match rest[i + 1].parse::<u32>() {
+                        Ok(s) if s >= 1 => seconds = Some(s),
+                        _ => {
+                            eprintln!("mistel-cli lab smoke: --seconds must be a positive integer");
+                            return ExitCode::from(2);
+                        }
+                    }
+                    i += 2;
+                } else if arg == "--out" || arg == "-o" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli lab smoke: {arg} requires <dir>");
+                        return ExitCode::from(2);
+                    }
+                    out_dir = Some(rest[i + 1]);
+                    i += 2;
+                } else {
+                    eprintln!("mistel-cli lab smoke: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                }
+            }
+            let Some(target) = target else {
+                eprintln!("mistel-cli lab smoke: missing --target <id>");
+                return ExitCode::from(2);
+            };
+            let Some(title_id) = title_id else {
+                eprintln!("mistel-cli lab smoke: missing --title <title_id>");
+                return ExitCode::from(2);
+            };
+            let mut params = serde_json::Map::new();
+            params.insert("target_id".to_string(), json!(target));
+            params.insert("title_id".to_string(), json!(title_id));
+            if !aspects.is_empty() {
+                params.insert("aspects".to_string(), json!(aspects));
+            }
+            if let Some(s) = seconds {
+                params.insert("seconds".to_string(), json!(s));
+            }
+            if let Some(out) = out_dir {
+                params.insert("out_dir".to_string(), json!(out));
+            }
+            params.insert("dry_run".to_string(), json!(dry_run));
+            match call_tool(&ctx, "lab.run_smoke", Value::Object(params)) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<SmokeReport>(val) {
+                        print_smoke_text(&rep);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli lab smoke: {e}");
                     ExitCode::from(1)
                 }
             }
