@@ -120,6 +120,42 @@ public final class PnkResolveDiffDigestTest {
         Check.isTrue(foundProfileMod, "profile should be reported as MODIFIED");
     }
 
+    public static void testDisplayCodePartDecidesItsImpact() throws Exception {
+        String a = repeat('a', 64);
+        String b = repeat('b', 64);
+        String c = repeat('c', 64);
+        String e = repeat('e', 64);
+        ModuleDigest uiOnlyOld = new ModuleDigest(a, UpdateImpact.CONTENT, c);
+        ModuleDigest uiOnlyNew = new ModuleDigest(b, UpdateImpact.CONTENT, c);
+        Check.equal(UpdateImpact.CONTENT, UpdateDiff.modifiedImpact(uiOnlyOld, uiOnlyNew));
+        Check.equal(UpdateImpact.CODE, UpdateDiff.modifiedImpact(uiOnlyOld, new ModuleDigest(b, UpdateImpact.CONTENT, e)));
+        Check.equal(UpdateImpact.CODE, UpdateDiff.modifiedImpact(new ModuleDigest(a, UpdateImpact.CONTENT), uiOnlyNew));
+        Check.equal(UpdateImpact.CONTENT,
+                UpdateDiff.modifiedImpact(new ModuleDigest(a, UpdateImpact.CONTENT), new ModuleDigest(b, UpdateImpact.CONTENT)));
+
+        Map<String, byte[]> base = PnkFixtures.samplePayloadFiles(false);
+        String toml = PnkFixtures.buildFullKitToml(false, true, PnkFixtures.computeModulesToml(base));
+        String line = null;
+        for (String l : toml.split("\n")) {
+            if (l.startsWith("display")) {
+                line = l;
+            }
+        }
+        Check.isTrue(line != null, "fixture has a display module");
+        String good = toml.replace(line, line.replace(" }", ", code_sha256 = \"" + repeat('d', 64) + "\" }"));
+        Check.equal(repeat('d', 64), KitManifest.parse(PnkFixtures.utf8(good)).modules().get("display").codeSha256());
+        final String bad = toml.replace(line, line.replace(" }", ", code_sha256 = \"XYZ\" }"));
+        Check.pnkError("schema:modules.code_sha256", () -> KitManifest.parse(PnkFixtures.utf8(bad)));
+    }
+
+    private static String repeat(char ch, int n) {
+        StringBuilder sb = new StringBuilder(n);
+        for (int i = 0; i < n; i++) {
+            sb.append(ch);
+        }
+        return sb.toString();
+    }
+
     public static void testCanonicalModuleDigestMatchesRustByteForByte() {
         Map<String, byte[]> files = new LinkedHashMap<>();
         files.put("profile/game.tsv", PnkFixtures.utf8("key\tval\nheap_mb\t1024\n"));

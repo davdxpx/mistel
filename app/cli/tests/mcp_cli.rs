@@ -277,6 +277,16 @@ fn create_universal_project(project: &Path, version: &str) {
           target = \"romfs:UI/Common.msbt\"\n\
           expect_format = \"msbt\"\n",
     );
+    // The mod part of this two-target project: the .mnmf takes it, the .pnk leaves it out.
+    write_file(
+        &project.join("content/mod_label.toml"),
+        b"format = \"mistel-content-patch/1\"\nlayer = \"mod\"\n\n\
+          [[patch]]\n\
+          id = \"mod-label\"\n\
+          kind = \"msbt\"\n\
+          target = \"romfs:UI/Common.msbt\"\n\
+          expect_format = \"msbt\"\n",
+    );
 }
 
 fn create_tampered_mnmf(src_mnmf: &Path) -> Vec<u8> {
@@ -285,7 +295,7 @@ fn create_tampered_mnmf(src_mnmf: &Path) -> Vec<u8> {
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for e in &arch.entries {
         let mut data = arch.read(e, 1024 * 1024).unwrap();
-        if e.name == "content/online.toml" {
+        if e.name == "content/mod_label.toml" {
             data.extend_from_slice(b"\n# tampered\n");
         }
         entries.push((e.name.clone(), data));

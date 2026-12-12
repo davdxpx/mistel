@@ -285,16 +285,21 @@ fn write_pnk_zip(
     write_deterministic_zip(&ordered, MAX_ARCHIVE_BYTES)
 }
 
-/// A build kit carries kit recipes only: kit_content and display. A mod recipe (or a recipe that mixes one in) is the
-/// Mod editor's and would otherwise ship inside the kit and apply as kit content on every device.
-fn ensure_kit_recipe(rel: &str, bytes: &[u8]) -> Result<()> {
-    if recipe_layers(rel, bytes)?.contains(&PatchLayer::Mod) {
-        return Err(Error::coded(
-            "kit.mod_layer",
-            format!("{rel}: layer mod is not allowed in a .pnk; mod recipes belong in a .mnmf"),
-        ));
+/// Where a content recipe goes for a `.pnk`: kit recipes (kit_content, display) are packed; a mod recipe is left out
+/// when the project also exports a `.mnmf` (that target takes it) and refused otherwise, so a mod never ships inside a
+/// kit and applies as kit content on every device. A recipe that mixes mod and kit layers is always refused.
+fn kit_recipe_route(rel: &str, bytes: &[u8], routes_mods: bool) -> Result<bool> {
+    let layers = recipe_layers(rel, bytes)?;
+    if !layers.contains(&PatchLayer::Mod) {
+        return Ok(true);
     }
-    Ok(())
+    if routes_mods && layers.len() == 1 {
+        return Ok(false);
+    }
+    Err(Error::coded(
+        "kit.mod_layer",
+        format!("{rel}: layer mod is not allowed in a .pnk; mod recipes belong in a .mnmf"),
+    ))
 }
 
 fn build_peanuts_kit_bytes_inner(
@@ -312,8 +317,11 @@ fn build_peanuts_kit_bytes_inner(
     for (rel, data) in &tree.files {
         let module = module_for_path(rel)
             .ok_or_else(|| Error::Value(format!("file {rel:?} does not belong to a recognized .pnk module")))?;
-        if rel.starts_with("content/") && rel.ends_with(".toml") {
-            ensure_kit_recipe(rel, data)?;
+        if rel.starts_with("content/")
+            && rel.ends_with(".toml")
+            && !kit_recipe_route(rel, data, tree.project.mnmf.is_some())?
+        {
+            continue;
         }
         module_entries.entry(module.to_string()).or_default().push((rel.as_str(), data.as_slice()));
         if rel == "compat.toml" {
