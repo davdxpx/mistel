@@ -176,6 +176,7 @@ pub fn plan_display(
         op_mode,
         parsed_insets,
         panes_json_path,
+        None,
     )
 }
 
