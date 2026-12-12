@@ -14,6 +14,7 @@
     port: { title: 'Port', sub: 'Move cheats to a new game version' },
     release: { title: 'Release and sign', sub: 'Sign a new version of a cheat file' },
     test: { title: 'Test on a device', sub: 'Push cheats to a test build and watch them run' },
+    studio: { title: 'Studio', sub: 'Verify artifacts, export universal projects, merge content recipes, and plan screen layouts' },
     muninn: { title: 'Muninn', sub: 'Find a value in the running game, then make a cheat from it' },
     settings: { title: 'Settings' },
     gallery: { title: 'Components' },

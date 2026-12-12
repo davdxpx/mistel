@@ -9,6 +9,7 @@ pub mod library;
 pub mod port;
 pub mod release;
 pub mod settings;
+pub mod studio;
 pub mod update;
 
 use std::path::PathBuf;
@@ -830,7 +831,15 @@ pub fn run() {
             port::port_stop,
             port::port_forget,
             port::port_target,
-            port::port_write
+            port::port_write,
+            studio::studio_targets,
+            studio::studio_verify,
+            studio::studio_export,
+            studio::studio_diff,
+            studio::studio_content_list,
+            studio::studio_content_preview,
+            studio::studio_content_apply,
+            studio::studio_display_plan
         ])
         .build(tauri::generate_context!())
         .expect("the Mistel window could not start")

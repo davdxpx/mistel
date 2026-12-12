@@ -9,6 +9,7 @@ export type ScreenId =
   | 'port'
   | 'release'
   | 'test'
+  | 'studio'
   | 'muninn'
   | 'settings'
   | 'gallery';
@@ -31,6 +32,7 @@ export const SCREENS: Screen[] = [
   { id: 'port', label: 'Port', icon: 'port', group: 'Make cheats' },
   { id: 'release', label: 'Release and sign', icon: 'rel', group: 'Make cheats' },
   { id: 'test', label: 'Test on a device', icon: 'test', group: 'Make cheats' },
+  { id: 'studio', label: 'Studio', icon: 'grid', group: 'Make cheats' },
   { id: 'muninn', label: 'Muninn', icon: 'find', group: 'Find' },
   { id: 'gallery', label: 'Components', icon: 'grid', dev: true },
   { id: 'settings', label: 'Settings', icon: 'set' },
