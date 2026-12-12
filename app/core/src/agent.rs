@@ -313,7 +313,11 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "targets": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional target adapter sections to include (defaults to [\"peanuts\", \"mnmf\"])."
+                        "description": "Optional kit target sections to include (defaults to [\"peanuts\"]; mods are made in their own project)."
+                    },
+                    "version": {
+                        "type": "string",
+                        "description": "Game version label of the dump, for example \"1.0.2\" (defaults to \"1.0.0\"; the Build ID is always read from the dump)."
                     },
                     "force": {
                         "type": "boolean",
@@ -704,11 +708,12 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
             let output_dir = required_string(&args, "output_dir")?;
             let name = optional_string(&args, "name")?.map(str::to_string);
             let targets = optional_string_list(&args, "targets")?;
+            let version = optional_string(&args, "version")?.map(str::to_string);
             let force = optional_bool(&args, "force", false)?;
             let report = project::init_from_dump(
                 Path::new(dump_dir),
                 Path::new(output_dir),
-                &ProjectInitOptions { name, targets, version: None, force },
+                &ProjectInitOptions { name, targets, version, force },
             )
             .map_err(|e| ToolError::Execution(e.to_string()))?;
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))

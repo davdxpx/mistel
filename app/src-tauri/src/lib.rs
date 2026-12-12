@@ -494,7 +494,7 @@ fn app_folders(app: AppHandle) -> CoreResult<AppFolders> {
     })
 }
 
-fn data_dir(app: &AppHandle) -> CoreResult<PathBuf> {
+pub(crate) fn data_dir(app: &AppHandle) -> CoreResult<PathBuf> {
     app.path()
         .app_data_dir()
         .map_err(|e| Error::Io(e.to_string()))
@@ -850,7 +850,11 @@ pub fn run() {
             studio::studio_lab_validate_target,
             studio::studio_lab_push,
             studio::studio_lab_pull_seeds,
-            studio::studio_lab_smoke
+            studio::studio_lab_smoke,
+            studio::studio_dump_link_set,
+            studio::studio_dump_link_clear,
+            studio::studio_read_image,
+            studio::studio_compat_add_report
         ])
         .build(tauri::generate_context!())
         .expect("the Mistel window could not start")

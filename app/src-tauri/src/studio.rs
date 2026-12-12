@@ -4,6 +4,7 @@
 //!
 //! Every command runs blocking `mistel_core` work off the window's main thread.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use mistel_core::content_patch::{
@@ -15,6 +16,7 @@ use mistel_core::display_plan::{
     plan_display_from_files, DisplayPlanReport, OperationMode, SafeInsets,
 };
 use mistel_core::dump::{inspect_dump, DumpReport};
+use mistel_core::dump_link::{check_dump_link, DumpLink, DumpLinkState};
 use mistel_core::keystore::Keys;
 use mistel_core::kit_verify::{diff_kits, load_trust_list_file, KitDiffReport};
 use mistel_core::lab::{
@@ -22,7 +24,8 @@ use mistel_core::lab::{
     TargetValidation,
 };
 use mistel_core::project::{
-    init_from_dump, validate_project_tree, ProjectInitOptions, ProjectInitReport,
+    append_device_report, init_from_dump, load_project, validate_project_tree, DeviceReportDraft,
+    ProjectInitOptions, ProjectInitReport,
 };
 use mistel_core::targets::{
     peanuts::PeanutsTarget, TargetInfo, TargetRegistry, UniversalExportReport,
@@ -38,7 +41,7 @@ use zeroize::Zeroizing;
 use crate::{blocking_core, config_dir, settings};
 
 /// Summary of an opened Kit Studio project used to share context across Studio steps.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StudioProjectInfo {
     pub project_dir: String,
@@ -55,6 +58,8 @@ pub struct StudioProjectInfo {
     pub display_config_path: Option<String>,
     pub seeds_dir: String,
     pub content_recipes: Vec<String>,
+    /// The project's dump on this computer, checked on open (never stored in the project).
+    pub dump: DumpLink,
 }
 
 /// ADB availability reported to the Studio UI (`found`, resolved path, managed vs system, searched paths).
@@ -142,7 +147,126 @@ fn merge_options(features: Option<Vec<String>>, locale: Option<String>) -> Merge
 }
 
 pub fn inspect_dump_dir(dump_dir: &Path) -> CoreResult<DumpReport> {
-    inspect_dump(dump_dir)
+    let report = inspect_dump(dump_dir)?;
+    if !report.exefs_present && !report.romfs.present {
+        return Err(Error::coded(
+            "dump.no_exefs",
+            format!(
+                "dump inspect: neither exefs/ nor romfs/ under {}",
+                dump_dir.display()
+            ),
+        ));
+    }
+    Ok(report)
+}
+
+/// The file in Mistel's config folder that keeps each kit project's dump folder on this computer.
+const KIT_DUMPS_FILE: &str = "kit-dumps.json";
+
+/// Dump folders per project id, as this computer knows them. A missing or unreadable file is no links at all.
+pub fn read_dump_links(config_dir: &Path) -> BTreeMap<String, String> {
+    std::fs::read(config_dir.join(KIT_DUMPS_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Sets (or with `None` removes) the dump folder of one project id.
+pub fn write_dump_link(
+    config_dir: &Path,
+    project_id: &str,
+    dump_dir: Option<&Path>,
+) -> CoreResult<()> {
+    let mut links = read_dump_links(config_dir);
+    match dump_dir {
+        Some(d) => {
+            links.insert(project_id.to_string(), d.display().to_string());
+        }
+        None => {
+            links.remove(project_id);
+        }
+    }
+    std::fs::create_dir_all(config_dir)
+        .map_err(|e| mistel_core::error::io_error(config_dir, &e))?;
+    let bytes = serde_json::to_vec_pretty(&links).map_err(|e| Error::Value(e.to_string()))?;
+    mistel_core::error::write_atomic(&config_dir.join(KIT_DUMPS_FILE), &bytes)
+}
+
+/// Opens a project and checks its dump link from this computer's settings.
+pub fn open_project_with_links(
+    project_dir: &Path,
+    config_dir: &Path,
+) -> CoreResult<StudioProjectInfo> {
+    let id = load_project(project_dir)?.id;
+    let links = read_dump_links(config_dir);
+    let dump = links.get(&id).map(PathBuf::from);
+    open_studio_project_with_dump(project_dir, dump.as_deref())
+}
+
+/// Checks a dump folder against the project and remembers it. The link is kept when the folder holds this game
+/// (also in a version the kit does not list yet, which the app then shows as a problem to resolve); another game
+/// or an unreadable folder is refused and nothing is stored.
+pub fn link_project_dump(
+    project_dir: &Path,
+    dump_dir: &Path,
+    config_dir: &Path,
+) -> CoreResult<StudioProjectInfo> {
+    let project = load_project(project_dir)?;
+    inspect_dump_dir(dump_dir)?;
+    let link = check_dump_link(&project, Some(dump_dir));
+    match link.state {
+        DumpLinkState::OtherTitle => {
+            return Err(Error::coded(
+                "dump.other_title",
+                format!(
+                    "dump Title ID {} is not the kit's {}",
+                    link.title_id.as_deref().unwrap_or("(none)"),
+                    project.title_id
+                ),
+            ))
+        }
+        DumpLinkState::Missing => {
+            return Err(Error::coded(
+                "dump.missing",
+                format!("dump link: {} cannot be read", dump_dir.display()),
+            ))
+        }
+        _ => {}
+    }
+    write_dump_link(config_dir, &project.id, Some(dump_dir))?;
+    open_studio_project_with_dump(project_dir, Some(dump_dir))
+}
+
+/// Reads a screenshot for the window as a data URL. Only image files Mistel writes are read, up to 16 MiB.
+pub fn read_image_data_url(path: &Path) -> CoreResult<String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => {
+            return Err(Error::Value(format!(
+                "{} is not a png, jpeg or webp image",
+                path.display()
+            )))
+        }
+    };
+    let meta = std::fs::metadata(path).map_err(|e| mistel_core::error::io_error(path, &e))?;
+    if meta.len() > 16 * 1024 * 1024 {
+        return Err(Error::Value(format!(
+            "{} is larger than 16 MiB",
+            path.display()
+        )));
+    }
+    let bytes = mistel_core::error::read(path)?;
+    Ok(format!(
+        "data:{mime};base64,{}",
+        mncf::base64::encode(&bytes)
+    ))
 }
 
 pub fn init_project_from_dump(
@@ -166,8 +290,16 @@ pub fn init_project_from_dump(
     init_from_dump(dump_dir, project_dir, &opts)
 }
 
-/// Validates and loads an existing Mistel kit project folder into a shared Studio context.
+/// Validates and loads an existing Mistel kit project folder into a shared Studio context, without a dump.
 pub fn open_studio_project(project_dir: &Path) -> CoreResult<StudioProjectInfo> {
+    open_studio_project_with_dump(project_dir, None)
+}
+
+/// Validates and loads a kit project and checks the given dump folder against it.
+pub fn open_studio_project_with_dump(
+    project_dir: &Path,
+    dump_dir: Option<&Path>,
+) -> CoreResult<StudioProjectInfo> {
     let tree = validate_project_tree(project_dir)?;
     let proj = &tree.project;
     let manifest_path = if project_dir.join("mistel.toml").is_file() {
@@ -204,6 +336,7 @@ pub fn open_studio_project(project_dir: &Path) -> CoreResult<StudioProjectInfo> 
         display_config_path,
         seeds_dir: project_dir.join("seeds").display().to_string(),
         content_recipes,
+        dump: check_dump_link(proj, dump_dir),
     })
 }
 
@@ -224,9 +357,20 @@ pub fn export_signed_project(
     }
     let clean_kid = key_id.trim();
     if clean_kid.is_empty() {
-        return Err(Error::Value(
-            "choose a signing key before exporting a signed .pnk".into(),
+        return Err(Error::coded(
+            "sign.no_key",
+            "choose a signing key before exporting a signed .pnk",
         ));
+    }
+    if dry_run {
+        // A check never opens the private key: it builds and verifies the kit unsigned and says what signing adds.
+        let mut report = export_project("peanuts", project_dir, output_path, true)?;
+        report.details["signingPreview"] = serde_json::json!({
+            "keyId": clean_kid,
+            "adds": ["kit.sig as the second entry, stored", "signers = [...] in kit.toml"],
+            "keychainOpened": false,
+        });
+        return Ok(report);
     }
     let effective_output = if dry_run && output_path.as_os_str().is_empty() {
         PathBuf::from("dry-run.pnk")
@@ -238,7 +382,10 @@ pub fn export_signed_project(
         output_path.to_path_buf()
     };
 
-    let key_chain = keys.signing_keys(clean_kid)?;
+    let key_chain = keys.signing_keys(clean_kid).map_err(|e| match e {
+        Error::Keychain(m) => Error::coded("sign.key_locked", m),
+        other => other,
+    })?;
     let raw_seeds: Zeroizing<Vec<[u8; 32]>> =
         Zeroizing::new(key_chain.into_iter().map(|(_, seed)| *seed).collect());
     PeanutsTarget::export_signed(project_dir, &effective_output, dry_run, &raw_seeds, trust)
@@ -493,8 +640,12 @@ pub async fn studio_export_signed(
 }
 
 #[tauri::command]
-pub async fn studio_project_open(project_dir: PathBuf) -> CoreResult<StudioProjectInfo> {
-    blocking_core(move || open_studio_project(&project_dir)).await
+pub async fn studio_project_open(
+    app: AppHandle,
+    project_dir: PathBuf,
+) -> CoreResult<StudioProjectInfo> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || open_project_with_links(&project_dir, &dir)).await
 }
 
 #[tauri::command]
@@ -575,6 +726,7 @@ pub async fn studio_dump_inspect(dump_dir: PathBuf) -> CoreResult<DumpReport> {
 
 #[tauri::command]
 pub async fn studio_init_project(
+    app: AppHandle,
     dump_dir: PathBuf,
     project_dir: PathBuf,
     name: Option<String>,
@@ -583,8 +735,14 @@ pub async fn studio_init_project(
     force: bool,
 ) -> CoreResult<ProjectInitReport> {
     let targets = targets.unwrap_or_default();
+    let dir = config_dir(&app)?;
     blocking_core(move || {
-        init_project_from_dump(&dump_dir, &project_dir, name, targets, version, force)
+        let report =
+            init_project_from_dump(&dump_dir, &project_dir, name, targets, version, force)?;
+        // The new project remembers its dump on this computer, outside the project.
+        let id = load_project(&report.project_dir)?.id;
+        write_dump_link(&dir, &id, Some(&dump_dir))?;
+        Ok(report)
     })
     .await
 }
@@ -681,17 +839,77 @@ pub async fn studio_lab_smoke(
 ) -> CoreResult<SmokeReport> {
     let mdir = crate::managed_dir(&app);
     let adb = clean_opt_path(adb);
+    // A live run without a chosen folder keeps its screenshots in its own folder, so runs stay comparable.
+    let out_dir = match clean_opt_path(out_dir) {
+        Some(d) => Some(d),
+        None if !dry_run => Some(smoke_run_dir(&crate::data_dir(&app)?, &title_id)),
+        None => None,
+    };
     let opts = SmokeOptions {
         title_id,
         aspects,
         seconds: seconds.unwrap_or(0),
-        out_dir: clean_opt_path(out_dir),
+        out_dir,
         dry_run,
     };
     blocking_core(move || {
         run_lab_smoke_with_adb(adb.as_deref(), mdir.as_deref(), &target_id, &opts)
     })
     .await
+}
+
+/// A new folder for one smoke run: `<data>/smoke/<TITLE>/run-<unix seconds>`.
+pub fn smoke_run_dir(data_dir: &Path, title_id: &str) -> PathBuf {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let title: String = title_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    data_dir
+        .join("smoke")
+        .join(title)
+        .join(format!("run-{secs}"))
+}
+
+#[tauri::command]
+pub async fn studio_dump_link_set(
+    app: AppHandle,
+    project_dir: PathBuf,
+    dump_dir: PathBuf,
+) -> CoreResult<StudioProjectInfo> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || link_project_dump(&project_dir, &dump_dir, &dir)).await
+}
+
+#[tauri::command]
+pub async fn studio_dump_link_clear(
+    app: AppHandle,
+    project_dir: PathBuf,
+) -> CoreResult<StudioProjectInfo> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || {
+        let id = load_project(&project_dir)?.id;
+        write_dump_link(&dir, &id, None)?;
+        open_studio_project_with_dump(&project_dir, None)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn studio_read_image(path: PathBuf) -> CoreResult<String> {
+    blocking_core(move || read_image_data_url(&path)).await
+}
+
+#[tauri::command]
+pub async fn studio_compat_add_report(
+    project_dir: PathBuf,
+    report: DeviceReportDraft,
+) -> CoreResult<String> {
+    blocking_core(move || append_device_report(&project_dir, &report)).await
 }
 
 #[cfg(test)]
@@ -1173,6 +1391,90 @@ expect_format = "json"
         let out_pnk = root.join("demo.pnk");
         let exp = export_project("peanuts", &project_dir, &out_pnk, false).unwrap();
         assert!(exp.ok && exp.written);
+
+        // The dump link lives in the config folder, never in the project, and is checked on open.
+        let config = root.join("config");
+        assert_eq!(
+            open_project_with_links(&project_dir, &config)
+                .unwrap()
+                .dump
+                .state,
+            DumpLinkState::Unlinked
+        );
+        let linked = link_project_dump(&project_dir, &dump_dir, &config).unwrap();
+        assert_eq!(linked.dump.state, DumpLinkState::Linked);
+        assert_eq!(linked.dump.matched_version.as_deref(), Some("1.0.2"));
+        let manifest = std::fs::read_to_string(project_dir.join("mistel.toml")).unwrap();
+        assert!(!manifest.contains(&root.display().to_string()));
+        assert!(!manifest.contains("dump_dir") && !manifest.contains("[dump"));
+        let reopened = open_project_with_links(&project_dir, &config).unwrap();
+        assert_eq!(reopened.dump.state, DumpLinkState::Linked);
+
+        // The dump moves: the project still opens and says so.
+        let moved = root.join("moved").join("0100000000ABC000");
+        std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        std::fs::rename(&dump_dir, &moved).unwrap();
+        let gone = open_project_with_links(&project_dir, &config).unwrap();
+        assert_eq!(gone.dump.state, DumpLinkState::Missing);
+        assert_eq!(gone.dump.problem.as_ref().unwrap().code, "dump.missing");
+
+        // A folder without exefs/ or romfs/ is refused with its code and nothing is stored.
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let err = link_project_dump(&project_dir, &empty, &config).unwrap_err();
+        assert_eq!(err.code(), Some("dump.no_exefs"));
+        assert_eq!(
+            open_project_with_links(&project_dir, &config)
+                .unwrap()
+                .dump
+                .state,
+            DumpLinkState::Missing
+        );
+        let relinked = link_project_dump(&project_dir, &moved, &config).unwrap();
+        assert_eq!(relinked.dump.state, DumpLinkState::Linked);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn signing_check_never_opens_the_key_and_images_read_as_data_urls() {
+        let root = temp_dir("sign-check");
+        let project = root.join("proj");
+        create_universal_project(&project);
+        // An empty in-memory keychain: a real signing attempt fails, a check must not even ask.
+        let keys = Keys::new(
+            &root.join("keys"),
+            Box::new(mistel_core::keystore::MemoryStore::default()),
+        );
+        let check = export_signed_project(
+            "peanuts",
+            &project,
+            Path::new(""),
+            true,
+            &keys,
+            "0011223344556677",
+            None,
+        )
+        .unwrap();
+        assert!(!check.signed && !check.written);
+        assert_eq!(
+            check.details["signingPreview"]["keychainOpened"],
+            serde_json::json!(false)
+        );
+        let none =
+            export_signed_project("peanuts", &project, Path::new(""), true, &keys, " ", None)
+                .unwrap_err();
+        assert_eq!(none.code(), Some("sign.no_key"));
+
+        let png = root.join("shot.png");
+        write_file(&png, b"\x89PNG\r\n\x1a\nsynthetic");
+        assert!(read_image_data_url(&png)
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert!(read_image_data_url(&root.join("notes.txt")).is_err());
+
+        let run = smoke_run_dir(Path::new("data"), "0100000000abc000");
+        assert!(run.starts_with(Path::new("data").join("smoke").join("0100000000ABC000")));
 
         std::fs::remove_dir_all(&root).unwrap();
     }
