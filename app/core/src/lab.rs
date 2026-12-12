@@ -7,15 +7,18 @@
 //! - Desktop local: configurable local test targets with isolated `DM_SAVE` sandbox directories.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mncf::signature::sha256_hex;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Error, Result};
+use crate::error::{io_error, read, write_atomic, Error, Result};
+use crate::project::is_forbidden_entry;
+use crate::targets::{verify_artifact, UniversalVerifyReport};
 
 /// Debuggable Peanuts Native test build package.
 pub const ANDROID_TEST_BUILD: &str = "dev.nxnative.android.test.peanuts";
@@ -28,6 +31,7 @@ pub const ANDROID_RELEASE_BUILD: &str = "dev.nxnative.android.peanuts";
 pub const DM_SAVE_ENV: &str = "DM_SAVE";
 
 const ADB_TIMEOUT: Duration = Duration::from_secs(5);
+const ADB_TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
 const ABOUT_CMD: &str =
     "echo \"maker=$(getprop ro.product.manufacturer)\"; echo \"model=$(getprop ro.product.model)\"; \
 echo \"android=$(getprop ro.build.version.release)\"; \
@@ -106,12 +110,105 @@ pub struct LabDiscoveryReport {
     pub diagnostics: Vec<String>,
 }
 
+/// Report produced after validating and pushing (or dry-running) an artifact to a lab target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabPushReport {
+    pub ok: bool,
+    pub target_id: String,
+    pub kind: TargetKind,
+    pub artifact_path: String,
+    pub artifact_kind: String,
+    pub sha256: String,
+    pub bytes: usize,
+    pub destination: String,
+    pub dry_run: bool,
+    pub pushed: bool,
+    pub save_isolation: SaveIsolation,
+    pub note: String,
+}
+
+/// One seed or prewarm file inspected or pulled from a lab target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PulledSeedFile {
+    pub name: String,
+    pub remote_path: String,
+    pub local_path: String,
+    pub sha256: String,
+    pub bytes: usize,
+    /// `"pulled"`, `"skipped_unchanged"`, or `"planned"`.
+    pub status: String,
+}
+
+/// Report produced when pulling `.seed` / `.keys` prewarm files from a lab target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabPullReport {
+    pub ok: bool,
+    pub target_id: String,
+    pub kind: TargetKind,
+    pub title_id: String,
+    pub out_dir: String,
+    pub dry_run: bool,
+    pub files: Vec<PulledSeedFile>,
+    pub pulled_count: usize,
+    pub skipped_count: usize,
+    pub note: String,
+}
+
 /// Pluggable execution/target backend.
 pub trait LabBackend: Send + Sync {
     fn kind(&self) -> TargetKind;
     fn name(&self) -> &'static str;
     fn discover(&self) -> (Vec<LabTarget>, Vec<String>);
     fn validate_push_target(&self, target_id: &str) -> Option<Result<TargetValidation>>;
+    fn push_artifact(
+        &self,
+        target_id: &str,
+        artifact_path: &Path,
+        verify: &UniversalVerifyReport,
+        bytes: &[u8],
+        dry_run: bool,
+    ) -> Option<Result<LabPushReport>>;
+    fn pull_seeds(
+        &self,
+        target_id: &str,
+        title_id: &str,
+        out_dir: &Path,
+        dry_run: bool,
+    ) -> Option<Result<LabPullReport>>;
+}
+
+/// Validates a 16-hex-character Switch Title ID and returns it in canonical uppercase form.
+pub fn check_title_id(title_id: &str) -> Result<String> {
+    let trimmed = title_id.trim();
+    if trimmed.len() == 16 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(trimmed.to_ascii_uppercase())
+    } else {
+        Err(Error::Value(format!("{title_id:?} is not a valid 16-digit hexadecimal title ID")))
+    }
+}
+
+fn plain_device_name(name: &str) -> Result<&str> {
+    if name.is_empty()
+        || name.len() > 120
+        || name.starts_with('.')
+        || name.contains("..")
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(Error::Value(format!("unsafe filename for target sandbox: {name:?}")));
+    }
+    Ok(name)
+}
+
+fn is_seed_file_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.ends_with(".seed") || lower.ends_with(".keys")) && plain_device_name(name).is_ok()
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Returns true only for the allowlisted debuggable Peanuts Native test/developer packages.
@@ -148,17 +245,32 @@ impl CommandOutput {
 
 /// Injectable command runner so `AndroidAdbBackend` can be tested deterministically without real devices.
 pub trait CommandRunner: Send + Sync {
-    fn run(&self, program: &Path, args: &[&str], timeout: Duration) -> std::result::Result<CommandOutput, String>;
+    fn run(
+        &self,
+        program: &Path,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        timeout: Duration,
+    ) -> std::result::Result<CommandOutput, String>;
 }
 
-/// Production command runner with bounded timeout and no console window on Windows.
+/// Production command runner with bounded timeout, safe `exec-in` stdin writer, and no console window on Windows.
 #[derive(Debug, Default)]
 pub struct SystemCommandRunner;
 
 impl CommandRunner for SystemCommandRunner {
-    fn run(&self, program: &Path, args: &[&str], timeout: Duration) -> std::result::Result<CommandOutput, String> {
+    fn run(
+        &self,
+        program: &Path,
+        args: &[&str],
+        stdin_data: Option<&[u8]>,
+        timeout: Duration,
+    ) -> std::result::Result<CommandOutput, String> {
         let mut cmd = Command::new(program);
-        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.args(args)
+            .stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -166,6 +278,13 @@ impl CommandRunner for SystemCommandRunner {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
         let mut child = cmd.spawn().map_err(|e| format!("failed to start {}: {e}", program.display()))?;
+        let mut writer = match (stdin_data, child.stdin.take()) {
+            (Some(data), Some(mut stdin)) => {
+                let data = data.to_vec();
+                Some(std::thread::spawn(move || stdin.write_all(&data).map_err(|e| e.to_string())))
+            }
+            _ => None,
+        };
         let mut out = child.stdout.take().expect("piped stdout");
         let mut err = child.stderr.take().expect("piped stderr");
         let out_handle = std::thread::spawn(move || {
@@ -180,16 +299,27 @@ impl CommandRunner for SystemCommandRunner {
         });
         let deadline = Instant::now() + timeout;
         let status = loop {
+            if writer.as_ref().is_some_and(|w| w.is_finished()) {
+                if let Some(Ok(Err(e))) = writer.take().map(|w| w.join()) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("command stdin write failed: {e}"));
+                }
+            }
             match child.try_wait().map_err(|e| e.to_string())? {
                 Some(status) => break status,
                 None if Instant::now() >= deadline => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    drop(writer.take());
                     return Err(format!("command timed out after {} s", timeout.as_secs()));
                 }
                 None => std::thread::sleep(Duration::from_millis(15)),
             }
         };
+        if let Some(Ok(Err(e))) = writer.take().map(|w| w.join()) {
+            return Err(format!("command stdin write failed: {e}"));
+        }
         Ok(CommandOutput {
             ok: status.success(),
             stdout: out_handle.join().unwrap_or_default(),
@@ -338,6 +468,88 @@ impl AndroidAdbBackend {
     pub fn with_runner(adb_path: Option<PathBuf>, runner: Arc<dyn CommandRunner>) -> Self {
         Self { adb_path, runner }
     }
+
+    fn resolve_usable_target(&self, target_id: &str) -> Option<Result<(String, String, SaveIsolation)>> {
+        let requested_pkg = if let Some(rest) = target_id.strip_prefix("android-adb:") {
+            if let Some((_, pkg)) = rest.split_once(':') {
+                pkg
+            } else {
+                rest
+            }
+        } else if target_id.starts_with("dev.nxnative.") || target_id.contains('.') {
+            target_id
+        } else {
+            return None;
+        };
+
+        if let Err(e) = check_android_package(requested_pkg) {
+            return Some(Err(e));
+        }
+
+        let (targets, diags) = self.discover();
+        let matched = if target_id.starts_with("android-adb:") {
+            targets.into_iter().find(|t| t.id == target_id)
+        } else {
+            targets.into_iter().find(|t| t.target == requested_pkg && t.usable)
+        };
+
+        match matched {
+            Some(found) if found.usable => {
+                let serial = found.serial.unwrap_or_default();
+                if serial.is_empty() {
+                    return Some(Err(Error::Value(format!("target {} has no device serial", found.id))));
+                }
+                Some(Ok((serial, found.target, found.save_isolation)))
+            }
+            Some(found) => {
+                Some(Err(Error::Value(found.reason.unwrap_or_else(|| format!("target {} is not usable", found.id)))))
+            }
+            None => {
+                let detail = diags.join("; ");
+                Some(Err(Error::Value(if detail.is_empty() {
+                    format!("android target {target_id} was not found on attached devices")
+                } else {
+                    format!("android target {target_id} is not available ({detail})")
+                })))
+            }
+        }
+    }
+}
+
+struct RemoteStageGuard<'a> {
+    runner: &'a dyn CommandRunner,
+    adb: &'a Path,
+    serial: &'a str,
+    stage_path: String,
+}
+
+impl Drop for RemoteStageGuard<'_> {
+    fn drop(&mut self) {
+        let cmd = format!("rm -f {}", self.stage_path);
+        let _ = self.runner.run(self.adb, &["-s", self.serial, "exec-out", &cmd], None, ADB_TIMEOUT);
+    }
+}
+
+fn parse_seed_discovery_line(line: &str) -> Option<(Option<String>, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed == "@@none" {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.splitn(2, char::is_whitespace).collect();
+    if parts.len() == 2 && parts[0].len() == 64 && parts[0].bytes().all(|b| b.is_ascii_hexdigit()) {
+        let path = parts[1].trim();
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        if is_seed_file_name(&name) {
+            return Some((Some(parts[0].to_ascii_lowercase()), name));
+        }
+        return None;
+    }
+    let name = trimmed.rsplit('/').next().unwrap_or(trimmed).to_string();
+    if is_seed_file_name(&name) {
+        Some((None, name))
+    } else {
+        None
+    }
 }
 
 impl LabBackend for AndroidAdbBackend {
@@ -353,7 +565,7 @@ impl LabBackend for AndroidAdbBackend {
         let Some(adb) = &self.adb_path else {
             return (Vec::new(), vec!["android-adb: adb executable not found; skipping device discovery".to_string()]);
         };
-        let out = match self.runner.run(adb, &["devices", "-l"], ADB_TIMEOUT) {
+        let out = match self.runner.run(adb, &["devices", "-l"], None, ADB_TIMEOUT) {
             Ok(o) if o.ok => o,
             Ok(o) => {
                 let msg = o.stderr.trim();
@@ -391,7 +603,7 @@ impl LabBackend for AndroidAdbBackend {
                 continue;
             }
 
-            let about = match self.runner.run(adb, &["-s", &dev.serial, "exec-out", ABOUT_CMD], ADB_TIMEOUT) {
+            let about = match self.runner.run(adb, &["-s", &dev.serial, "exec-out", ABOUT_CMD], None, ADB_TIMEOUT) {
                 Ok(o) if o.ok => parse_adb_about(&o.text()),
                 Ok(o) => {
                     diagnostics.push(format!("android-adb: {} query failed: {}", dev.serial, o.stderr.trim()));
@@ -495,6 +707,298 @@ impl LabBackend for AndroidAdbBackend {
             }));
         }
         None
+    }
+
+    fn push_artifact(
+        &self,
+        target_id: &str,
+        artifact_path: &Path,
+        verify: &UniversalVerifyReport,
+        bytes: &[u8],
+        dry_run: bool,
+    ) -> Option<Result<LabPushReport>> {
+        let (serial, package, save_isolation) = match self.resolve_usable_target(target_id)? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let Some(adb) = &self.adb_path else {
+            return Some(Err(Error::Value("adb executable not found".into())));
+        };
+        let Some(filename) = artifact_path.file_name().and_then(|s| s.to_str()) else {
+            return Some(Err(Error::Value(format!("artifact path {} has no filename", artifact_path.display()))));
+        };
+        if let Err(e) = plain_device_name(filename) {
+            return Some(Err(e));
+        }
+
+        let sha256 = sha256_hex(bytes);
+        let sha12 = sha256[..12].to_string();
+        let dest_rel = format!("files/incoming/{filename}");
+        let canonical_target = format!("android-adb:{serial}:{package}");
+
+        if dry_run {
+            return Some(Ok(LabPushReport {
+                ok: true,
+                target_id: canonical_target,
+                kind: TargetKind::AndroidAdb,
+                artifact_path: artifact_path.display().to_string(),
+                artifact_kind: verify.artifact_kind.clone(),
+                sha256,
+                bytes: bytes.len(),
+                destination: format!("run-as:{package}:{dest_rel}"),
+                dry_run: true,
+                pushed: false,
+                save_isolation,
+                note: format!(
+                    "dry-run: planned staging via /data/local/tmp/mistel-stage-{sha12} into {package}:{dest_rel}"
+                ),
+            }));
+        }
+
+        let stage_path = format!("/data/local/tmp/mistel-stage-{sha12}");
+        let _guard =
+            RemoteStageGuard { runner: self.runner.as_ref(), adb, serial: &serial, stage_path: stage_path.clone() };
+
+        // 1. Stage via `adb exec-in` (avoids Windows `adb shell` stdin truncation).
+        let exec_in_cmd = format!("cat > {stage_path}");
+        match self.runner.run(adb, &["-s", &serial, "exec-in", &exec_in_cmd], Some(bytes), ADB_TRANSFER_TIMEOUT) {
+            Ok(o) if o.ok => {}
+            Ok(o) => {
+                return Some(Err(Error::Value(format!("adb exec-in failed: {}", o.stderr.trim()))));
+            }
+            Err(e) => return Some(Err(Error::Value(format!("adb exec-in error: {e}")))),
+        }
+
+        // 2. Verify SHA-256 on device before copying into app storage.
+        let sum_cmd = format!("sha256sum {stage_path}");
+        let sum_out = match self.runner.run(adb, &["-s", &serial, "exec-out", &sum_cmd], None, ADB_TIMEOUT) {
+            Ok(o) if o.ok => o,
+            Ok(o) => {
+                return Some(Err(Error::Value(format!("device sha256sum failed: {}", o.stderr.trim()))));
+            }
+            Err(e) => return Some(Err(Error::Value(format!("device sha256sum error: {e}")))),
+        };
+        let remote_sum = sum_out.text();
+        if remote_sum.split_whitespace().next() != Some(sha256.as_str()) {
+            return Some(Err(Error::Value(format!("staged artifact SHA-256 mismatch on device (expected {sha256})"))));
+        }
+
+        // 3. Copy atomically into the debuggable app's private incoming folder via `run-as`.
+        let script = format!(
+            "mkdir -p files/incoming && cp {stage_path} {dest_rel}.mistel && mv {dest_rel}.mistel {dest_rel} && echo @@written"
+        );
+        let run_as_line = format!("run-as {package} sh -c {}", shell_quote(&script));
+        let copy_out =
+            match self.runner.run(adb, &["-s", &serial, "exec-out", &run_as_line], None, ADB_TRANSFER_TIMEOUT) {
+                Ok(o) => o,
+                Err(e) => return Some(Err(Error::Value(format!("run-as copy failed: {e}")))),
+            };
+        let copy_text = copy_out.text();
+        if !copy_out.ok || copy_text.contains("run-as:") || !copy_text.contains("@@written") {
+            let detail = if copy_out.stderr.trim().is_empty() {
+                copy_text.trim().to_string()
+            } else {
+                copy_out.stderr.trim().to_string()
+            };
+            return Some(Err(Error::Value(format!("run-as copy into {package} failed: {detail}"))));
+        }
+
+        Some(Ok(LabPushReport {
+            ok: true,
+            target_id: canonical_target,
+            kind: TargetKind::AndroidAdb,
+            artifact_path: artifact_path.display().to_string(),
+            artifact_kind: verify.artifact_kind.clone(),
+            sha256,
+            bytes: bytes.len(),
+            destination: format!("run-as:{package}:{dest_rel}"),
+            dry_run: false,
+            pushed: true,
+            save_isolation,
+            note: "staged via adb exec-in, verified with sha256sum, and copied into app sandbox via run-as".to_string(),
+        }))
+    }
+
+    fn pull_seeds(
+        &self,
+        target_id: &str,
+        title_id: &str,
+        out_dir: &Path,
+        dry_run: bool,
+    ) -> Option<Result<LabPullReport>> {
+        let (serial, package, _) = match self.resolve_usable_target(target_id)? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let Some(adb) = &self.adb_path else {
+            return Some(Err(Error::Value("adb executable not found".into())));
+        };
+        let canonical_target = format!("android-adb:{serial}:{package}");
+        let remote_dir = format!("files/seeds/{title_id}");
+
+        let list_script = format!(
+            "[ -d {remote_dir} ] || {{ echo @@none; exit 0; }}; \
+             ls -1 {remote_dir} | while IFS= read -r f; do \
+               case \"$f\" in *.seed|*.keys) [ -f \"{remote_dir}/$f\" ] && sha256sum \"{remote_dir}/$f\";; esac; \
+             done"
+        );
+        let list_line = format!("run-as {package} sh -c {}", shell_quote(&list_script));
+        let list_out = match self.runner.run(adb, &["-s", &serial, "exec-out", &list_line], None, ADB_TIMEOUT) {
+            Ok(o) => o,
+            Err(e) => return Some(Err(Error::Value(format!("failed to list seeds on {package}: {e}")))),
+        };
+        let list_text = list_out.text();
+        if !list_out.ok || list_text.contains("run-as:") {
+            return Some(Err(Error::Value(format!(
+                "cannot list seeds in {package}: {}",
+                if list_out.stderr.trim().is_empty() { list_text.trim() } else { list_out.stderr.trim() }
+            ))));
+        }
+
+        let mut discovered: Vec<(Option<String>, String)> =
+            list_text.lines().filter_map(parse_seed_discovery_line).collect();
+        discovered.sort_by(|a, b| a.1.cmp(&b.1));
+        discovered.dedup_by(|a, b| a.1 == b.1);
+
+        let mut files = Vec::new();
+        let mut pulled_count = 0usize;
+        let mut skipped_count = 0usize;
+
+        for (expected_sha, name) in discovered {
+            let remote_path = format!("{remote_dir}/{name}");
+            let local_path = out_dir.join(&name);
+
+            if let Some(ref exp) = expected_sha {
+                if local_path.is_file() {
+                    if let Ok(existing) = read(&local_path) {
+                        if sha256_hex(&existing) == *exp {
+                            files.push(PulledSeedFile {
+                                name,
+                                remote_path,
+                                local_path: local_path.display().to_string(),
+                                sha256: exp.clone(),
+                                bytes: existing.len(),
+                                status: "skipped_unchanged".to_string(),
+                            });
+                            skipped_count += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if dry_run {
+                files.push(PulledSeedFile {
+                    name,
+                    remote_path,
+                    local_path: local_path.display().to_string(),
+                    sha256: expected_sha.unwrap_or_default(),
+                    bytes: 0,
+                    status: "planned".to_string(),
+                });
+                continue;
+            }
+
+            let pull_cmd = format!("run-as {package} cat {remote_path}");
+            let pull_out =
+                match self.runner.run(adb, &["-s", &serial, "exec-out", &pull_cmd], None, ADB_TRANSFER_TIMEOUT) {
+                    Ok(o) => o,
+                    Err(e) => return Some(Err(Error::Value(format!("failed to pull {remote_path}: {e}")))),
+                };
+            if !pull_out.ok || pull_out.stdout.starts_with(b"run-as:") {
+                return Some(Err(Error::Value(format!("failed to pull {remote_path}: {}", pull_out.stderr.trim()))));
+            }
+            let actual_sha = sha256_hex(&pull_out.stdout);
+
+            let verified_sha = match expected_sha {
+                Some(exp) => {
+                    if actual_sha != exp {
+                        return Some(Err(Error::Value(format!(
+                            "SHA-256 mismatch pulling {remote_path}: expected {exp}, got {actual_sha}"
+                        ))));
+                    }
+                    exp
+                }
+                None => {
+                    let sum_cmd = format!("run-as {package} sha256sum {remote_path}");
+                    let sum_out = match self.runner.run(adb, &["-s", &serial, "exec-out", &sum_cmd], None, ADB_TIMEOUT)
+                    {
+                        Ok(o) if o.ok => o,
+                        Ok(o) => {
+                            return Some(Err(Error::Value(format!(
+                                "failed to verify {remote_path} sha256sum: {}",
+                                o.stderr.trim()
+                            ))));
+                        }
+                        Err(e) => {
+                            return Some(Err(Error::Value(format!("failed to verify {remote_path} sha256sum: {e}"))));
+                        }
+                    };
+                    let sum_text = sum_out.text();
+                    let remote_sha = sum_text.split_whitespace().next().unwrap_or("");
+                    if !remote_sha.eq_ignore_ascii_case(&actual_sha) {
+                        return Some(Err(Error::Value(format!(
+                            "SHA-256 mismatch pulling {remote_path}: device reported {remote_sha:?}, pulled {actual_sha}"
+                        ))));
+                    }
+                    actual_sha.clone()
+                }
+            };
+
+            if local_path.is_file() {
+                if let Ok(existing) = read(&local_path) {
+                    if sha256_hex(&existing) == verified_sha {
+                        files.push(PulledSeedFile {
+                            name,
+                            remote_path,
+                            local_path: local_path.display().to_string(),
+                            sha256: verified_sha,
+                            bytes: existing.len(),
+                            status: "skipped_unchanged".to_string(),
+                        });
+                        skipped_count += 1;
+                        continue;
+                    }
+                }
+            }
+
+            if let Err(e) = std::fs::create_dir_all(out_dir).map_err(|e| io_error(out_dir, &e)) {
+                return Some(Err(e));
+            }
+            if let Err(e) = write_atomic(&local_path, &pull_out.stdout) {
+                return Some(Err(e));
+            }
+            pulled_count += 1;
+            files.push(PulledSeedFile {
+                name,
+                remote_path,
+                local_path: local_path.display().to_string(),
+                sha256: verified_sha,
+                bytes: pull_out.stdout.len(),
+                status: "pulled".to_string(),
+            });
+        }
+
+        let note = if files.is_empty() {
+            format!("no .seed or .keys files found under {remote_dir}")
+        } else if dry_run {
+            format!("dry-run: inspected {} seed files under {remote_dir}", files.len())
+        } else {
+            format!("pulled {pulled_count} file(s), skipped {skipped_count} unchanged")
+        };
+
+        Some(Ok(LabPullReport {
+            ok: true,
+            target_id: canonical_target,
+            kind: TargetKind::AndroidAdb,
+            title_id: title_id.to_string(),
+            out_dir: out_dir.display().to_string(),
+            dry_run,
+            files,
+            pulled_count,
+            skipped_count,
+            note,
+        }))
     }
 }
 
@@ -656,6 +1160,204 @@ impl LabBackend for DesktopLocalBackend {
         }
         None
     }
+
+    fn push_artifact(
+        &self,
+        target_id: &str,
+        artifact_path: &Path,
+        verify: &UniversalVerifyReport,
+        bytes: &[u8],
+        dry_run: bool,
+    ) -> Option<Result<LabPushReport>> {
+        let matched = self.specs.iter().find(|s| Self::target_id_for(s) == target_id || s.id == target_id);
+        let spec = match matched {
+            Some(s) => s,
+            None => {
+                if target_id.starts_with("desktop-local:") {
+                    return Some(Err(Error::Value(format!("desktop target {target_id:?} is not configured"))));
+                }
+                return None;
+            }
+        };
+        if let Err(msg) = self.validate_spec(spec) {
+            return Some(Err(Error::Value(msg)));
+        }
+        let Some(filename) = artifact_path.file_name().and_then(|s| s.to_str()) else {
+            return Some(Err(Error::Value(format!("artifact path {} has no filename", artifact_path.display()))));
+        };
+        if let Err(e) = plain_device_name(filename) {
+            return Some(Err(e));
+        }
+
+        let incoming_dir = spec.save_sandbox_dir.join("incoming");
+        let dest = incoming_dir.join(filename);
+        let sha256 = sha256_hex(bytes);
+        let canonical_target = Self::target_id_for(spec);
+
+        if !dry_run {
+            if let Err(e) = std::fs::create_dir_all(&incoming_dir).map_err(|e| io_error(&incoming_dir, &e)) {
+                return Some(Err(e));
+            }
+            if let Err(e) = write_atomic(&dest, bytes) {
+                return Some(Err(e));
+            }
+        }
+
+        Some(Ok(LabPushReport {
+            ok: true,
+            target_id: canonical_target,
+            kind: TargetKind::DesktopLocal,
+            artifact_path: artifact_path.display().to_string(),
+            artifact_kind: verify.artifact_kind.clone(),
+            sha256,
+            bytes: bytes.len(),
+            destination: dest.display().to_string(),
+            dry_run,
+            pushed: !dry_run,
+            save_isolation: SaveIsolation::desktop_sandbox(&spec.save_sandbox_dir),
+            note: if dry_run {
+                "dry-run: planned atomic stage into desktop sandbox incoming directory".to_string()
+            } else {
+                "staged atomically into desktop sandbox incoming directory".to_string()
+            },
+        }))
+    }
+
+    fn pull_seeds(
+        &self,
+        target_id: &str,
+        title_id: &str,
+        out_dir: &Path,
+        dry_run: bool,
+    ) -> Option<Result<LabPullReport>> {
+        let matched = self.specs.iter().find(|s| Self::target_id_for(s) == target_id || s.id == target_id);
+        let spec = match matched {
+            Some(s) => s,
+            None => {
+                if target_id.starts_with("desktop-local:") {
+                    return Some(Err(Error::Value(format!("desktop target {target_id:?} is not configured"))));
+                }
+                return None;
+            }
+        };
+        if let Err(msg) = self.validate_spec(spec) {
+            return Some(Err(Error::Value(msg)));
+        }
+        let canonical_target = Self::target_id_for(spec);
+        let seeds_dir = spec.save_sandbox_dir.join("seeds").join(title_id);
+        if !seeds_dir.is_dir() {
+            return Some(Ok(LabPullReport {
+                ok: true,
+                target_id: canonical_target,
+                kind: TargetKind::DesktopLocal,
+                title_id: title_id.to_string(),
+                out_dir: out_dir.display().to_string(),
+                dry_run,
+                files: Vec::new(),
+                pulled_count: 0,
+                skipped_count: 0,
+                note: format!("no seed directory found at {}", seeds_dir.display()),
+            }));
+        }
+
+        let rd = match std::fs::read_dir(&seeds_dir) {
+            Ok(rd) => rd,
+            Err(e) => return Some(Err(io_error(&seeds_dir, &e))),
+        };
+        let mut names = Vec::new();
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                if is_seed_file_name(name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        names.sort();
+
+        let mut files = Vec::new();
+        let mut pulled_count = 0usize;
+        let mut skipped_count = 0usize;
+
+        for name in names {
+            let src_path = seeds_dir.join(&name);
+            let local_path = out_dir.join(&name);
+            let bytes = match read(&src_path) {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
+            };
+            let sha = sha256_hex(&bytes);
+
+            if local_path.is_file() {
+                if let Ok(existing) = read(&local_path) {
+                    if sha256_hex(&existing) == sha {
+                        files.push(PulledSeedFile {
+                            name,
+                            remote_path: src_path.display().to_string(),
+                            local_path: local_path.display().to_string(),
+                            sha256: sha,
+                            bytes: existing.len(),
+                            status: "skipped_unchanged".to_string(),
+                        });
+                        skipped_count += 1;
+                        continue;
+                    }
+                }
+            }
+
+            if dry_run {
+                files.push(PulledSeedFile {
+                    name,
+                    remote_path: src_path.display().to_string(),
+                    local_path: local_path.display().to_string(),
+                    sha256: sha,
+                    bytes: bytes.len(),
+                    status: "planned".to_string(),
+                });
+                continue;
+            }
+
+            if let Err(e) = std::fs::create_dir_all(out_dir).map_err(|e| io_error(out_dir, &e)) {
+                return Some(Err(e));
+            }
+            if let Err(e) = write_atomic(&local_path, &bytes) {
+                return Some(Err(e));
+            }
+            pulled_count += 1;
+            files.push(PulledSeedFile {
+                name,
+                remote_path: src_path.display().to_string(),
+                local_path: local_path.display().to_string(),
+                sha256: sha,
+                bytes: bytes.len(),
+                status: "pulled".to_string(),
+            });
+        }
+
+        let note = if files.is_empty() {
+            format!("no .seed or .keys files found under {}", seeds_dir.display())
+        } else if dry_run {
+            format!("dry-run: inspected {} seed files under {}", files.len(), seeds_dir.display())
+        } else {
+            format!("pulled {pulled_count} file(s), skipped {skipped_count} unchanged")
+        };
+
+        Some(Ok(LabPullReport {
+            ok: true,
+            target_id: canonical_target,
+            kind: TargetKind::DesktopLocal,
+            title_id: title_id.to_string(),
+            out_dir: out_dir.display().to_string(),
+            dry_run,
+            files,
+            pulled_count,
+            skipped_count,
+            note,
+        }))
+    }
 }
 
 /// Aggregates registered lab backends and validates push/launch targets uniformly.
@@ -702,14 +1404,63 @@ impl LabRegistry {
         }
         Err(Error::Value(format!("unknown or unsupported lab target {id:?}")))
     }
+
+    /// Verifies an artifact via [`verify_artifact`] and stages it onto an allowlisted test/dev lab target.
+    pub fn push_artifact(&self, target_id: &str, artifact_path: &Path, dry_run: bool) -> Result<LabPushReport> {
+        let _validation = self.validate_push_target(target_id)?;
+
+        if let Some(fname) = artifact_path.file_name().and_then(|s| s.to_str()) {
+            if is_forbidden_entry(fname) {
+                return Err(Error::Value(format!("refusing to push forbidden game file or key {fname:?}")));
+            }
+        }
+        let verify = verify_artifact(artifact_path, None, None)?;
+        if !verify.ok {
+            return Err(Error::Value(format!(
+                "refusing to push invalid or tampered artifact {}: {}",
+                artifact_path.display(),
+                verify.errors.join("; ")
+            )));
+        }
+        let bytes = read(artifact_path)?;
+
+        for backend in &self.backends {
+            if let Some(res) = backend.push_artifact(target_id, artifact_path, &verify, &bytes, dry_run) {
+                return res;
+            }
+        }
+        Err(Error::Value(format!("unknown or unsupported lab target {target_id:?}")))
+    }
+
+    /// Discovers and pulls `.seed` / `.keys` prewarm files for `title_id` from an allowlisted lab target.
+    pub fn pull_seeds(&self, target_id: &str, title_id: &str, out_dir: &Path, dry_run: bool) -> Result<LabPullReport> {
+        let norm_title = check_title_id(title_id)?;
+        let _validation = self.validate_push_target(target_id)?;
+
+        for backend in &self.backends {
+            if let Some(res) = backend.pull_seeds(target_id, &norm_title, out_dir, dry_run) {
+                return res;
+            }
+        }
+        Err(Error::Value(format!("unknown or unsupported lab target {target_id:?}")))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    type RecordedCalls = std::sync::Mutex<Vec<(Vec<String>, Option<Vec<u8>>)>>;
+
     struct FakeRunner {
         replies: Vec<(Vec<&'static str>, CommandOutput)>,
+        calls: RecordedCalls,
+    }
+
+    impl FakeRunner {
+        fn new(replies: Vec<(Vec<&'static str>, CommandOutput)>) -> Self {
+            Self { replies, calls: std::sync::Mutex::new(Vec::new()) }
+        }
     }
 
     impl CommandRunner for FakeRunner {
@@ -717,8 +1468,13 @@ mod tests {
             &self,
             _program: &Path,
             args: &[&str],
+            stdin: Option<&[u8]>,
             _timeout: Duration,
         ) -> std::result::Result<CommandOutput, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((args.iter().map(|s| (*s).to_string()).collect(), stdin.map(|b| b.to_vec())));
             let joined = args.join(" ");
             for (needles, out) in &self.replies {
                 if needles.iter().all(|n| joined.contains(n)) {
@@ -743,7 +1499,7 @@ mod tests {
 
     #[test]
     fn android_backend_handles_missing_adb_cleanly() {
-        let backend = AndroidAdbBackend::with_runner(None, Arc::new(FakeRunner { replies: Vec::new() }));
+        let backend = AndroidAdbBackend::with_runner(None, Arc::new(FakeRunner::new(Vec::new())));
         let (targets, diags) = backend.discover();
         assert!(targets.is_empty());
         assert_eq!(diags.len(), 1);
@@ -765,18 +1521,16 @@ mod tests {
             versionName=0.3.0-test\n\
             pkgFlags=[ DEBUGGABLE HAS_CODE ALLOW_CLEAR_USER_DATA ]\n";
 
-        let runner = Arc::new(FakeRunner {
-            replies: vec![
-                (
-                    vec!["devices", "-l"],
-                    CommandOutput { ok: true, stdout: devices_out.as_bytes().to_vec(), stderr: String::new() },
-                ),
-                (
-                    vec!["exec-out"],
-                    CommandOutput { ok: true, stdout: about_out.as_bytes().to_vec(), stderr: String::new() },
-                ),
-            ],
-        });
+        let runner = Arc::new(FakeRunner::new(vec![
+            (
+                vec!["devices", "-l"],
+                CommandOutput { ok: true, stdout: devices_out.as_bytes().to_vec(), stderr: String::new() },
+            ),
+            (
+                vec!["exec-out"],
+                CommandOutput { ok: true, stdout: about_out.as_bytes().to_vec(), stderr: String::new() },
+            ),
+        ]));
         let mut reg = LabRegistry::new();
         reg.register(Box::new(AndroidAdbBackend::with_runner(Some(PathBuf::from("adb")), runner)));
 
@@ -839,6 +1593,241 @@ mod tests {
         assert!(reg.validate_push_target("desktop-local:pc-test").unwrap().allowed);
         assert!(reg.validate_push_target("desktop-local:pc-prod").is_err());
         assert!(reg.validate_push_target("desktop-local:missing").is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn write_valid_synthetic_mncf(path: &Path) -> Vec<u8> {
+        let body = b"format = \"mncf/1\"\n\
+name = \"Synthetic Lab Test\"\n\n\
+[game]\n\
+platform = \"switch\"\n\
+id = \"0100000000ABC000\"\n\n\
+[[cheat]]\n\
+id = \"coins\"\n\
+name = \"Coins\"\n\n\
+[[cheat.write]]\n\
+at = { region = \"heap\", offset = 0x0 }\n\
+type = \"u32\"\n\
+value = 999\n";
+        std::fs::write(path, body).unwrap();
+        body.to_vec()
+    }
+
+    fn write_tampered_synthetic_pnk(path: &Path) {
+        let bytes = mncf::zip::write_stored(&[
+            (
+                "kit.toml",
+                b"format = \"pnk/1\"\n\
+id = \"peanuts/0100000000abc000\"\n\
+title_id = \"0100000000ABC000\"\n\
+name = \"Bad Kit\"\n\
+version = \"1.0.0\"\n\
+[abi]\ncore_api = 2\nmin_app = \"0.3.0\"\nprofile_schema = 7\nshader_chain = 1\n\
+[game]\nprogram_id = \"0100000000ABC000\"\nengine = \"ue4\"\n\
+[capabilities]\nruntime_tuning = true\n\
+[modules]\nprofile = { sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\", impact = \"code\" }\n",
+            ),
+            ("profile/game.tsv", b"tampered"),
+        ]);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn android_push_artifact_and_pull_seeds_enforce_allowlist_and_sha256() {
+        let dir = std::env::temp_dir().join(format!("mistel-lab-adb-push-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let artifact = dir.join("synthetic.mncf");
+        let artifact_bytes = write_valid_synthetic_mncf(&artifact);
+        let art_sha = sha256_hex(&artifact_bytes);
+        let tampered_pnk = dir.join("tampered.pnk");
+        write_tampered_synthetic_pnk(&tampered_pnk);
+
+        let devices_out = "List of devices attached\n\
+            SYNTH0001TEST device usb:1-1 product:handheld model:Test_Handheld device:handheld transport_id:1\n";
+        let about_out = "\
+            maker=TestVendor\n\
+            model=Test Handheld\n\
+            android=13\n\
+            pkg=dev.nxnative.android.peanuts\n\
+            versionName=0.3.0\n\
+            pkgFlags=[ HAS_CODE ALLOW_CLEAR_USER_DATA ]\n\
+            pkg=dev.nxnative.android.test.peanuts\n\
+            versionName=0.3.0-test\n\
+            pkgFlags=[ DEBUGGABLE HAS_CODE ALLOW_CLEAR_USER_DATA ]\n";
+
+        let seed_bytes = b"SYNTHETIC_PREWARM_SEED_DATA_V1";
+        let seed_sha = sha256_hex(seed_bytes);
+        let seed_listing = format!("{seed_sha}  files/seeds/0100000000ABC000/prewarm.seed\n");
+
+        let runner = Arc::new(FakeRunner::new(vec![
+            (
+                vec!["devices", "-l"],
+                CommandOutput { ok: true, stdout: devices_out.as_bytes().to_vec(), stderr: String::new() },
+            ),
+            (vec!["getprop"], CommandOutput { ok: true, stdout: about_out.as_bytes().to_vec(), stderr: String::new() }),
+            (
+                vec!["exec-in", "cat > /data/local/tmp/mistel-stage-"],
+                CommandOutput { ok: true, stdout: Vec::new(), stderr: String::new() },
+            ),
+            (
+                vec!["sha256sum", "/data/local/tmp/mistel-stage-"],
+                CommandOutput {
+                    ok: true,
+                    stdout: format!("{art_sha}  /data/local/tmp/mistel-stage-{}\n", &art_sha[..12]).into_bytes(),
+                    stderr: String::new(),
+                },
+            ),
+            (
+                vec!["run-as", "dev.nxnative.android.test.peanuts", "files/incoming/synthetic.mncf"],
+                CommandOutput { ok: true, stdout: b"@@written\n".to_vec(), stderr: String::new() },
+            ),
+            (
+                vec!["rm -f /data/local/tmp/mistel-stage-"],
+                CommandOutput { ok: true, stdout: Vec::new(), stderr: String::new() },
+            ),
+            (
+                vec!["run-as", "dev.nxnative.android.test.peanuts", "ls -1"],
+                CommandOutput { ok: true, stdout: seed_listing.into_bytes(), stderr: String::new() },
+            ),
+            (
+                vec!["run-as", "dev.nxnative.android.test.peanuts", "cat files/seeds/0100000000ABC000/prewarm.seed"],
+                CommandOutput { ok: true, stdout: seed_bytes.to_vec(), stderr: String::new() },
+            ),
+        ]));
+
+        let mut reg = LabRegistry::new();
+        reg.register(Box::new(AndroidAdbBackend::with_runner(
+            Some(PathBuf::from("adb")),
+            Arc::clone(&runner) as Arc<dyn CommandRunner>,
+        )));
+
+        let test_target = "android-adb:SYNTH0001TEST:dev.nxnative.android.test.peanuts";
+        let release_target = "android-adb:SYNTH0001TEST:dev.nxnative.android.peanuts";
+        let out_seeds = dir.join("pulled-seeds");
+
+        let rel_push_err = reg.push_artifact(release_target, &artifact, false).unwrap_err();
+        assert!(rel_push_err.to_string().contains("release build"));
+        let rel_pull_err = reg.pull_seeds(release_target, "0100000000ABC000", &out_seeds, false).unwrap_err();
+        assert!(rel_pull_err.to_string().contains("release build"));
+
+        let bad_art_err = reg.push_artifact(test_target, &tampered_pnk, false).unwrap_err();
+        assert!(bad_art_err.to_string().contains("invalid or tampered artifact"));
+
+        let dry_push = reg.push_artifact(test_target, &artifact, true).unwrap();
+        assert!(dry_push.ok && dry_push.dry_run && !dry_push.pushed);
+        assert_eq!(dry_push.sha256, art_sha);
+        assert!(dry_push.destination.contains("files/incoming/synthetic.mncf"));
+        assert!(!runner.calls.lock().unwrap().iter().any(|(a, _)| a.iter().any(|s| s == "exec-in")));
+
+        let pushed = reg.push_artifact(test_target, &artifact, false).unwrap();
+        assert!(pushed.ok && pushed.pushed && !pushed.dry_run);
+        assert_eq!(pushed.sha256, art_sha);
+        {
+            let calls = runner.calls.lock().unwrap();
+            let exec_in_call = calls.iter().find(|(a, _)| a.iter().any(|s| s == "exec-in")).unwrap();
+            assert_eq!(exec_in_call.1.as_deref(), Some(artifact_bytes.as_slice()));
+            assert!(calls.iter().any(|(a, _)| a.join(" ").contains("sha256sum /data/local/tmp/mistel-stage-")));
+            assert!(calls.iter().any(|(a, _)| a.join(" ").contains("run-as dev.nxnative.android.test.peanuts")));
+            assert!(calls.iter().any(|(a, _)| a.join(" ").contains("rm -f /data/local/tmp/mistel-stage-")));
+        }
+
+        let pull1 = reg.pull_seeds(test_target, "0100000000abc000", &out_seeds, false).unwrap();
+        assert!(pull1.ok);
+        assert_eq!(pull1.title_id, "0100000000ABC000");
+        assert_eq!(pull1.pulled_count, 1);
+        assert_eq!(pull1.skipped_count, 0);
+        assert_eq!(pull1.files[0].status, "pulled");
+        assert_eq!(std::fs::read(out_seeds.join("prewarm.seed")).unwrap(), seed_bytes);
+
+        let pull2 = reg.pull_seeds(test_target, "0100000000ABC000", &out_seeds, false).unwrap();
+        assert_eq!(pull2.pulled_count, 0);
+        assert_eq!(pull2.skipped_count, 1);
+        assert_eq!(pull2.files[0].status, "skipped_unchanged");
+
+        assert!(reg.pull_seeds(test_target, "bad-title", &out_seeds, false).is_err());
+
+        let mismatch_runner = Arc::new(FakeRunner::new(vec![
+            (
+                vec!["devices", "-l"],
+                CommandOutput { ok: true, stdout: devices_out.as_bytes().to_vec(), stderr: String::new() },
+            ),
+            (vec!["getprop"], CommandOutput { ok: true, stdout: about_out.as_bytes().to_vec(), stderr: String::new() }),
+            (vec!["exec-in"], CommandOutput { ok: true, stdout: Vec::new(), stderr: String::new() }),
+            (
+                vec!["sha256sum"],
+                CommandOutput {
+                    ok: true,
+                    stdout: format!("{}  stage\n", "0".repeat(64)).into_bytes(),
+                    stderr: String::new(),
+                },
+            ),
+            (
+                vec!["rm -f /data/local/tmp/mistel-stage-"],
+                CommandOutput { ok: true, stdout: Vec::new(), stderr: String::new() },
+            ),
+        ]));
+        let mut bad_reg = LabRegistry::new();
+        bad_reg.register(Box::new(AndroidAdbBackend::with_runner(
+            Some(PathBuf::from("adb")),
+            Arc::clone(&mismatch_runner) as Arc<dyn CommandRunner>,
+        )));
+        let err = bad_reg.push_artifact(test_target, &artifact, false).unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+        assert!(!mismatch_runner.calls.lock().unwrap().iter().any(|(a, _)| a.join(" ").contains("run-as")));
+        assert!(mismatch_runner.calls.lock().unwrap().iter().any(|(a, _)| a.join(" ").contains("rm -f")));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn desktop_backend_push_artifact_and_pull_seeds_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("mistel-lab-desktop-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sandbox = dir.join("save-sandbox");
+        let seeds_dir = sandbox.join("seeds").join("0100000000ABC000");
+        std::fs::create_dir_all(&seeds_dir).unwrap();
+        let save_file = sandbox.join("save.dat");
+        std::fs::write(&save_file, b"PLAYER_SAVE_DO_NOT_TOUCH").unwrap();
+        std::fs::write(seeds_dir.join("alpha.seed"), b"ALPHA_SEED_V1").unwrap();
+
+        let exe = dir.join("pc-runtime-test.bin");
+        std::fs::write(&exe, b"synthetic runtime").unwrap();
+        let artifact = dir.join("patch.mncf");
+        let artifact_bytes = write_valid_synthetic_mncf(&artifact);
+
+        let mut reg = LabRegistry::new();
+        reg.register(Box::new(DesktopLocalBackend::new(vec![DesktopTargetSpec {
+            id: "pc-test".to_string(),
+            label: "PC Native Test".to_string(),
+            executable: exe,
+            save_sandbox_dir: sandbox.clone(),
+            arch: "x86_64".to_string(),
+            test_only: true,
+        }])));
+
+        let pushed = reg.push_artifact("desktop-local:pc-test", &artifact, false).unwrap();
+        assert!(pushed.ok && pushed.pushed);
+        assert_eq!(std::fs::read(sandbox.join("incoming").join("patch.mncf")).unwrap(), artifact_bytes);
+        assert_eq!(std::fs::read(&save_file).unwrap(), b"PLAYER_SAVE_DO_NOT_TOUCH");
+
+        let out_dir = dir.join("out-seeds");
+        let dry_pull = reg.pull_seeds("desktop-local:pc-test", "0100000000abc000", &out_dir, true).unwrap();
+        assert_eq!(dry_pull.files.len(), 1);
+        assert_eq!(dry_pull.files[0].status, "planned");
+        assert!(!out_dir.join("alpha.seed").exists());
+
+        let pull1 = reg.pull_seeds("desktop-local:pc-test", "0100000000abc000", &out_dir, false).unwrap();
+        assert_eq!(pull1.pulled_count, 1);
+        assert_eq!(pull1.skipped_count, 0);
+        assert_eq!(std::fs::read(out_dir.join("alpha.seed")).unwrap(), b"ALPHA_SEED_V1");
+
+        let pull2 = reg.pull_seeds("desktop-local:pc-test", "0100000000ABC000", &out_dir, false).unwrap();
+        assert_eq!(pull2.pulled_count, 0);
+        assert_eq!(pull2.skipped_count, 1);
+        assert_eq!(pull2.files[0].status, "skipped_unchanged");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

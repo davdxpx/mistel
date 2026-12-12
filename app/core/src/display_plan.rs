@@ -10,7 +10,8 @@ use std::path::Path;
 use pnk::{parse_screen_config, ScreenConfig, ScreenFillGrade};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{read, Error, Result};
+use crate::content_patch::{decompress_yaz0, is_sarc, is_yaz0, Endian, SarcArchive, MAX_CONTENT_FILE_BYTES};
+use crate::error::{io_error, read, Error, Result};
 
 /// Reference 16:9 Switch display aspect ratio.
 pub const BASE_ASPECT: f64 = 16.0 / 9.0;
@@ -867,25 +868,401 @@ pub fn plan_display_from_config(
     })
 }
 
-/// Loads `display/screen.toml` (and optional panes JSON) from disk and computes a Native Screen Fill plan.
+/// Loads `display/screen.toml` (and optional panes JSON or Nintendo `.bflyt` layout) from disk
+/// and computes a Native Screen Fill plan.
 pub fn plan_display_from_files(
     screen_toml_path: &Path,
     aspect_spec: &str,
     mode: OperationMode,
     insets: SafeInsets,
     panes_json_path: Option<&Path>,
+    blyt_path: Option<&Path>,
 ) -> Result<DisplayPlanReport> {
+    if panes_json_path.is_some() && blyt_path.is_some() {
+        return Err(Error::Value("specify either panes_json_path or blyt_path, not both".into()));
+    }
     let screen_bytes = read(screen_toml_path)?;
     let config = parse_screen_config(&screen_bytes)?;
     let target = parse_aspect(aspect_spec)?;
-    let layout = match panes_json_path {
-        Some(p) => {
+    let layout = match (panes_json_path, blyt_path) {
+        (Some(p), None) => {
             let bytes = read(p)?;
             Some(parse_ui_layout_json(&bytes)?)
         }
-        None => None,
+        (None, Some(b)) => Some(extract_blyt_layout(b)?),
+        (None, None) => None,
+        (Some(_), Some(_)) => unreachable!(),
     };
     plan_display_from_config(&config, &target, mode, insets, layout.as_ref())
+}
+
+// ---------------------------------------------------------------------------
+// Nintendo BLYT (`FLYT`) read-only UI layout pane extractor
+// ---------------------------------------------------------------------------
+
+const MAX_BLYT_SECTIONS: usize = 4096;
+const MAX_BLYT_DEPTH: usize = 64;
+
+/// Section tag of a parsed `FLYT` layout pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlytPaneKind {
+    Pan1,
+    Pic1,
+    Txt1,
+    Wnd1,
+    Bnd1,
+    Prt1,
+}
+
+/// One parsed pane from a Nintendo `FLYT` (`.bflyt`) layout binary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlytPane {
+    pub kind: BlytPaneKind,
+    pub name: String,
+    pub flags: u8,
+    pub origin: u8,
+    pub translate: [f32; 3],
+    pub rotate: [f32; 3],
+    pub scale: [f32; 2],
+    pub size: [f32; 2],
+    pub depth: usize,
+    pub is_container: bool,
+    pub screen_rect: Rect,
+}
+
+/// Parsed Nintendo `FLYT` (`.bflyt`) layout binary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlytFile {
+    pub endian: Endian,
+    pub version: u32,
+    pub drawn_from_center: bool,
+    pub canvas_width: f64,
+    pub canvas_height: f64,
+    pub panes: Vec<BlytPane>,
+}
+
+/// Returns true if `data` begins with a `FLYT` layout header.
+pub fn is_blyt(data: &[u8]) -> bool {
+    data.len() >= 20 && &data[0..4] == b"FLYT"
+}
+
+fn read_blyt_f32(endian: Endian, bytes: &[u8]) -> f32 {
+    f32::from_bits(endian.read_u32(bytes))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BlytTransformFrame {
+    pane_idx: Option<usize>,
+    center_x: f64,
+    center_y: f64,
+    width: f64,
+    height: f64,
+    scale_x: f64,
+    scale_y: f64,
+}
+
+/// Parses a Nintendo `FLYT` (`.bflyt`) layout binary from untrusted bytes.
+pub fn parse_blyt_bytes(data: &[u8]) -> Result<BlytFile> {
+    if data.len() < 20 || &data[0..4] != b"FLYT" {
+        return Err(Error::Value("invalid BLYT header (expected FLYT)".into()));
+    }
+    let endian =
+        Endian::from_bom(data[4], data[5]).ok_or_else(|| Error::Value("invalid FLYT byte-order mark".into()))?;
+    let header_len = usize::from(endian.read_u16(&data[6..8]));
+    if header_len < 20 || header_len > data.len() {
+        return Err(Error::Value("invalid FLYT header length".into()));
+    }
+    let version = endian.read_u32(&data[8..12]);
+    let file_size = endian.read_u32(&data[12..16]) as usize;
+    if file_size > data.len() {
+        return Err(Error::Value("FLYT declared file size exceeds buffer".into()));
+    }
+    let section_count = usize::from(endian.read_u16(&data[16..18]));
+    if section_count > MAX_BLYT_SECTIONS {
+        return Err(Error::Value(format!("FLYT section count {section_count} exceeds limit")));
+    }
+
+    let limit = if file_size >= header_len { file_size } else { data.len() };
+    let mut pos = header_len;
+
+    let mut drawn_from_center = true;
+    let mut canvas_width = 1920.0f64;
+    let mut canvas_height = 1080.0f64;
+    let mut has_lyt1 = false;
+
+    let mut panes: Vec<BlytPane> = Vec::new();
+    let mut stack: Vec<BlytTransformFrame> = Vec::new();
+    let mut last_frame: Option<BlytTransformFrame> = None;
+
+    for sec_idx in 0..section_count {
+        if pos.checked_add(8).is_none_or(|end| end > limit) {
+            return Err(Error::Value(format!("truncated FLYT section {sec_idx} header")));
+        }
+        let magic = &data[pos..pos + 4];
+        let sec_size = endian.read_u32(&data[pos + 4..pos + 8]) as usize;
+        if sec_size < 8 {
+            return Err(Error::Value(format!("invalid FLYT section {sec_idx} size {sec_size}")));
+        }
+        let sec_end = pos.checked_add(sec_size).ok_or_else(|| Error::Value("FLYT section offset overflow".into()))?;
+        if sec_end > limit {
+            return Err(Error::Value(format!("truncated FLYT section {sec_idx} payload")));
+        }
+
+        if magic == b"lyt1" {
+            if sec_size < 20 {
+                return Err(Error::Value("truncated FLYT lyt1 section".into()));
+            }
+            drawn_from_center = data[pos + 8] != 0;
+            let cw = f64::from(read_blyt_f32(endian, &data[pos + 12..pos + 16]));
+            let ch = f64::from(read_blyt_f32(endian, &data[pos + 16..pos + 20]));
+            if !cw.is_finite() || !ch.is_finite() || cw <= 0.0 || ch <= 0.0 {
+                return Err(Error::Value(format!("invalid FLYT lyt1 canvas dimensions {cw}x{ch}")));
+            }
+            canvas_width = cw;
+            canvas_height = ch;
+            has_lyt1 = true;
+            last_frame = None;
+        } else if magic == b"pas1" {
+            if stack.len() >= MAX_BLYT_DEPTH {
+                return Err(Error::Value("FLYT pane nesting exceeds depth limit".into()));
+            }
+            let frame = last_frame.unwrap_or(BlytTransformFrame {
+                pane_idx: None,
+                center_x: 0.0,
+                center_y: 0.0,
+                width: canvas_width,
+                height: canvas_height,
+                scale_x: 1.0,
+                scale_y: 1.0,
+            });
+            if let Some(idx) = frame.pane_idx {
+                if let Some(p) = panes.get_mut(idx) {
+                    p.is_container = true;
+                }
+            }
+            stack.push(frame);
+            last_frame = None;
+        } else if magic == b"pae1" {
+            if stack.pop().is_none() {
+                return Err(Error::Value("unmatched FLYT pae1 section".into()));
+            }
+            last_frame = None;
+        } else if let Some(kind) = match magic {
+            b"pan1" => Some(BlytPaneKind::Pan1),
+            b"pic1" => Some(BlytPaneKind::Pic1),
+            b"txt1" => Some(BlytPaneKind::Txt1),
+            b"wnd1" => Some(BlytPaneKind::Wnd1),
+            b"bnd1" => Some(BlytPaneKind::Bnd1),
+            b"prt1" => Some(BlytPaneKind::Prt1),
+            _ => None,
+        } {
+            if sec_size < 0x54 {
+                return Err(Error::Value(format!("truncated FLYT pane section {sec_idx}")));
+            }
+            let flags = data[pos + 8];
+            let origin = data[pos + 9];
+            let name_raw = &data[pos + 0x0C..pos + 0x24];
+            let nul_pos = name_raw.iter().position(|&b| b == 0).unwrap_or(name_raw.len());
+            let name = String::from_utf8_lossy(&name_raw[..nul_pos]).into_owned();
+
+            let tx = read_blyt_f32(endian, &data[pos + 0x2C..pos + 0x30]);
+            let ty = read_blyt_f32(endian, &data[pos + 0x30..pos + 0x34]);
+            let tz = read_blyt_f32(endian, &data[pos + 0x34..pos + 0x38]);
+            let rx = read_blyt_f32(endian, &data[pos + 0x38..pos + 0x3C]);
+            let ry = read_blyt_f32(endian, &data[pos + 0x3C..pos + 0x40]);
+            let rz = read_blyt_f32(endian, &data[pos + 0x40..pos + 0x44]);
+            let sx = read_blyt_f32(endian, &data[pos + 0x44..pos + 0x48]);
+            let sy = read_blyt_f32(endian, &data[pos + 0x48..pos + 0x4C]);
+            let w = read_blyt_f32(endian, &data[pos + 0x4C..pos + 0x50]);
+            let h = read_blyt_f32(endian, &data[pos + 0x50..pos + 0x54]);
+
+            for (label, val) in [("tx", tx), ("ty", ty), ("sx", sx), ("sy", sy), ("w", w), ("h", h)] {
+                if !val.is_finite() {
+                    return Err(Error::Value(format!("non-finite FLYT pane {label} in {name:?}")));
+                }
+            }
+
+            let parent = stack.last().copied().unwrap_or(BlytTransformFrame {
+                pane_idx: None,
+                center_x: 0.0,
+                center_y: 0.0,
+                width: canvas_width,
+                height: canvas_height,
+                scale_x: 1.0,
+                scale_y: 1.0,
+            });
+            let pw = if parent.width > 0.0 { parent.width } else { canvas_width };
+            let ph = if parent.height > 0.0 { parent.height } else { canvas_height };
+
+            let ox = origin & 0x03;
+            let oy = (origin >> 2) & 0x03;
+            let px = (origin >> 4) & 0x03;
+            let py = (origin >> 6) & 0x03;
+
+            let anchor_x = match px {
+                1 => parent.center_x - pw / 2.0,
+                2 => parent.center_x + pw / 2.0,
+                _ => parent.center_x,
+            };
+            let anchor_y = match py {
+                1 => parent.center_y + ph / 2.0,
+                2 => parent.center_y - ph / 2.0,
+                _ => parent.center_y,
+            };
+
+            let orig_x = anchor_x + f64::from(tx) * parent.scale_x;
+            let orig_y = anchor_y + f64::from(ty) * parent.scale_y;
+            let world_sx = parent.scale_x * f64::from(sx);
+            let world_sy = parent.scale_y * f64::from(sy);
+            let sw = f64::from(w) * world_sx.abs();
+            let sh = f64::from(h) * world_sy.abs();
+
+            let cx = match ox {
+                1 => orig_x + sw / 2.0,
+                2 => orig_x - sw / 2.0,
+                _ => orig_x,
+            };
+            let cy = match oy {
+                1 => orig_y - sh / 2.0,
+                2 => orig_y + sh / 2.0,
+                _ => orig_y,
+            };
+
+            let (screen_x, screen_y) = if drawn_from_center {
+                ((canvas_width / 2.0) + cx - sw / 2.0, (canvas_height / 2.0) - cy - sh / 2.0)
+            } else {
+                (cx - sw / 2.0, cy - sh / 2.0)
+            };
+
+            let idx = panes.len();
+            panes.push(BlytPane {
+                kind,
+                name,
+                flags,
+                origin,
+                translate: [tx, ty, tz],
+                rotate: [rx, ry, rz],
+                scale: [sx, sy],
+                size: [w, h],
+                depth: stack.len(),
+                is_container: false,
+                screen_rect: Rect { x: round3(screen_x), y: round3(screen_y), w: round3(sw), h: round3(sh) },
+            });
+            last_frame = Some(BlytTransformFrame {
+                pane_idx: Some(idx),
+                center_x: cx,
+                center_y: cy,
+                width: sw,
+                height: sh,
+                scale_x: world_sx,
+                scale_y: world_sy,
+            });
+        } else {
+            last_frame = None;
+        }
+
+        pos = sec_end;
+    }
+
+    if !has_lyt1 && panes.is_empty() {
+        return Err(Error::Value("FLYT file contains neither lyt1 nor pane sections".into()));
+    }
+
+    Ok(BlytFile { endian, version, drawn_from_center, canvas_width, canvas_height, panes })
+}
+
+impl BlytFile {
+    /// Converts extracted `FLYT` panes into top-left 16:9 `UiLayoutInput` design panes.
+    pub fn to_ui_layout(&self) -> UiLayoutInput {
+        let mut seen = HashSet::new();
+        let mut out_panes = Vec::new();
+        for (i, pane) in self.panes.iter().enumerate() {
+            if pane.screen_rect.w <= 0.0 || pane.screen_rect.h <= 0.0 {
+                continue;
+            }
+            let base_id = if pane.name.trim().is_empty() { format!("pane_{i}") } else { pane.name.trim().to_string() };
+            let mut id = base_id.clone();
+            let mut suffix = 2usize;
+            while !seen.insert(id.clone()) {
+                id = format!("{base_id}#{suffix}");
+                suffix += 1;
+            }
+            let candidate = UiPaneInput {
+                id,
+                x: pane.screen_rect.x,
+                y: pane.screen_rect.y,
+                w: pane.screen_rect.w,
+                h: pane.screen_rect.h,
+                role: None,
+            };
+            let full_bleed = is_full_bleed(&candidate, self.canvas_width, self.canvas_height);
+            let role = if full_bleed && matches!(pane.kind, BlytPaneKind::Pic1 | BlytPaneKind::Pan1) {
+                Some("backdrop_cover".to_string())
+            } else {
+                Some("auto".to_string())
+            };
+            out_panes.push(UiPaneInput { role, ..candidate });
+        }
+        UiLayoutInput {
+            design_width: Some(self.canvas_width),
+            design_height: Some(self.canvas_height),
+            panes: out_panes,
+        }
+    }
+}
+
+/// Reads a `.bflyt` or `<archive.sarc|.szs>!<member.bflyt>` layout and converts it to [`UiLayoutInput`].
+pub fn extract_blyt_layout(path: &Path) -> Result<UiLayoutInput> {
+    let (file_path, inner_member) = if path.exists() {
+        (path.to_path_buf(), None)
+    } else if let Some((outer, inner)) = path.to_string_lossy().split_once('!') {
+        if inner.trim().is_empty() {
+            return Err(Error::Value(format!("empty archive member path in {}", path.display())));
+        }
+        (Path::new(outer).to_path_buf(), Some(inner.to_string()))
+    } else {
+        (path.to_path_buf(), None)
+    };
+
+    let meta = std::fs::metadata(&file_path).map_err(|e| io_error(&file_path, &e))?;
+    if meta.len() > MAX_CONTENT_FILE_BYTES as u64 {
+        return Err(Error::Value(format!(
+            "{} exceeds {} byte layout file limit",
+            file_path.display(),
+            MAX_CONTENT_FILE_BYTES
+        )));
+    }
+    let raw = read(&file_path)?;
+    let unwrapped = if is_yaz0(&raw) { decompress_yaz0(&raw)?.0 } else { raw };
+
+    let blyt_bytes = if is_sarc(&unwrapped) {
+        let member = inner_member.as_deref().ok_or_else(|| {
+            Error::Value(format!(
+                "{} is a SARC/SZS archive; specify !<member.bflyt> to extract a layout",
+                file_path.display()
+            ))
+        })?;
+        let sarc = SarcArchive::parse(&unwrapped)?;
+        let idx = sarc
+            .find_entry_index(member)
+            .ok_or_else(|| Error::Value(format!("layout member {member:?} not found in {}", file_path.display())))?;
+        let data = &sarc.entries[idx].data;
+        if is_yaz0(data) {
+            decompress_yaz0(data)?.0
+        } else {
+            data.clone()
+        }
+    } else {
+        if inner_member.is_some() {
+            return Err(Error::Value(format!("{} is not a SARC/SZS archive", file_path.display())));
+        }
+        unwrapped
+    };
+
+    Ok(parse_blyt_bytes(&blyt_bytes)?.to_ui_layout())
 }
 
 #[cfg(test)]
@@ -1184,5 +1561,229 @@ grade = "pillarbox-ui"
         // Pause box stays centered vertically (pad_y = 180 -> 390 + 180 = 570).
         assert_eq!(by_id["pause_box"].anchor, "center");
         assert!(approx(by_id["pause_box"].placed.y, 570.0));
+    }
+
+    fn write_flyt_f32(endian: Endian, v: f32, out: &mut Vec<u8>) {
+        endian.write_u32(v.to_bits(), out);
+    }
+
+    fn build_flyt_section_pan_like(
+        endian: Endian,
+        magic: &[u8; 4],
+        name: &str,
+        flags: u8,
+        origin: u8,
+        pos: [f32; 2],
+        size: [f32; 2],
+    ) -> Vec<u8> {
+        let [tx, ty] = pos;
+        let [w, h] = size;
+        let mut s = Vec::with_capacity(0x54);
+        s.extend_from_slice(magic);
+        endian.write_u32(0x54, &mut s);
+        s.push(flags);
+        s.push(origin);
+        s.push(255); // alpha
+        s.push(0); // pane_mag_flags
+        let mut name_buf = [0u8; 24];
+        let bytes = name.as_bytes();
+        let copy_len = bytes.len().min(23);
+        name_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        s.extend_from_slice(&name_buf);
+        s.extend_from_slice(&[0u8; 8]); // userdata
+        write_flyt_f32(endian, tx, &mut s);
+        write_flyt_f32(endian, ty, &mut s);
+        write_flyt_f32(endian, 0.0, &mut s); // tz
+        write_flyt_f32(endian, 0.0, &mut s); // rx
+        write_flyt_f32(endian, 0.0, &mut s); // ry
+        write_flyt_f32(endian, 0.0, &mut s); // rz
+        write_flyt_f32(endian, 1.0, &mut s); // sx
+        write_flyt_f32(endian, 1.0, &mut s); // sy
+        write_flyt_f32(endian, w, &mut s);
+        write_flyt_f32(endian, h, &mut s);
+        s
+    }
+
+    fn build_synthetic_flyt(endian: Endian, canvas_w: f32, canvas_h: f32) -> Vec<u8> {
+        let mut sections: Vec<Vec<u8>> = Vec::new();
+        // lyt1 (20 bytes)
+        let mut lyt1 = Vec::new();
+        lyt1.extend_from_slice(b"lyt1");
+        endian.write_u32(20, &mut lyt1);
+        lyt1.push(1); // drawn_from_center = true
+        lyt1.extend_from_slice(&[0u8; 3]);
+        write_flyt_f32(endian, canvas_w, &mut lyt1);
+        write_flyt_f32(endian, canvas_h, &mut lyt1);
+        sections.push(lyt1);
+
+        // RootPane (pan1, full canvas container)
+        sections.push(build_flyt_section_pan_like(
+            endian,
+            b"pan1",
+            "RootPane",
+            1,
+            0x00,
+            [0.0, 0.0],
+            [canvas_w, canvas_h],
+        ));
+        let mut pas1 = Vec::new();
+        pas1.extend_from_slice(b"pas1");
+        endian.write_u32(8, &mut pas1);
+        sections.push(pas1.clone());
+
+        // Full-bleed backdrop pic1
+        sections.push(build_flyt_section_pan_like(
+            endian,
+            b"pic1",
+            "P_Backdrop",
+            1,
+            0x00,
+            [0.0, 0.0],
+            [canvas_w, canvas_h],
+        ));
+
+        // Top-left HUD container pan1 (center-origin offset from center)
+        let tl_w = 320.0;
+        let tl_h = 64.0;
+        let tl_x = 32.0;
+        let tl_y = 24.0;
+        let tl_tx = (tl_x + tl_w / 2.0) - canvas_w / 2.0;
+        let tl_ty = canvas_h / 2.0 - (tl_y + tl_h / 2.0);
+        sections.push(build_flyt_section_pan_like(
+            endian,
+            b"pan1",
+            "N_HudTopLeft",
+            1,
+            0x00,
+            [tl_tx, tl_ty],
+            [tl_w, tl_h],
+        ));
+
+        // Bottom-right HUD text using explicit parent/own Right+Bottom origin (0xAA)
+        let br_origin = (2 << 6) | (2 << 4) | (2 << 2) | 2;
+        sections.push(build_flyt_section_pan_like(
+            endian,
+            b"txt1",
+            "T_Minimap",
+            1,
+            br_origin,
+            [-24.0, 24.0],
+            [240.0, 160.0],
+        ));
+
+        // Center-anchored window wnd1
+        sections.push(build_flyt_section_pan_like(
+            endian,
+            b"wnd1",
+            "W_CenterDialog",
+            1,
+            0x00,
+            [0.0, 0.0],
+            [520.0, 260.0],
+        ));
+
+        let mut pae1 = Vec::new();
+        pae1.extend_from_slice(b"pae1");
+        endian.write_u32(8, &mut pae1);
+        sections.push(pae1);
+
+        let body_len: usize = sections.iter().map(Vec::len).sum();
+        let total_size = (20 + body_len) as u32;
+        let mut out = Vec::with_capacity(total_size as usize);
+        out.extend_from_slice(b"FLYT");
+        out.extend_from_slice(&endian.bom_bytes());
+        endian.write_u16(20, &mut out);
+        endian.write_u32(0x0502_0000, &mut out);
+        endian.write_u32(total_size, &mut out);
+        endian.write_u16(sections.len() as u16, &mut out);
+        endian.write_u16(0, &mut out);
+        for sec in sections {
+            out.extend_from_slice(&sec);
+        }
+        out
+    }
+
+    #[test]
+    fn blyt_parses_le_and_be_and_reanchors_20_9_and_4_3_with_insets() {
+        for (endian, cw, ch) in [(Endian::Little, 1280.0f32, 720.0f32), (Endian::Big, 1920.0f32, 1080.0f32)] {
+            let flyt_bytes = build_synthetic_flyt(endian, cw, ch);
+            assert!(is_blyt(&flyt_bytes));
+            let parsed = parse_blyt_bytes(&flyt_bytes).unwrap();
+            assert_eq!(parsed.endian, endian);
+            assert!(approx(parsed.canvas_width, f64::from(cw)));
+            assert!(approx(parsed.canvas_height, f64::from(ch)));
+            assert!(parsed.panes[0].is_container);
+            assert_eq!(parsed.panes.len(), 5);
+
+            let layout = parsed.to_ui_layout();
+            assert_eq!(layout.design_width, Some(f64::from(cw)));
+            assert_eq!(layout.design_height, Some(f64::from(ch)));
+            assert_eq!(layout.panes[0].role.as_deref(), Some("backdrop_cover"));
+            assert_eq!(layout.panes[1].role.as_deref(), Some("backdrop_cover"));
+            assert_eq!(layout.panes[2].role.as_deref(), Some("auto"));
+            assert_eq!(layout.panes[3].role.as_deref(), Some("auto"));
+            assert_eq!(layout.panes[4].role.as_deref(), Some("auto"));
+
+            let cfg = full_screen_config();
+            let insets = SafeInsets { left: 0.05, top: 0.0, right: 0.02, bottom: 0.02 };
+            let plan_20_9 = plan_display_from_config(
+                &cfg,
+                &parse_aspect("20:9").unwrap(),
+                OperationMode::Docked,
+                insets,
+                Some(&layout),
+            )
+            .unwrap();
+            let ui20 = plan_20_9.ui.as_ref().unwrap();
+            let map20: HashMap<&str, &PlannedUiPane> = ui20.panes.iter().map(|p| (p.id.as_str(), p)).collect();
+            assert_eq!(map20["P_Backdrop"].anchor, "full_bleed_cover");
+            assert_eq!(map20["N_HudTopLeft"].anchor, "top_left");
+            assert!(map20["N_HudTopLeft"].safe_area_clamped);
+            assert_eq!(map20["T_Minimap"].anchor, "bottom_right");
+            assert!(map20["T_Minimap"].safe_area_clamped);
+            assert_eq!(map20["W_CenterDialog"].anchor, "center");
+
+            let plan_4_3 = plan_display_from_config(
+                &cfg,
+                &parse_aspect("4:3").unwrap(),
+                OperationMode::Handheld,
+                SafeInsets::default(),
+                Some(&layout),
+            )
+            .unwrap();
+            let ui43 = plan_4_3.ui.as_ref().unwrap();
+            let map43: HashMap<&str, &PlannedUiPane> = ui43.panes.iter().map(|p| (p.id.as_str(), p)).collect();
+            assert_eq!(map43["P_Backdrop"].anchor, "full_bleed_cover");
+            assert_eq!(map43["N_HudTopLeft"].anchor, "top_left");
+            assert_eq!(map43["T_Minimap"].anchor, "bottom_right");
+            assert!(map43["T_Minimap"].delta_y > 100.0);
+        }
+    }
+
+    #[test]
+    fn blyt_extracts_from_nested_szs_sarc_archive() {
+        let dir = std::env::temp_dir().join(format!("mistel-blyt-szs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let flyt = build_synthetic_flyt(Endian::Little, 1280.0, 720.0);
+        let mut sarc = SarcArchive::new(Endian::Little);
+        sarc.add_entry("blyt/HudMain.bflyt", flyt);
+        let szs = crate::content_patch::compress_yaz0(&sarc.serialize().unwrap(), 0x2000, 0).unwrap();
+        let szs_path = dir.join("Hud.szs");
+        std::fs::write(&szs_path, &szs).unwrap();
+
+        let spec_path = std::path::PathBuf::from(format!("{}!blyt/HudMain.bflyt", szs_path.display()));
+        let layout = extract_blyt_layout(&spec_path).unwrap();
+        assert_eq!(layout.design_width, Some(1280.0));
+        assert_eq!(layout.design_height, Some(720.0));
+        assert_eq!(layout.panes.len(), 5);
+        assert_eq!(layout.panes[2].id, "N_HudTopLeft");
+        assert!(approx(layout.panes[2].x, 32.0));
+        assert!(approx(layout.panes[2].y, 24.0));
+
+        assert!(parse_blyt_bytes(b"FLYT\xFF\xFE\x14\x00").is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

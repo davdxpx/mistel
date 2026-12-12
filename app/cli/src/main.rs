@@ -16,7 +16,7 @@ use mistel_core::display_plan::DisplayPlanReport;
 use mistel_core::dump::DumpReport;
 use mistel_core::kit_export::KitExportReport;
 use mistel_core::kit_verify::{KitDiffReport, KitVerifyReport};
-use mistel_core::lab::LabDiscoveryReport;
+use mistel_core::lab::{LabDiscoveryReport, LabPullReport, LabPushReport};
 use mistel_core::targets::{TargetInfo, UniversalExportReport, UniversalVerifyReport};
 use serde_json::{json, Value};
 
@@ -32,8 +32,10 @@ Usage:
   mistel-cli diff-kit <old.pnk> <new.pnk> [--json]
   mistel-cli dump inspect <dir> [--json]
   mistel-cli lab targets [--json]
+  mistel-cli lab push <artifact> --target <id> [--dry-run] [--json]
+  mistel-cli lab pull-seeds --target <id> --title <title_id> --out <dir> [--dry-run] [--json]
   mistel-cli check <file.mncf> [--json]
-  mistel-cli display plan <screen.toml> --aspect <ratio> [--mode handheld|docked] [--insets l,t,r,b] [--panes <panes.json>] [--json]
+  mistel-cli display plan <screen.toml> --aspect <ratio> [--mode handheld|docked] [--insets l,t,r,b] [--panes <panes.json>] [--blyt <file.bflyt|file.szs!layout.bflyt>] [--json]
   mistel-cli content list <file> [--inner <member>] [--json]
   mistel-cli content preview --target <orig-file> --recipe <r1.toml> [--recipe <r2.toml> ...] [--feature <name> ...] [--locale <lang>] [--json]
   mistel-cli content apply --input <orig-file> --output <overlay-out> --recipe <r1.toml> [--recipe <r2.toml> ...] [--feature <name> ...] [--locale <lang>] [--json]
@@ -112,6 +114,46 @@ fn print_lab_text(report: &LabDiscoveryReport) {
     for d in &report.diagnostics {
         println!("note: {d}");
     }
+}
+
+fn print_lab_push_text(report: &LabPushReport) {
+    println!("ok: {}", report.ok);
+    println!(
+        "target: {} ({:?}, pushed={}, dry_run={})",
+        report.target_id, report.kind, report.pushed, report.dry_run
+    );
+    println!(
+        "artifact: {} ({}, {} bytes, sha256={})",
+        report.artifact_path, report.artifact_kind, report.bytes, report.sha256
+    );
+    println!("destination: {}", report.destination);
+    println!(
+        "save_isolation: {} ({})",
+        report.save_isolation.env_var, report.save_isolation.strategy
+    );
+    println!("note: {}", report.note);
+}
+
+fn print_lab_pull_text(report: &LabPullReport) {
+    println!("ok: {}", report.ok);
+    println!(
+        "target: {} ({:?}, title_id={}, dry_run={})",
+        report.target_id, report.kind, report.title_id, report.dry_run
+    );
+    println!("out_dir: {}", report.out_dir);
+    println!(
+        "summary: pulled={}, skipped={}, total={}",
+        report.pulled_count,
+        report.skipped_count,
+        report.files.len()
+    );
+    for f in &report.files {
+        println!(
+            "  {} [{}]: {} bytes (sha256={}) -> {}",
+            f.name, f.status, f.bytes, f.sha256, f.local_path
+        );
+    }
+    println!("note: {}", report.note);
 }
 
 fn print_kit_text(report: &KitVerifyReport) {
@@ -481,6 +523,143 @@ fn run(args: &[String]) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("mistel-cli lab targets: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["lab", "push", rest @ ..] => {
+            let mut artifact: Option<&str> = None;
+            let mut target: Option<&str> = None;
+            let mut dry_run = false;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--dry-run" {
+                    dry_run = true;
+                    i += 1;
+                } else if arg == "--target" || arg == "-t" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli lab push: {arg} requires <id>");
+                        return ExitCode::from(2);
+                    }
+                    target = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg.starts_with('-') || artifact.is_some() {
+                    eprintln!("mistel-cli lab push: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    artifact = Some(arg);
+                    i += 1;
+                }
+            }
+            let Some(artifact) = artifact else {
+                eprintln!("mistel-cli lab push: missing <artifact>");
+                return ExitCode::from(2);
+            };
+            let Some(target) = target else {
+                eprintln!("mistel-cli lab push: missing --target <id>");
+                return ExitCode::from(2);
+            };
+            match call_tool(
+                &ctx,
+                "lab.push_artifact",
+                json!({
+                    "target": target,
+                    "artifact": artifact,
+                    "dry_run": dry_run
+                }),
+            ) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<LabPushReport>(val) {
+                        print_lab_push_text(&rep);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli lab push: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["lab", "pull-seeds", rest @ ..] => {
+            let mut target: Option<&str> = None;
+            let mut title_id: Option<&str> = None;
+            let mut out_dir: Option<&str> = None;
+            let mut dry_run = false;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--dry-run" {
+                    dry_run = true;
+                    i += 1;
+                } else if arg == "--target" || arg == "-t" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli lab pull-seeds: {arg} requires <id>");
+                        return ExitCode::from(2);
+                    }
+                    target = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--title" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli lab pull-seeds: --title requires <title_id>");
+                        return ExitCode::from(2);
+                    }
+                    title_id = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--out" || arg == "-o" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli lab pull-seeds: {arg} requires <dir>");
+                        return ExitCode::from(2);
+                    }
+                    out_dir = Some(rest[i + 1]);
+                    i += 2;
+                } else {
+                    eprintln!("mistel-cli lab pull-seeds: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                }
+            }
+            let Some(target) = target else {
+                eprintln!("mistel-cli lab pull-seeds: missing --target <id>");
+                return ExitCode::from(2);
+            };
+            let Some(title_id) = title_id else {
+                eprintln!("mistel-cli lab pull-seeds: missing --title <title_id>");
+                return ExitCode::from(2);
+            };
+            let Some(out_dir) = out_dir else {
+                eprintln!("mistel-cli lab pull-seeds: missing --out <dir>");
+                return ExitCode::from(2);
+            };
+            match call_tool(
+                &ctx,
+                "lab.pull_seeds",
+                json!({
+                    "target": target,
+                    "title_id": title_id,
+                    "out_dir": out_dir,
+                    "dry_run": dry_run
+                }),
+            ) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<LabPullReport>(val) {
+                        print_lab_pull_text(&rep);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli lab pull-seeds: {e}");
                     ExitCode::from(1)
                 }
             }
@@ -862,6 +1041,7 @@ fn run(args: &[String]) -> ExitCode {
             let mut mode: Option<&str> = None;
             let mut insets: Option<&str> = None;
             let mut panes: Option<&str> = None;
+            let mut blyt: Option<&str> = None;
             let mut as_json = false;
             let mut i = 0;
             while i < rest.len() {
@@ -897,6 +1077,13 @@ fn run(args: &[String]) -> ExitCode {
                     }
                     panes = Some(rest[i + 1]);
                     i += 2;
+                } else if arg == "--blyt" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli display plan: --blyt requires <file.bflyt|file.szs!layout.bflyt>");
+                        return ExitCode::from(2);
+                    }
+                    blyt = Some(rest[i + 1]);
+                    i += 2;
                 } else if arg.starts_with('-') || screen_toml.is_some() {
                     eprintln!("mistel-cli display plan: unexpected argument {arg:?}");
                     return ExitCode::from(2);
@@ -924,6 +1111,9 @@ fn run(args: &[String]) -> ExitCode {
             }
             if let Some(p) = panes {
                 params.insert("panes_json_path".to_string(), json!(p));
+            }
+            if let Some(b) = blyt {
+                params.insert("blyt_path".to_string(), json!(b));
             }
             match call_tool(&ctx, "display.plan", Value::Object(params)) {
                 Ok(val) => {
