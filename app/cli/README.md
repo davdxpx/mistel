@@ -12,13 +12,17 @@ mistel-cli verify-kit <file.pnk> [--dump <dir>] [--trust <file>] [--json]
 mistel-cli export peanuts <project-dir> -o <out.pnk> [--dry-run] [--json]
 mistel-cli diff-kit <old.pnk> <new.pnk> [--json]
 mistel-cli display plan <screen.toml> --aspect <ratio> [--mode handheld|docked] [--insets l,t,r,b] [--panes <panes.json>] [--json]
+mistel-cli content list <file> [--inner <member>] [--json]
+mistel-cli content preview --target <orig-file> --recipe <r1.toml> [--recipe <r2.toml> ...] [--feature <name> ...] [--locale <lang>] [--json]
+mistel-cli content apply --input <orig-file> --output <overlay-out> --recipe <r1.toml> [--recipe <r2.toml> ...] [--feature <name> ...] [--locale <lang>] [--json]
 mistel-cli mcp
 ```
 
 ## Security boundaries
 
-- Safe local inspection, verification, diffing, display planning, and unsigned kit export tools only (`dump.inspect`, `lab.targets`, `check.file`, `kit.verify`, `kit.export`, `kit.diff`, `display.plan`).
-- No signing tool, no OS keychain or private key access, and no release-package push.
+- Safe local inspection, verification, diffing, display planning, content preview, and unsigned kit export tools only (`dump.inspect`, `lab.targets`, `check.file`, `kit.verify`, `kit.export`, `kit.diff`, `display.plan`, `content.list`, `content.preview`).
+- No signing tool, no OS keychain or private key access, no dump mutation over MCP, and no release-package push.
+- `content apply` writes atomically to `--output` and refuses if `--output` resolves to `--input`.
 - `kit.export` always produces unsigned `.pnk` archives and rejects game binaries, archives, and keys.
 - Android ADB target validation allows only debuggable `dev.nxnative.android.test.peanuts` and `dev.nxnative.android.peanutsdev`, with `DM_SAVE` isolation.
 

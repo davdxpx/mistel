@@ -5,9 +5,13 @@
 mod mcp;
 
 use std::io;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use mistel_core::agent::{call_tool, AgentContext};
+use mistel_core::content_patch::{
+    apply_content_recipes, ContentApplyReport, ContentListReport, ContentMergeReport, MergeOptions,
+};
 use mistel_core::display_plan::DisplayPlanReport;
 use mistel_core::dump::DumpReport;
 use mistel_core::kit_export::KitExportReport;
@@ -26,6 +30,9 @@ Usage:
   mistel-cli export peanuts <project-dir> -o <out.pnk> [--dry-run] [--json]
   mistel-cli diff-kit <old.pnk> <new.pnk> [--json]
   mistel-cli display plan <screen.toml> --aspect <ratio> [--mode handheld|docked] [--insets l,t,r,b] [--panes <panes.json>] [--json]
+  mistel-cli content list <file> [--inner <member>] [--json]
+  mistel-cli content preview --target <orig-file> --recipe <r1.toml> [--recipe <r2.toml> ...] [--feature <name> ...] [--locale <lang>] [--json]
+  mistel-cli content apply --input <orig-file> --output <overlay-out> --recipe <r1.toml> [--recipe <r2.toml> ...] [--feature <name> ...] [--locale <lang>] [--json]
   mistel-cli mcp
   mistel-cli --help
   mistel-cli --version";
@@ -278,6 +285,71 @@ fn print_display_plan_text(report: &DisplayPlanReport) {
     }
 }
 
+fn print_content_list_text(report: &ContentListReport) {
+    println!("path: {}", report.path);
+    if let Some(inner) = &report.inner_path {
+        println!("inner: {inner}");
+    }
+    println!(
+        "format: {} (yaz0={}, endian={}, entries={})",
+        report.format,
+        report.was_yaz0,
+        report.endian.as_deref().unwrap_or("none"),
+        report.entry_count
+    );
+    println!("sha256: {}", report.sha256);
+    for m in &report.archive_members {
+        println!("  member {}: {} bytes ({})", m.name, m.size, m.format);
+    }
+    for (k, v) in &report.entries {
+        println!("  {k} = {v}");
+    }
+}
+
+fn print_content_merge_text(report: &ContentMergeReport) {
+    println!(
+        "ok: {} (format={}, yaz0={}, changed={})",
+        report.ok, report.format, report.was_yaz0, report.changed
+    );
+    println!("input_sha256: {}", report.input_sha256);
+    println!("output_sha256: {}", report.output_sha256);
+    for r in &report.applied_recipes {
+        println!(
+            "  applied {} [{}]: {} ({} entries)",
+            r.id, r.layer, r.kind, r.entry_count
+        );
+    }
+    for s in &report.skipped_recipes {
+        println!(
+            "  skipped {} [{}]: {} ({})",
+            s.id, s.layer, s.reason, s.detail
+        );
+    }
+    for d in &report.diffs {
+        println!(
+            "  diff {} [{}] {}: {:?} -> {:?}",
+            d.target, d.recipe_id, d.key, d.before, d.after
+        );
+    }
+    for c in &report.conflicts {
+        println!(
+            "  conflict {} key {:?}: {} overrides {} ({:?} -> {:?})",
+            c.target, c.key, c.winner_recipe_id, c.loser_recipe_id, c.previous_value, c.new_value
+        );
+    }
+    for w in &report.warnings {
+        println!("warning: {w}");
+    }
+}
+
+fn print_content_apply_text(report: &ContentApplyReport) {
+    println!("input: {}", report.input_path);
+    println!(
+        "output: {} (written={}, bytes={})",
+        report.output_path, report.written, report.output_bytes
+    );
+    print_content_merge_text(&report.merge);
+}
 fn run(args: &[String]) -> ExitCode {
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
@@ -648,6 +720,218 @@ fn run(args: &[String]) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("mistel-cli display plan: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["content", "list", rest @ ..] => {
+            let mut file: Option<&str> = None;
+            let mut inner: Option<&str> = None;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--inner" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli content list: --inner requires <member>");
+                        return ExitCode::from(2);
+                    }
+                    inner = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg.starts_with('-') || file.is_some() {
+                    eprintln!("mistel-cli content list: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    file = Some(arg);
+                    i += 1;
+                }
+            }
+            let Some(file) = file else {
+                eprintln!("mistel-cli content list: missing <file>");
+                return ExitCode::from(2);
+            };
+            let mut params = serde_json::Map::new();
+            params.insert("path".to_string(), json!(file));
+            if let Some(m) = inner {
+                params.insert("inner".to_string(), json!(m));
+            }
+            match call_tool(&ctx, "content.list", Value::Object(params)) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<ContentListReport>(val) {
+                        print_content_list_text(&rep);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli content list: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["content", "preview", rest @ ..] => {
+            let mut target: Option<&str> = None;
+            let mut recipes: Vec<&str> = Vec::new();
+            let mut features: Vec<&str> = Vec::new();
+            let mut locale: Option<&str> = None;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--target" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli content preview: --target requires <orig-file>");
+                        return ExitCode::from(2);
+                    }
+                    target = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--recipe" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli content preview: --recipe requires <file.toml>");
+                        return ExitCode::from(2);
+                    }
+                    recipes.push(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--feature" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli content preview: --feature requires <name>");
+                        return ExitCode::from(2);
+                    }
+                    features.push(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--locale" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli content preview: --locale requires <lang>");
+                        return ExitCode::from(2);
+                    }
+                    locale = Some(rest[i + 1]);
+                    i += 2;
+                } else {
+                    eprintln!("mistel-cli content preview: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                }
+            }
+            let Some(target) = target else {
+                eprintln!("mistel-cli content preview: missing --target <orig-file>");
+                return ExitCode::from(2);
+            };
+            if recipes.is_empty() {
+                eprintln!("mistel-cli content preview: missing --recipe <r1.toml>");
+                return ExitCode::from(2);
+            }
+            let mut params = serde_json::Map::new();
+            params.insert("target".to_string(), json!(target));
+            params.insert("recipes".to_string(), json!(recipes));
+            if !features.is_empty() {
+                params.insert("features".to_string(), json!(features));
+            }
+            if let Some(loc) = locale {
+                params.insert("locale".to_string(), json!(loc));
+            }
+            match call_tool(&ctx, "content.preview", Value::Object(params)) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<ContentMergeReport>(val) {
+                        print_content_merge_text(&rep);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli content preview: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["content", "apply", rest @ ..] => {
+            let mut input: Option<&str> = None;
+            let mut output: Option<&str> = None;
+            let mut recipes: Vec<PathBuf> = Vec::new();
+            let mut features: Vec<String> = Vec::new();
+            let mut locale: Option<&str> = None;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--input" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli content apply: --input requires <orig-file>");
+                        return ExitCode::from(2);
+                    }
+                    input = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--output" || arg == "-o" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli content apply: {arg} requires <overlay-out>");
+                        return ExitCode::from(2);
+                    }
+                    output = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--recipe" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli content apply: --recipe requires <file.toml>");
+                        return ExitCode::from(2);
+                    }
+                    recipes.push(PathBuf::from(rest[i + 1]));
+                    i += 2;
+                } else if arg == "--feature" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli content apply: --feature requires <name>");
+                        return ExitCode::from(2);
+                    }
+                    features.push(rest[i + 1].to_string());
+                    i += 2;
+                } else if arg == "--locale" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli content apply: --locale requires <lang>");
+                        return ExitCode::from(2);
+                    }
+                    locale = Some(rest[i + 1]);
+                    i += 2;
+                } else {
+                    eprintln!("mistel-cli content apply: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                }
+            }
+            let Some(input) = input else {
+                eprintln!("mistel-cli content apply: missing --input <orig-file>");
+                return ExitCode::from(2);
+            };
+            let Some(output) = output else {
+                eprintln!("mistel-cli content apply: missing --output <overlay-out>");
+                return ExitCode::from(2);
+            };
+            if recipes.is_empty() {
+                eprintln!("mistel-cli content apply: missing --recipe <r1.toml>");
+                return ExitCode::from(2);
+            }
+            let mut opts = MergeOptions::with_features(features);
+            if let Some(loc) = locale {
+                opts.locale = loc.to_string();
+            }
+            match apply_content_recipes(Path::new(input), Path::new(output), &recipes, &opts) {
+                Ok(rep) => {
+                    if as_json {
+                        if let Ok(val) = serde_json::to_value(&rep) {
+                            print_json(&val);
+                        }
+                    } else {
+                        print_content_apply_text(&rep);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli content apply: {e}");
                     ExitCode::from(1)
                 }
             }

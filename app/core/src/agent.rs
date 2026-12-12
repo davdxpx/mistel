@@ -1,16 +1,18 @@
 //! Unified JSON tool registry and dispatcher shared by `mistel-cli` and the local MCP server.
 //!
 //! Security guardrails enforced unconditionally:
-//! - Safe local inspection, verification, diffing, display planning, and unsigned kit export tools only
-//!   (`dump.inspect`, `lab.targets`, `check.file`, `kit.verify`, `kit.export`, `kit.diff`, `display.plan`).
-//! - No signing tools, no private-key or OS keychain access, and no release-package push.
+//! - Safe local inspection, verification, diffing, display planning, content preview, and unsigned kit export tools only
+//!   (`dump.inspect`, `lab.targets`, `check.file`, `kit.verify`, `kit.export`, `kit.diff`,
+//!   `display.plan`, `content.list`, `content.preview`).
+//! - No signing tools, no private-key or OS keychain access, no dump mutation, and no release-package push.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::check;
+use crate::content_patch::{self, MergeOptions};
 use crate::display_plan::{self, OperationMode, SafeInsets};
 use crate::dump;
 use crate::kit_export::{self, ExportOptions};
@@ -232,6 +234,55 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "content.list".to_string(),
+            description: "List entries inside a local .msbt, .sarc/.szs, .json, or .ini file from a user's dump in strictly read-only mode.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the local content file (or <archive>!<inner> path for SARC/SZS archives)."
+                    },
+                    "inner": {
+                        "type": "string",
+                        "description": "Optional inner member path inside a .sarc/.szs archive."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "content.preview".to_string(),
+            description: "Dry-run 1..N mistel-content-patch/1 recipe files against a local original file with optional active feature flags, returning key diffs, conflicts, and output SHA-256 without modifying any file on disk.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Path to the untouched local original file (read-only)."
+                    },
+                    "recipes": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "description": "List of paths to mistel-content-patch/1 TOML recipe files."
+                    },
+                    "features": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional active feature flag names (for example, peanuts_online)."
+                    },
+                    "locale": {
+                        "type": "string",
+                        "description": "Optional preferred locale for localized recipe entries (default: en)."
+                    }
+                },
+                "required": ["target", "recipes"],
+                "additionalProperties": false
+            }),
+        },
     ];
     debug_assert!(tools.iter().all(|t| !is_forbidden_tool_name(&t.name)));
     tools
@@ -298,6 +349,46 @@ fn optional_insets(args: &Value, field: &str) -> std::result::Result<SafeInsets,
         Some(_) => Err(ToolError::InvalidArguments(format!(
             "field {field:?} must be a \"left,top,right,bottom\" string or an insets object"
         ))),
+    }
+}
+
+fn required_string_list(args: &Value, field: &str) -> std::result::Result<Vec<String>, ToolError> {
+    let obj =
+        args.as_object().ok_or_else(|| ToolError::InvalidArguments("tool arguments must be a JSON object".into()))?;
+    let arr = obj
+        .get(field)
+        .and_then(Value::as_array)
+        .ok_or_else(|| ToolError::InvalidArguments(format!("missing required string array field {field:?}")))?;
+    if arr.is_empty() {
+        return Err(ToolError::InvalidArguments(format!("field {field:?} must contain at least one item")));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s =
+            item.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                ToolError::InvalidArguments(format!("field {field:?} must contain non-empty strings"))
+            })?;
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+fn optional_string_list(args: &Value, field: &str) -> std::result::Result<Vec<String>, ToolError> {
+    let obj =
+        args.as_object().ok_or_else(|| ToolError::InvalidArguments("tool arguments must be a JSON object".into()))?;
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                    ToolError::InvalidArguments(format!("field {field:?} must contain non-empty strings"))
+                })?;
+                out.push(s.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(ToolError::InvalidArguments(format!("field {field:?} must be an array of strings"))),
     }
 }
 
@@ -381,6 +472,25 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
             .map_err(|e| ToolError::Execution(e.to_string()))?;
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
         }
+        "content.list" => {
+            let path = required_string(&args, "path")?;
+            let inner = optional_string(&args, "inner")?;
+            let report = content_patch::list_content_file(Path::new(path), inner)
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "content.preview" => {
+            let target = required_string(&args, "target")?;
+            let recipes: Vec<PathBuf> =
+                required_string_list(&args, "recipes")?.into_iter().map(PathBuf::from).collect();
+            let features = optional_string_list(&args, "features")?;
+            let locale = optional_string(&args, "locale")?.unwrap_or("en").to_string();
+            let mut opts = MergeOptions::with_features(features);
+            opts.locale = locale;
+            let report = content_patch::preview_content_recipes(Path::new(target), &recipes, &opts)
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
         _ => Err(ToolError::UnknownTool(format!("unknown tool {name:?}"))),
     }
 }
@@ -395,7 +505,17 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["dump.inspect", "lab.targets", "check.file", "kit.verify", "kit.export", "kit.diff", "display.plan"]
+            vec![
+                "dump.inspect",
+                "lab.targets",
+                "check.file",
+                "kit.verify",
+                "kit.export",
+                "kit.diff",
+                "display.plan",
+                "content.list",
+                "content.preview",
+            ]
         );
         for name in &names {
             assert!(!is_forbidden_tool_name(name));
