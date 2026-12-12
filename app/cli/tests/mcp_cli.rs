@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use mistel_core::content_patch::{compress_yaz0, Endian, MsbtFile, SarcArchive};
 use mistel_core::kit_verify::compute_module_sha256;
 use mncf::zip::write_stored;
 use serde_json::{json, Value};
@@ -206,10 +207,66 @@ value = 999
     path
 }
 
+fn create_synthetic_szs_and_recipes(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let msbt = MsbtFile::new_utf16(
+        Endian::Little,
+        19,
+        &[
+            ("1000", "Stock Title"),
+            ("1042", "Online Play"),
+            ("1043", "Wireless Play"),
+            ("5000", "Stock Circuit"),
+        ],
+    )
+    .serialize()
+    .unwrap();
+    let mut sarc = SarcArchive::new(Endian::Little);
+    sarc.add_entry("Common.msbt", msbt);
+    sarc.add_entry("Untouched.bin", b"SYNTHETIC_BIN_DATA".to_vec());
+    let szs = compress_yaz0(&sarc.serialize().unwrap(), 0x2000, 0).unwrap();
+
+    let szs_path = root.join("dump").join("Common.szs");
+    write_file(&szs_path, &szs);
+
+    let r1_path = root.join("recipes").join("peanuts_online.toml");
+    write_file(
+        &r1_path,
+        b"format = \"mistel-content-patch/1\"\n\
+          layer = \"kit_content\"\n\n\
+          [[patch]]\n\
+          id = \"peanuts-online-labels\"\n\
+          when = \"feature:peanuts_online\"\n\
+          kind = \"msbt\"\n\
+          target = \"romfs:UI/Message/*/Common.szs!Common.msbt\"\n\
+          expect_format = \"msbt\"\n\n\
+          [patch.entries]\n\
+          \"1042\" = { en = \"Peanuts Online\", de = \"Peanuts Online\" }\n\
+          \"1043\" = { en = \"Peanuts Local\", de = \"Peanuts Lokal\" }\n",
+    );
+
+    let r2_path = root.join("recipes").join("custom_tracks.toml");
+    write_file(
+        &r2_path,
+        b"format = \"mistel-content-patch/1\"\n\
+          layer = \"mod\"\n\n\
+          [[patch]]\n\
+          id = \"custom-tracks\"\n\
+          kind = \"msbt\"\n\
+          target = \"Common.szs!Common.msbt\"\n\
+          expect_format = \"msbt\"\n\n\
+          [patch.entries]\n\
+          \"5000\" = \"Sunset Circuit\"\n",
+    );
+
+    (szs_path, r1_path, r2_path)
+}
+
 #[test]
 fn mcp_stdio_roundtrip_and_guardrails() {
     let root = temp_dir("mcp");
     let dump = create_synthetic_dump(&root);
+    let (szs_path, r1_path, r2_path) = create_synthetic_szs_and_recipes(&root);
+    let szs_before = std::fs::read(&szs_path).unwrap();
     let project_v1 = root.join("project-v1");
     let project_v2 = root.join("project-v2");
     create_synthetic_project(&project_v1, "1.0.0");
@@ -294,7 +351,9 @@ fn mcp_stdio_roundtrip_and_guardrails() {
             "check.file",
             "kit.verify",
             "kit.export",
-            "kit.diff"
+            "kit.diff",
+            "content.list",
+            "content.preview"
         ]
     );
     for name in &names {
@@ -304,6 +363,10 @@ fn mcp_stdio_roundtrip_and_guardrails() {
             "forbidden signing tool exposed: {name}"
         );
         assert!(!lower.contains("key"), "forbidden key tool exposed: {name}");
+        assert!(
+            !lower.contains("apply"),
+            "mutating content.apply must not be exposed over MCP: {name}"
+        );
     }
 
     // 4. tools/call dump.inspect
@@ -459,13 +522,74 @@ fn mcp_stdio_roundtrip_and_guardrails() {
     assert_eq!(lab_resp["result"]["isError"], false);
     assert!(lab_resp["result"]["structuredContent"]["targets"].is_array());
 
-    // 9. Forbidden signing tool call is rejected cleanly
-    let sign_resp = send_and_recv(
+    // 9. tools/call content.list & content.preview (strictly read-only)
+    let clist_resp = send_and_recv(
         &mut stdin,
         &mut reader,
         json!({
             "jsonrpc": "2.0",
             "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "content.list",
+                "arguments": {
+                    "path": szs_path.to_string_lossy(),
+                    "inner": "Common.msbt"
+                }
+            }
+        }),
+    );
+    assert_eq!(clist_resp["result"]["isError"], false);
+    assert_eq!(
+        clist_resp["result"]["structuredContent"]["entries"]["1042"],
+        "Online Play"
+    );
+    assert_eq!(
+        clist_resp["result"]["structuredContent"]["entries"]["5000"],
+        "Stock Circuit"
+    );
+
+    let cprev_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "content.preview",
+                "arguments": {
+                    "target": szs_path.to_string_lossy(),
+                    "recipes": [r1_path.to_string_lossy(), r2_path.to_string_lossy()],
+                    "features": ["peanuts_online"]
+                }
+            }
+        }),
+    );
+    assert_eq!(cprev_resp["result"]["isError"], false);
+    assert_eq!(cprev_resp["result"]["structuredContent"]["ok"], true);
+    assert_eq!(cprev_resp["result"]["structuredContent"]["changed"], true);
+    assert_eq!(
+        cprev_resp["result"]["structuredContent"]["appliedRecipes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(cprev_resp["result"]["structuredContent"]["conflicts"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    // Original file on disk must remain untouched after content.preview.
+    assert_eq!(std::fs::read(&szs_path).unwrap(), szs_before);
+
+    // 10. Forbidden signing tool call is rejected cleanly
+    let sign_resp = send_and_recv(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
             "method": "tools/call",
             "params": {
                 "name": "kit.sign",
@@ -624,6 +748,121 @@ fn cli_subcommands_emit_expected_json() {
     assert!(out.status.success());
     let lab_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(lab_json["targets"].is_array());
+
+    // content list, preview, apply, and in-place refusal
+    let (szs_path, r1_path, r2_path) = create_synthetic_szs_and_recipes(&root);
+    let szs_orig = std::fs::read(&szs_path).unwrap();
+
+    let out = Command::new(cli_bin())
+        .args([
+            "content",
+            "list",
+            &szs_path.to_string_lossy(),
+            "--inner",
+            "Common.msbt",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let clist: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(clist["entries"]["1000"], "Stock Title");
+    assert_eq!(clist["entries"]["1042"], "Online Play");
+
+    let out = Command::new(cli_bin())
+        .args([
+            "content",
+            "preview",
+            "--target",
+            &szs_path.to_string_lossy(),
+            "--recipe",
+            &r1_path.to_string_lossy(),
+            "--recipe",
+            &r2_path.to_string_lossy(),
+            "--feature",
+            "peanuts_online",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cprev: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cprev["ok"], true);
+    assert_eq!(cprev["appliedRecipes"].as_array().unwrap().len(), 2);
+    assert_eq!(cprev["diffs"].as_array().unwrap().len(), 3);
+
+    // Refuse --input == --output so original dump is never overwritten.
+    let out = Command::new(cli_bin())
+        .args([
+            "content",
+            "apply",
+            "--input",
+            &szs_path.to_string_lossy(),
+            "--output",
+            &szs_path.to_string_lossy(),
+            "--recipe",
+            &r1_path.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(std::fs::read(&szs_path).unwrap(), szs_orig);
+
+    // Apply to a separate overlay path and inspect merged output.
+    let overlay_szs = root.join("overlay").join("Common.szs");
+    let out = Command::new(cli_bin())
+        .args([
+            "content",
+            "apply",
+            "--input",
+            &szs_path.to_string_lossy(),
+            "--output",
+            &overlay_szs.to_string_lossy(),
+            "--recipe",
+            &r1_path.to_string_lossy(),
+            "--recipe",
+            &r2_path.to_string_lossy(),
+            "--feature",
+            "peanuts_online",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let capply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(capply["written"], true);
+    assert_eq!(capply["merge"]["outputSha256"], cprev["outputSha256"]);
+    assert_eq!(std::fs::read(&szs_path).unwrap(), szs_orig);
+
+    let out = Command::new(cli_bin())
+        .args([
+            "content",
+            "list",
+            &overlay_szs.to_string_lossy(),
+            "--inner",
+            "Common.msbt",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let merged_list: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(merged_list["entries"]["1000"], "Stock Title");
+    assert_eq!(merged_list["entries"]["1042"], "Peanuts Online");
+    assert_eq!(merged_list["entries"]["1043"], "Peanuts Local");
+    assert_eq!(merged_list["entries"]["5000"], "Sunset Circuit");
 
     std::fs::remove_dir_all(&root).unwrap();
 }
