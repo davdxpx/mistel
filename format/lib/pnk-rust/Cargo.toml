@@ -1,0 +1,19 @@
+[package]
+name = "pnk"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Reads and verifies Peanuts Native Kit (.pnk) archives (pnk/1)"
+repository = "https://github.com/davdxpx/mistel"
+readme = "README.md"
+publish = false
+
+[dependencies]
+mncf = { path = "../rust" }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast"] }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+sha2 = { version = "0.10", default-features = false, features = ["std"] }
+
+[profile.release]
+panic = "abort"

@@ -1,0 +1,127 @@
+//! Top-level `.pnk` loader enforcing container rules, signatures, module digests, and capabilities.
+
+use crate::container::{open_container, PnkContainer};
+use crate::error::PnkError;
+use crate::extra::{
+    parse_anchors_with_capabilities, parse_content_recipe, parse_screen_config, AnchorsManifest, ContentRecipeFile,
+    ScreenConfig,
+};
+use crate::manifest::{parse_compat_report, parse_kit_manifest, CompatReport, KitManifest};
+use crate::patches::{parse_patches_with_capabilities, PatchManifest};
+use crate::resolve::{resolve_build_in, ResolvedBuild};
+use crate::trust::{evaluate_capabilities, verify_kit_signature, CapabilityDecision, KitVerification, TrustPolicy};
+
+/// A fully verified and loaded `.pnk` kit.
+#[derive(Debug, Clone)]
+pub struct PnkKit {
+    pub container: PnkContainer,
+    pub manifest: KitManifest,
+    pub verification: KitVerification,
+    pub capability_policy: CapabilityDecision,
+    pub compat: Option<CompatReport>,
+    pub patches: Option<PatchManifest>,
+    pub anchors: Option<AnchorsManifest>,
+    pub screen: Option<ScreenConfig>,
+    pub content_recipes: Vec<ContentRecipeFile>,
+}
+
+impl PnkKit {
+    /// Resolves shader layers, build status, and seeds for a dumped `main` build ID.
+    pub fn resolve_build(&self, build_id: &str) -> ResolvedBuild {
+        resolve_build_in(&self.manifest, &self.container.entries, build_id)
+    }
+}
+
+fn verify_modules(container: &PnkContainer, manifest: &KitManifest) -> Result<(), PnkError> {
+    let actual = container.module_digests()?;
+    for (module, expected) in &manifest.modules {
+        let Some(got) = actual.get(module) else {
+            return Err(PnkError::new(
+                "digest",
+                format!("module {:?} is declared in [modules] but has no files in the archive", module),
+            ));
+        };
+        if got != &expected.sha256 {
+            return Err(PnkError::new(
+                "digest",
+                format!("module {:?} SHA-256 mismatch (expected {}, got {})", module, expected.sha256, got),
+            ));
+        }
+    }
+    for module in actual.keys() {
+        if !manifest.modules.contains_key(module) {
+            return Err(PnkError::new(
+                "digest",
+                format!("archive contains files for module {:?} which is missing from [modules]", module),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn enforce_module_capabilities(container: &PnkContainer, manifest: &KitManifest) -> Result<(), PnkError> {
+    let caps = &manifest.capabilities;
+    if !caps.content_recipes && container.entries.keys().any(|k| k.starts_with("content/")) {
+        return Err(PnkError::new("capability", "archive contains content/ but capabilities.content_recipes is false"));
+    }
+    if !caps.native_screen_fill && container.entries.keys().any(|k| k.starts_with("display/")) {
+        return Err(PnkError::new(
+            "capability",
+            "archive contains display/ but capabilities.native_screen_fill is false",
+        ));
+    }
+    if !caps.custom_readers && container.entries.keys().any(|k| k.starts_with("readers/")) {
+        return Err(PnkError::new("capability", "archive contains readers/ but capabilities.custom_readers is false"));
+    }
+    Ok(())
+}
+
+/// Reads and verifies an untrusted `.pnk` byte slice against `policy`.
+pub fn load(data: &[u8], policy: &TrustPolicy) -> Result<PnkKit, PnkError> {
+    let container = open_container(data)?;
+    let manifest = parse_kit_manifest(container.kit_toml())?;
+    let verification = verify_kit_signature(container.kit_toml(), container.kit_sig(), &manifest.signers, policy)?;
+    verify_modules(&container, &manifest)?;
+    enforce_module_capabilities(&container, &manifest)?;
+
+    let compat = match container.compat_toml() {
+        Some(bytes) => Some(parse_compat_report(bytes)?),
+        None => None,
+    };
+
+    let patches = match container.get("profile/patches.toml") {
+        Some(bytes) => Some(parse_patches_with_capabilities(bytes, &manifest.capabilities)?),
+        None => None,
+    };
+
+    let anchors = match container.get("profile/anchors.toml") {
+        Some(bytes) => Some(parse_anchors_with_capabilities(bytes, &manifest.capabilities)?),
+        None => None,
+    };
+
+    let screen = match container.get("display/screen.toml") {
+        Some(bytes) => Some(parse_screen_config(bytes)?),
+        None => None,
+    };
+
+    let mut content_recipes = Vec::new();
+    for (path, bytes) in &container.entries {
+        if path.starts_with("content/") && path.ends_with(".toml") {
+            content_recipes.push(parse_content_recipe(path, bytes)?);
+        }
+    }
+
+    let capability_policy = evaluate_capabilities(verification.tier, &manifest.capabilities);
+
+    Ok(PnkKit {
+        container,
+        manifest,
+        verification,
+        capability_policy,
+        compat,
+        patches,
+        anchors,
+        screen,
+        content_recipes,
+    })
+}
