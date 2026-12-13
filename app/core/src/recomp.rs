@@ -604,19 +604,70 @@ pub enum PeanutsRepoLayout {
     LegacyDm,
 }
 
-fn first_existing_dir(repo: &Path, candidates: &[&str]) -> Option<PathBuf> {
-    candidates.iter().map(|rel| repo.join(rel)).find(|p| p.is_dir())
+fn is_valid_packer_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "shader_split.py",
+        "insn_census.py",
+        "nso.py",
+        "nso_syms.py",
+        "loader_census.py",
+        "log_digest.py",
+        "nso_fnmap.py",
+    ];
+    if MARKERS.iter().any(|m| dir.join(m).is_file()) {
+        return true;
+    }
+    std::fs::read_dir(dir).ok().is_some_and(|entries| {
+        entries.flatten().any(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.extension().and_then(|s| s.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+                && e.metadata().map(|m| m.len() > 0).unwrap_or(false)
+        })
+    })
+}
+
+fn is_valid_games_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if dir.join("README.md").is_file() {
+        return true;
+    }
+    std::fs::read_dir(dir).ok().is_some_and(|entries| entries.flatten().any(|e| e.file_name() != "__pycache__"))
+}
+
+fn is_valid_host_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if ["Makefile", "CMakeLists.txt", "README.md"].iter().any(|m| dir.join(m).is_file()) {
+        return true;
+    }
+    std::fs::read_dir(dir).ok().is_some_and(|entries| entries.flatten().any(|e| e.path().is_file()))
+}
+
+fn resolve_candidate_dir(repo: &Path, candidates: &[&str], is_valid: fn(&Path) -> bool) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .map(|rel| repo.join(rel))
+        .find(|p| is_valid(p))
+        .or_else(|| candidates.iter().map(|rel| repo.join(rel)).find(|p| p.is_dir()))
 }
 
 /// Detects whether a `peanuts-native` checkout uses the restructured or legacy `dm/` layout.
 ///
-/// Restructured directories (`engine/peanuts/import`, `engine/host`, `packer/`, `games/`, or
-/// `scripts/peanuts_build.py`) take precedence if present.
+/// Restructured markers (`engine/peanuts/import/CMakeLists.txt`, populated `engine/host`,
+/// populated `packer/`, populated `games/`, or `scripts/peanuts_build.py`) take precedence over
+/// legacy `dm/` paths, while empty leftover directories do not trigger `Restructured`.
 pub fn detect_repo_layout(repo: &Path) -> PeanutsRepoLayout {
-    if repo.join("engine/peanuts/import").is_dir()
-        || repo.join("engine/host").is_dir()
-        || repo.join("packer").is_dir()
-        || repo.join("games").is_dir()
+    if resolve_importer_src_dir(repo).is_some_and(|p| p == repo.join("engine/peanuts/import"))
+        || is_valid_host_dir(&repo.join("engine/host"))
+        || is_valid_packer_dir(&repo.join("packer"))
+        || is_valid_games_dir(&repo.join("games"))
         || repo.join("scripts/peanuts_build.py").is_file()
     {
         PeanutsRepoLayout::Restructured
@@ -635,17 +686,17 @@ pub fn resolve_importer_src_dir(repo: &Path) -> Option<PathBuf> {
 
 /// Resolves the packer tools directory (`packer` or `dm/tools`).
 pub fn resolve_packer_dir(repo: &Path) -> Option<PathBuf> {
-    first_existing_dir(repo, &["packer", "dm/tools"])
+    resolve_candidate_dir(repo, &["packer", "dm/tools"], is_valid_packer_dir)
 }
 
 /// Resolves the per-game profile directory (`games` or `dm/games`).
 pub fn resolve_games_dir(repo: &Path) -> Option<PathBuf> {
-    first_existing_dir(repo, &["games", "dm/games"])
+    resolve_candidate_dir(repo, &["games", "dm/games"], is_valid_games_dir)
 }
 
 /// Resolves the native host C source directory (`engine/host` or `dm/host`).
 pub fn resolve_host_dir(repo: &Path) -> Option<PathBuf> {
-    first_existing_dir(repo, &["engine/host", "dm/host"])
+    resolve_candidate_dir(repo, &["engine/host", "dm/host"], is_valid_host_dir)
 }
 
 /// Resolves a repository tool or script across restructured (`scripts/`, `packer/`, `games/`) and
@@ -3728,6 +3779,28 @@ reason = "synthetic cut"
         std::fs::write(&built, b"MZ").unwrap();
         let no_override = RecompEnvConfig { nximport_cli: None, ..cfg };
         assert_eq!(resolve_nximport_cli(&no_override, Some(&repo)), Some(built));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn legacy_checkout_ignores_empty_leftover_restructured_dirs() {
+        let root = temp_dir("legacy-empty-leftovers");
+        let cfg = make_fake_toolchain_for_layout(&root, PeanutsRepoLayout::LegacyDm);
+        let repo = PathBuf::from(cfg.peanuts_repo.as_ref().unwrap());
+
+        // Empty leftover restructured directories (and an empty __pycache__) must not hijack LegacyDm detection.
+        std::fs::create_dir_all(repo.join("packer").join("__pycache__")).unwrap();
+        std::fs::create_dir_all(repo.join("games").join("__pycache__")).unwrap();
+        std::fs::create_dir_all(repo.join("engine/host")).unwrap();
+        std::fs::create_dir_all(repo.join("engine/peanuts/import")).unwrap();
+
+        assert_eq!(detect_repo_layout(&repo), PeanutsRepoLayout::LegacyDm);
+        assert_eq!(resolve_importer_src_dir(&repo), Some(repo.join("dm/peanuts/import")));
+        assert_eq!(resolve_packer_dir(&repo), Some(repo.join("dm/tools")));
+        assert_eq!(resolve_games_dir(&repo), Some(repo.join("dm/games")));
+        assert_eq!(resolve_host_dir(&repo), Some(repo.join("dm/host")));
+        assert_eq!(resolve_repo_tool(&repo, "nso.py"), Some(repo.join("dm/tools/nso.py")));
 
         std::fs::remove_dir_all(&root).unwrap();
     }
