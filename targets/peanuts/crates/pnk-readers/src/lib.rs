@@ -4,10 +4,10 @@
 
 use std::collections::HashSet;
 
-use mncf::scalar;
-use mncf::value::{Table, Value};
-use pnk_format::toml::{opt_str, opt_str_list, parse_strict_toml, req_str};
-use pnk_format::{is_forbidden_entry, is_valid_entry_path, Capabilities, PnkError, MAX_UNPACKED_BYTES};
+use pnk_format::container::is_valid_entry_path;
+use pnk_format::manifest::{opt_str, opt_str_list, req_str};
+use pnk_format::{is_forbidden_entry, parse_strict_toml, Capabilities, PnkError, MAX_UNPACKED_BYTES};
+use toml::{Table, Value};
 
 /// Expected `format` key for declarative reader specifications.
 pub const READER_FORMAT: &str = "pnk-reader/1";
@@ -132,9 +132,26 @@ pub fn is_valid_reader_id(id: &str) -> bool {
     bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn parse_spaced_hex(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.is_empty() || (b.len() + 1) % 3 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((b.len() + 1) / 3);
+    for chunk in b.chunks(3) {
+        if chunk.len() == 3 && chunk[2] != b' ' {
+            return None;
+        }
+        let hi = (chunk[0] as char).to_digit(16)? as u8;
+        let lo = (chunk[1] as char).to_digit(16)? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
 fn parse_magic_bytes(raw: &str, scope: &str) -> Result<Vec<u8>, PnkError> {
     let bytes = if raw.contains(' ') {
-        scalar::parse_bytes_str(raw)
+        parse_spaced_hex(raw)
     } else if !raw.is_empty() && raw.len().is_multiple_of(2) && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
         let mut out = Vec::with_capacity(raw.len() / 2);
         for chunk in raw.as_bytes().chunks_exact(2) {
@@ -156,7 +173,7 @@ fn parse_magic_bytes(raw: &str, scope: &str) -> Result<Vec<u8>, PnkError> {
 }
 
 fn req_bounded_u64(t: &Table, key: &str, min: u64, max: u64, scope: &str) -> Result<u64, PnkError> {
-    let Some(val) = t.get(key).and_then(Value::as_int) else {
+    let Some(val) = t.get(key).and_then(Value::as_integer) else {
         return Err(PnkError::new(
             format!("schema:{}.{}", scope, key),
             format!("{}.{} must be an integer", scope, key),

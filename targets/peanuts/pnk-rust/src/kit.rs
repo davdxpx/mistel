@@ -1,4 +1,7 @@
-//! Top-level `.pnk` loader enforcing container rules, signatures, module digests, and capabilities.
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 davdxpx igawa6
+
+//! Top-level `.pnk` loader enforcing container rules, signatures, `kit.cert`, module digests, and capabilities.
 
 use crate::container::{open_container, PnkContainer};
 use crate::error::PnkError;
@@ -11,7 +14,9 @@ use crate::patches::{parse_patches_with_capabilities, PatchManifest};
 use crate::readers::parse_reader_spec_with_capabilities;
 use crate::resolve::{resolve_build_in, ResolvedBuild};
 use crate::runtime::{parse_runtime_config, RuntimeConfig};
-use crate::trust::{evaluate_capabilities, verify_kit_signature, CapabilityDecision, KitVerification, TrustPolicy};
+use crate::trust::{
+    evaluate_capabilities, verify_kit_signature_with_cert, CapabilityDecision, KitVerification, TrustPolicy, TrustTier,
+};
 
 /// A fully verified and loaded `.pnk` kit.
 #[derive(Debug, Clone)]
@@ -62,7 +67,11 @@ fn verify_modules(container: &PnkContainer, manifest: &KitManifest) -> Result<()
     Ok(())
 }
 
-fn enforce_module_capabilities(container: &PnkContainer, manifest: &KitManifest) -> Result<(), PnkError> {
+fn enforce_module_capabilities(
+    container: &PnkContainer,
+    manifest: &KitManifest,
+    tier: TrustTier,
+) -> Result<(), PnkError> {
     let caps = &manifest.capabilities;
     if !caps.content_recipes && container.entries.keys().any(|k| k.starts_with("content/")) {
         return Err(PnkError::new("capability", "archive contains content/ but capabilities.content_recipes is false"));
@@ -76,6 +85,17 @@ fn enforce_module_capabilities(container: &PnkContainer, manifest: &KitManifest)
     if !caps.custom_readers && container.entries.keys().any(|k| k.starts_with("readers/")) {
         return Err(PnkError::new("capability", "archive contains readers/ but capabilities.custom_readers is false"));
     }
+    if !caps.anchors && container.get("profile/anchors.toml").is_some() {
+        return Err(PnkError::new(
+            "capability",
+            "archive contains profile/anchors.toml but capabilities.anchors is false",
+        ));
+    }
+    if tier != TrustTier::Official
+        && container.entries.keys().any(|k| k.starts_with("readers/") && k.to_ascii_lowercase().ends_with(".wasm"))
+    {
+        return Err(PnkError::new("capability", "readers/*.wasm requires TrustTier::Official signature"));
+    }
     Ok(())
 }
 
@@ -83,9 +103,16 @@ fn enforce_module_capabilities(container: &PnkContainer, manifest: &KitManifest)
 pub fn load(data: &[u8], policy: &TrustPolicy) -> Result<PnkKit, PnkError> {
     let container = open_container(data)?;
     let manifest = parse_kit_manifest(container.kit_toml())?;
-    let verification = verify_kit_signature(container.kit_toml(), container.kit_sig(), &manifest.signers, policy)?;
+    let verification = verify_kit_signature_with_cert(
+        container.kit_toml(),
+        container.kit_sig(),
+        container.kit_cert(),
+        &manifest.title_id,
+        &manifest.signers,
+        policy,
+    )?;
     verify_modules(&container, &manifest)?;
-    enforce_module_capabilities(&container, &manifest)?;
+    enforce_module_capabilities(&container, &manifest, verification.tier)?;
 
     let compat = match container.compat_toml() {
         Some(bytes) => Some(parse_compat_report(bytes)?),

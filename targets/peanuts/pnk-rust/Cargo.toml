@@ -13,9 +13,9 @@ publish = false
 [dependencies]
 mncf = { path = "../../../format/lib/rust" }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
-pnk-format = { path = "../crates/pnk-format" }
-pnk-profile = { path = "../crates/pnk-profile" }
-pnk-patchops = { path = "../crates/pnk-patchops" }
+pnk-format = { git = "https://github.com/davdxpx/pnk-crates", rev = "a8f23da263db6c7f02c6d44d340259b2068c873c" }
+pnk-profile = { git = "https://github.com/davdxpx/pnk-crates", rev = "a8f23da263db6c7f02c6d44d340259b2068c873c" }
+pnk-patchops = { git = "https://github.com/davdxpx/pnk-crates", rev = "a8f23da263db6c7f02c6d44d340259b2068c873c" }
 pnk-readers = { path = "../crates/pnk-readers" }
 pnk-content = { path = "../crates/pnk-content" }
 

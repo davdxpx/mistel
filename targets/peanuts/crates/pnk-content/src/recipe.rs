@@ -1,8 +1,9 @@
 //! Parser and contract validator for `content/*.toml` (`mistel-content-patch/1`).
 
-use mncf::value::Value;
-use pnk_format::toml::{is_hex, opt_str, parse_strict_toml, req_str};
-use pnk_format::{is_valid_entry_path, validate_zero_game_data, PnkError};
+use pnk_format::container::is_valid_entry_path;
+use pnk_format::manifest::{is_hex, opt_str, req_str};
+use pnk_format::{parse_strict_toml, validate_zero_game_data, PnkError};
+use toml::Value;
 
 /// Deterministic merge layer classification for content recipes: `display` < `kit_content` < `mod`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]

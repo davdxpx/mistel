@@ -1,5 +1,5 @@
 #!/bin/sh
-# Cross-language Rust <-> Java .pnk conformance test suite (MIT, zero binary fixtures).
+# Cross-language Rust <-> Java .pnk conformance test suite (GPL-3.0-only, zero binary fixtures).
 # Generates synthetic .pnk archives at runtime in a temporary directory and checks that
 # mistel-cli (Rust pnk crate) and InspectPnk (Java pnk-java library) agree 100%.
 set -eu

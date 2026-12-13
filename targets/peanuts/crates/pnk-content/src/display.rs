@@ -1,8 +1,9 @@
 //! Parser and validator for `display/screen.toml` (`pnk-display/1`).
 
-use mncf::value::Table;
-use pnk_format::toml::{opt_bool, opt_f64, opt_str, opt_str_list, opt_table, parse_strict_toml, req_str, req_table};
-use pnk_format::{is_valid_entry_path, validate_zero_game_data, PnkError};
+use pnk_format::container::is_valid_entry_path;
+use pnk_format::manifest::{opt_bool, opt_f64, opt_str, opt_str_list, opt_table, req_str, req_table};
+use pnk_format::{parse_strict_toml, validate_zero_game_data, PnkError};
+use toml::Table;
 
 /// Native screen fill grade in `display/screen.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +70,7 @@ fn opt_res_pair(t: &Table, key: &str, default: [u32; 2], scope: &str) -> Result<
     }
     let mut out = [0u32; 2];
     for (idx, item) in arr.iter().enumerate() {
-        match item.as_int() {
+        match item.as_integer() {
             Some(v) if (1..=16384).contains(&v) => out[idx] = v as u32,
             _ => {
                 return Err(PnkError::new(
@@ -86,7 +87,7 @@ fn opt_align(t: &Table, key: &str, default: u32, scope: &str) -> Result<u32, Pnk
     let Some(val) = t.get(key) else {
         return Ok(default);
     };
-    match val.as_int() {
+    match val.as_integer() {
         Some(v) if (1..=256).contains(&v) => Ok(v as u32),
         _ => {
             Err(PnkError::new(format!("schema:{scope}.{key}"), format!("{scope}.{key} must be an integer in 1..=256")))

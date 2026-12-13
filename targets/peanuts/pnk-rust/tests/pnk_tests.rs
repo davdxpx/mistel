@@ -95,7 +95,7 @@ id = "skip-intro"
 op = "nop"
 module = "main"
 site = 0x1000
-expect = "1F 20 03 D5"
+expect = "1F 20 03 D5 1F 20 03 D5"
 count = 2
 
 [[op]]
@@ -908,10 +908,16 @@ runtime_tuning = true
         &[],
     );
     let kit = load(&zip, &TrustPolicy::default()).unwrap();
-    assert_eq!(kit.manifest.abi.engine_baseline, Some(14));
+    assert_eq!(kit.manifest.abi.engine_baseline, 14);
     assert_eq!(kit.manifest.abi.engine_holds.len(), 1);
-    assert!(kit.manifest.abi.within_epoch_window(12, 16));
-    assert!(!kit.manifest.abi.within_epoch_window(15, 16));
+    assert_eq!(
+        kit.manifest.abi.check_baseline(pnk::BaselineWindow { floor: 12, current: 16 }),
+        pnk::BaselineCompatibility::InWindowWithHolds(1)
+    );
+    assert_eq!(
+        kit.manifest.abi.check_baseline(pnk::BaselineWindow { floor: 15, current: 16 }),
+        pnk::BaselineCompatibility::BelowFloor { baseline: 14, floor: 15 }
+    );
 
     let rt = kit.runtime.as_ref().unwrap();
     assert_eq!(rt.engine_family, "sead");

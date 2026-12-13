@@ -10,5 +10,5 @@ repository = "https://github.com/davdxpx/mistel"
 publish = false
 
 [dependencies]
-mncf = { path = "../../../../format/lib/rust" }
-pnk-format = { path = "../pnk-format" }
+pnk-format = { git = "https://github.com/davdxpx/pnk-crates", rev = "a8f23da263db6c7f02c6d44d340259b2068c873c" }
+toml = "0.8"

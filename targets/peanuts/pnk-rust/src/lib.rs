@@ -33,25 +33,30 @@ pub use extra::{
 };
 pub use kit::{load, PnkKit};
 pub use manifest::{
-    parse_compat_report, parse_kit_manifest, AbiSpec, BuildEntry, BuildStatus, Capabilities, CompatConfidence,
-    CompatFeatures, CompatInfo, CompatReport, CompatStatus, DeviceReport, EngineHold, GameEngine, GameSpec,
-    IssueSeverity, KitManifest, KnownIssue, ModuleDigest, OverallCompat, ShaderResolutionMode, UpdateImpact,
+    parse_compat_report, parse_kit_manifest, AbiSpec, BaselineCompatibility, BaselineWindow, BuildEntry, BuildStatus,
+    Capabilities, CompatConfidence, CompatFeatures, CompatInfo, CompatReport, CompatStatus, DeviceReport, EngineHold,
+    GameEngine, GameSpec, IssueSeverity, KitManifest, KnownIssue, ModuleDigest, OverallCompat, ShaderResolutionMode,
+    UpdateImpact,
 };
 pub use patches::{
     parse_patches, parse_patches_with_capabilities, AspectFormula, PatchManifest, PatchSite, RawCut, TypedPatch,
     TypedPatchOp,
 };
 pub use pnk_content::{recipe_layers, validate_content_recipe, ContentLayer, ContentRecipeValidation};
+pub use pnk_format::delegation;
 pub use pnk_format::{is_forbidden_entry, validate_zero_game_data, validate_zero_game_data_entries};
 pub use pnk_readers::{
     parse_reader_spec, parse_reader_spec_with_capabilities, ReaderCompression, ReaderContainerKind, ReaderEndian,
     ReaderRule, ReaderSpec,
 };
 pub use resolve::{resolve_build_in, BuildMatchKind, BuildResolution, BuildResolver, ResolvedBuild, ShaderPlan};
-pub use runtime::{parse_runtime_config, RuntimeConfig, RuntimeMemory};
+pub use runtime::{
+    is_valid_driver_backend, is_valid_engine_family, is_valid_mem_mode, parse_runtime_config, parse_runtime_toml,
+    serialize_runtime_toml, RuntimeConfig, RuntimeMemory, RuntimeProfile, DRIVER_BACKENDS, ENGINE_FAMILIES, MEM_MODES,
+};
 pub use trust::{
-    evaluate_capabilities, kit_toml_digest, sign_kit_toml, verify_kit_signature, CapabilityDecision, CapabilityGate,
-    KitVerification, TrustPolicy, TrustTier,
+    evaluate_capabilities, kit_toml_digest, sign_kit_toml, verify_kit_signature, verify_kit_signature_with_cert,
+    CapabilityDecision, CapabilityGate, CapabilityGateState, KitVerification, SignatureState, TrustPolicy, TrustTier,
 };
 
 pub use mncf::{read_trust_list, TrustList};

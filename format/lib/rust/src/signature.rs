@@ -83,6 +83,9 @@ impl TrustList {
     pub fn keys(&self, kid: &str) -> &[(String, [u8; 32])] {
         self.keys.get(kid).map_or(&[], Vec::as_slice)
     }
+    pub fn iter_keys(&self) -> impl Iterator<Item = (&str, &[(String, [u8; 32])])> {
+        self.keys.iter().map(|(k, v)| (k.as_str(), v.as_slice()))
+    }
 }
 
 fn is_key_id(s: &str) -> bool {

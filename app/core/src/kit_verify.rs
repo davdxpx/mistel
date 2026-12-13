@@ -2,8 +2,8 @@
 //!
 //! Delegates container parsing, manifest validation, capability enforcement, `patch-ops/1`,
 //! `compat.toml`, canonical per-module SHA-256 verification, 3-tier trust evaluation,
-//! multi-version build resolution, and granular update impact calculation to the MIT `pnk`
-//! crate, while adding Mistel's zero-game-data guardrail and local dump comparison.
+//! multi-version build resolution, and granular update impact calculation to the GPL-3.0-only
+//! `pnk-crates` (`pnk`) crate, while adding Mistel's zero-game-data guardrail and local dump comparison.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -14,9 +14,9 @@ use pnk::container::{module_for_path, MAX_PATH_BYTES};
 use pnk::extra::{parse_anchors_with_capabilities, parse_content_recipe, parse_screen_config};
 use pnk::{
     canonical_module_digest, evaluate_capabilities, is_valid_entry_path, open_container, parse_compat_report,
-    parse_kit_manifest, parse_patches_with_capabilities, parse_runtime_config, resolve_build_in, verify_kit_signature,
-    BuildMatchKind, BuildStatus, Capabilities, CapabilityDecision, CapabilityGate, ChangeKind, CompatConfidence,
-    CompatStatus, GameEngine, ShaderResolutionMode, TrustPolicy, TrustTier, TypedPatchOp,
+    parse_kit_manifest, parse_patches_with_capabilities, parse_runtime_config, resolve_build_in,
+    verify_kit_signature_with_cert, BuildMatchKind, BuildStatus, Capabilities, CapabilityDecision, CapabilityGate,
+    ChangeKind, CompatConfidence, CompatStatus, GameEngine, ShaderResolutionMode, TrustPolicy, TrustTier, TypedPatchOp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -539,7 +539,7 @@ pub fn verify_kit_bytes_with_policy(
         min_app: Some(manifest.abi.min_app.clone()),
         profile_schema: Some(i64::from(manifest.abi.profile_schema)),
         shader_chain: Some(i64::from(manifest.abi.shader_chain)),
-        engine_baseline: manifest.abi.engine_baseline,
+        engine_baseline: (manifest.abi.engine_baseline > 0).then_some(manifest.abi.engine_baseline),
         engine_holds: manifest
             .abi
             .engine_holds
@@ -569,8 +569,15 @@ pub fn verify_kit_bytes_with_policy(
         })
         .collect();
 
-    // 3-tier trust and `kit.sig` verification through `pnk::verify_kit_signature`.
-    let tier = match verify_kit_signature(container.kit_toml(), container.kit_sig(), &manifest.signers, policy) {
+    // 3-tier trust, `kit.cert`, and `kit.sig` verification through `pnk::verify_kit_signature_with_cert`.
+    let tier = match verify_kit_signature_with_cert(
+        container.kit_toml(),
+        container.kit_sig(),
+        container.kit_cert(),
+        &manifest.title_id,
+        &manifest.signers,
+        policy,
+    ) {
         Ok(ver) => {
             report.trust_tier = trust_tier_str(ver.tier).to_string();
             report.signature.status = ver.signature.result;
@@ -590,7 +597,7 @@ pub fn verify_kit_bytes_with_policy(
     // Module file counts and canonical SHA-256 verification via `pnk`.
     let mut module_file_counts: BTreeMap<String, usize> = BTreeMap::new();
     for path in container.entries.keys() {
-        if path == "kit.toml" || path == "kit.sig" {
+        if path == "kit.toml" || path == "kit.sig" || path == "kit.cert" {
             continue;
         }
         match module_for_path(path) {
