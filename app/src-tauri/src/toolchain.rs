@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 
 use mistel_core::recomp::{
     find_cmake_bin, find_gcc_bin, find_git_bin, load_recomp_env, recomp_build_importer,
-    recomp_connect_engine, recomp_doctor, resolve_python, save_recomp_env, ConnectEngineOptions,
-    RecompBuildImporterOptions, RecompEnvConfig, SystemRecompRunner, DEFAULT_ENGINE_ID,
+    recomp_connect_engine, recomp_doctor, resolve_importer_src_dir, resolve_python,
+    save_recomp_env, ConnectEngineOptions, RecompBuildImporterOptions, RecompEnvConfig,
+    SystemRecompRunner, DEFAULT_ENGINE_ID,
 };
 use mncf::zip::Archive;
 use serde::Serialize;
@@ -878,13 +879,11 @@ fn install_toolchain_blocking(
     };
     let installed_importer = bin_dir.join(exe_name);
 
-    if active_repo.as_ref().is_some_and(|r| {
-        r.join("dm")
-            .join("peanuts")
-            .join("import")
-            .join("CMakeLists.txt")
-            .is_file()
-    }) {
+    if active_repo
+        .as_deref()
+        .and_then(resolve_importer_src_dir)
+        .is_some()
+    {
         on_progress(ToolchainProgress {
             stage: "importer".into(),
             step: 4,
@@ -916,7 +915,7 @@ fn install_toolchain_blocking(
         }
     } else {
         warnings.push(
-            "Connected engine has no dm/peanuts/import CMake project; skipped nximport_cli build."
+            "Connected engine has no importer CMake project (engine/peanuts/import or dm/peanuts/import); skipped nximport_cli build."
                 .into(),
         );
     }
@@ -1049,6 +1048,34 @@ mod tests {
         assert!(st.engine_connected);
         assert!(st.importer_path.is_some());
         assert!(st.ready);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_importer_src_dir_accepts_restructured_and_legacy_layouts() {
+        let root = std::env::temp_dir().join(format!("mistel-tc-layout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let restructured = root.join("restructured");
+        fs::create_dir_all(restructured.join("engine/peanuts/import")).unwrap();
+        fs::write(
+            restructured.join("engine/peanuts/import/CMakeLists.txt"),
+            b"",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_importer_src_dir(&restructured),
+            Some(restructured.join("engine/peanuts/import"))
+        );
+
+        let legacy = root.join("legacy");
+        fs::create_dir_all(legacy.join("dm/peanuts/import")).unwrap();
+        fs::write(legacy.join("dm/peanuts/import/CMakeLists.txt"), b"").unwrap();
+        assert_eq!(
+            resolve_importer_src_dir(&legacy),
+            Some(legacy.join("dm/peanuts/import"))
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

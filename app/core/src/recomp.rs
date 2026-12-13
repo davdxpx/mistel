@@ -289,7 +289,7 @@ pub struct RecompBuildImporterOptions {
     pub dry_run: bool,
 }
 
-/// Result of planning or building `nximport_cli` from `<peanuts_repo>/dm/peanuts/import`.
+/// Result of planning or building `nximport_cli` from `engine/peanuts/import` or `dm/peanuts/import`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecompBuildImporterReport {
@@ -360,7 +360,7 @@ pub struct RecompPackOptions {
     pub dry_run: bool,
 }
 
-/// Result of running or planning `peanuts/scripts/peanuts_build.py`.
+/// Result of running or planning `peanuts_build.py`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecompPackReport {
@@ -399,7 +399,7 @@ pub struct DiagnoseAction {
     pub reason: String,
 }
 
-/// Normalized summary of a run log parsed via `dm/tools/log_digest.py --json`.
+/// Normalized summary of a run log parsed via `log_digest.py --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecompDiagnoseReport {
@@ -593,6 +593,81 @@ fn resolve_engine_path(cfg: &RecompEnvConfig, engine_id: &str) -> Option<PathBuf
         }
     }
     None
+}
+
+/// Directory layout of a `peanuts-native` repository checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeanutsRepoLayout {
+    /// Restructured layout (`engine/peanuts/import`, `engine/host`, `packer/`, `games/`, `scripts/`).
+    Restructured,
+    /// Legacy layout (`dm/peanuts/import`, `dm/host`, `dm/tools/`, `dm/games/`, `peanuts/scripts/`).
+    LegacyDm,
+}
+
+fn first_existing_dir(repo: &Path, candidates: &[&str]) -> Option<PathBuf> {
+    candidates.iter().map(|rel| repo.join(rel)).find(|p| p.is_dir())
+}
+
+/// Detects whether a `peanuts-native` checkout uses the restructured or legacy `dm/` layout.
+///
+/// Restructured directories (`engine/peanuts/import`, `engine/host`, `packer/`, `games/`, or
+/// `scripts/peanuts_build.py`) take precedence if present.
+pub fn detect_repo_layout(repo: &Path) -> PeanutsRepoLayout {
+    if repo.join("engine/peanuts/import").is_dir()
+        || repo.join("engine/host").is_dir()
+        || repo.join("packer").is_dir()
+        || repo.join("games").is_dir()
+        || repo.join("scripts/peanuts_build.py").is_file()
+    {
+        PeanutsRepoLayout::Restructured
+    } else {
+        PeanutsRepoLayout::LegacyDm
+    }
+}
+
+/// Resolves the `nximport_cli` CMake source directory (`engine/peanuts/import` or `dm/peanuts/import`).
+pub fn resolve_importer_src_dir(repo: &Path) -> Option<PathBuf> {
+    ["engine/peanuts/import", "dm/peanuts/import"]
+        .into_iter()
+        .map(|rel| repo.join(rel))
+        .find(|dir| dir.join("CMakeLists.txt").is_file())
+}
+
+/// Resolves the packer tools directory (`packer` or `dm/tools`).
+pub fn resolve_packer_dir(repo: &Path) -> Option<PathBuf> {
+    first_existing_dir(repo, &["packer", "dm/tools"])
+}
+
+/// Resolves the per-game profile directory (`games` or `dm/games`).
+pub fn resolve_games_dir(repo: &Path) -> Option<PathBuf> {
+    first_existing_dir(repo, &["games", "dm/games"])
+}
+
+/// Resolves the native host C source directory (`engine/host` or `dm/host`).
+pub fn resolve_host_dir(repo: &Path) -> Option<PathBuf> {
+    first_existing_dir(repo, &["engine/host", "dm/host"])
+}
+
+/// Resolves a repository tool or script across restructured (`scripts/`, `packer/`, `games/`) and
+/// legacy (`peanuts/scripts/`, `dm/tools/`, `dm/gfx/tools/`, `dm/games/`) locations.
+pub fn resolve_repo_tool(repo: &Path, filename: &str) -> Option<PathBuf> {
+    const TOOL_DIRS: &[&str] =
+        &["scripts", "packer", "games", "peanuts/scripts", "dm/tools", "dm/gfx/tools", "dm/games"];
+    TOOL_DIRS.iter().map(|dir| repo.join(dir).join(filename)).find(|p| p.is_file())
+}
+
+fn default_importer_build_dir(repo: &Path) -> PathBuf {
+    match detect_repo_layout(repo) {
+        PeanutsRepoLayout::Restructured => repo.join(".build").join("nximport"),
+        PeanutsRepoLayout::LegacyDm => repo.join("peanuts").join(".build").join("nximport"),
+    }
+}
+
+fn host_dir_label(layout: PeanutsRepoLayout) -> &'static str {
+    match layout {
+        PeanutsRepoLayout::Restructured => "engine/host",
+        PeanutsRepoLayout::LegacyDm => "dm/host",
+    }
 }
 
 fn resolve_repo(cfg: &RecompEnvConfig) -> Option<PathBuf> {
@@ -977,12 +1052,16 @@ fn resolve_nximport_cli(cfg: &RecompEnvConfig, repo: Option<&Path>) -> Option<Pa
         }
     }
     if let Some(r) = repo {
-        for rel in [
-            r.join("peanuts").join(".build").join("nximport").join("Release").join(exe),
-            r.join("peanuts").join(".build").join("nximport").join(exe),
-        ] {
-            if rel.is_file() {
-                return Some(rel);
+        let primary = default_importer_build_dir(r);
+        let fallback = match detect_repo_layout(r) {
+            PeanutsRepoLayout::Restructured => r.join("peanuts").join(".build").join("nximport"),
+            PeanutsRepoLayout::LegacyDm => r.join(".build").join("nximport"),
+        };
+        for base in [primary, fallback] {
+            for rel in [base.join("Release").join(exe), base.join(exe)] {
+                if rel.is_file() {
+                    return Some(rel);
+                }
             }
         }
     }
@@ -1014,13 +1093,13 @@ pub fn recomp_doctor(cfg: &RecompEnvConfig) -> RecompDoctorReport {
     let python = resolve_python(cfg);
     let nximport = resolve_nximport_cli(cfg, repo.as_deref());
 
-    let check_tool = |rel: &str| repo.as_ref().map(|r| r.join(rel)).filter(|p| p.is_file());
-    let peanuts_build = check_tool("peanuts/scripts/peanuts_build.py");
-    let pack_android = check_tool("scripts/pack_android.py");
-    let log_digest = check_tool("dm/tools/log_digest.py");
-    let insn_census = check_tool("dm/tools/insn_census.py");
-    let nso_syms = check_tool("dm/tools/nso_syms.py");
-    let loader_census = check_tool("dm/tools/loader_census.py");
+    let check_tool = |filename: &str| repo.as_deref().and_then(|r| resolve_repo_tool(r, filename));
+    let peanuts_build = check_tool("peanuts_build.py");
+    let pack_android = check_tool("pack_android.py");
+    let log_digest = check_tool("log_digest.py");
+    let insn_census = check_tool("insn_census.py");
+    let nso_syms = check_tool("nso_syms.py");
+    let loader_census = check_tool("loader_census.py");
     let survey_ok = insn_census.is_some() && nso_syms.is_some() && loader_census.is_some();
 
     let items = vec![
@@ -1065,7 +1144,8 @@ pub fn recomp_doctor(cfg: &RecompEnvConfig) -> RecompDoctorReport {
             detail: if nximport.is_some() {
                 "nximport_cli binary ready for .nsp/.xci probe, .nup pack, and ExeFS extraction.".into()
             } else {
-                "nximport_cli not built yet; build dm/peanuts/import or run peanuts_build.py once.".into()
+                "nximport_cli not built yet; build engine/peanuts/import (or dm/peanuts/import) or run peanuts_build.py once."
+                    .into()
             },
         },
         DoctorCheckItem {
@@ -1087,7 +1167,8 @@ pub fn recomp_doctor(cfg: &RecompEnvConfig) -> RecompDoctorReport {
             detail: if peanuts_build.is_some() && pack_android.is_some() {
                 "peanuts_build.py and scripts/pack_android.py ready.".into()
             } else {
-                "Missing peanuts/scripts/peanuts_build.py or scripts/pack_android.py inside peanuts_repo.".into()
+                "Missing peanuts_build.py (scripts/ or peanuts/scripts/) or scripts/pack_android.py inside peanuts_repo."
+                    .into()
             },
         },
         DoctorCheckItem {
@@ -1098,7 +1179,7 @@ pub fn recomp_doctor(cfg: &RecompEnvConfig) -> RecompDoctorReport {
             detail: if survey_ok {
                 "insn_census.py, nso_syms.py, and loader_census.py ready.".into()
             } else {
-                "Missing one or more census scripts under dm/tools/.".into()
+                "Missing one or more census scripts under packer/ or dm/tools/.".into()
             },
         },
         DoctorCheckItem {
@@ -1107,9 +1188,9 @@ pub fn recomp_doctor(cfg: &RecompEnvConfig) -> RecompDoctorReport {
             required: true,
             resolved_path: log_digest.as_ref().map(|p| p.display().to_string()),
             detail: if log_digest.is_some() {
-                "dm/tools/log_digest.py ready for structured run log diagnosis.".into()
+                "log_digest.py ready for structured run log diagnosis.".into()
             } else {
-                "Missing dm/tools/log_digest.py inside peanuts_repo.".into()
+                "Missing log_digest.py (scripts/, packer/, or dm/tools/) inside peanuts_repo.".into()
             },
         },
     ];
@@ -1501,23 +1582,20 @@ pub fn recomp_survey(
         return Err(Error::Value(format!("Missing main NSO at {}", main_nso.display())));
     }
 
-    let insn_py = repo.join("dm/tools/insn_census.py");
-    let syms_py = repo.join("dm/tools/nso_syms.py");
-    let loader_py = repo.join("dm/tools/loader_census.py");
-    for tool in [&insn_py, &syms_py, &loader_py] {
-        if !tool.is_file() {
-            return Err(Error::Value(format!("Missing survey tool: {}", tool.display())));
-        }
-    }
+    let require_tool = |name: &str| -> Result<PathBuf> {
+        resolve_repo_tool(&repo, name)
+            .ok_or_else(|| Error::Value(format!("Missing survey tool {name} under {}", repo.display())))
+    };
+    let insn_py = require_tool("insn_census.py")?;
+    let syms_py = require_tool("nso_syms.py")?;
+    let loader_py = require_tool("loader_census.py")?;
+    let layout = detect_repo_layout(&repo);
+    let host_dir = resolve_host_dir(&repo).unwrap_or_else(|| repo.join(host_dir_label(layout)));
 
     let args_insn = vec![insn_py.display().to_string(), main_nso.display().to_string()];
     let ref_arg = opts.reference_exefs_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "-".into());
-    let args_syms = vec![
-        syms_py.display().to_string(),
-        repo.join("dm/host").display().to_string(),
-        ref_arg,
-        exefs_dir.display().to_string(),
-    ];
+    let args_syms =
+        vec![syms_py.display().to_string(), host_dir.display().to_string(), ref_arg, exefs_dir.display().to_string()];
     let args_loader = vec![loader_py.display().to_string(), main_nso.display().to_string()];
 
     let mut planned_commands =
@@ -1527,26 +1605,42 @@ pub fn recomp_survey(
     let romfs_manifest = work_dir.join("romfs_manifest.tsv");
     let has_romfs_dir = romfs_dir.is_dir();
     let has_manifest = romfs_manifest.is_file();
-    let guess_py = repo.join("dm/games/profile_guess.py");
-    let split_py = repo.join("dm/gfx/tools/shader_split.py");
+    let guess_py = resolve_repo_tool(&repo, "profile_guess.py");
+    let split_py = resolve_repo_tool(&repo, "shader_split.py");
     let mut args_guess: Option<Vec<String>> = None;
+    let mut missing_romfs_tools = Vec::new();
     if has_romfs_dir || has_manifest {
         let romfs_arg = if has_manifest { &romfs_manifest } else { &romfs_dir };
-        let g_args =
-            vec![guess_py.display().to_string(), exefs_dir.display().to_string(), romfs_arg.display().to_string()];
-        planned_commands.push(format_cmd(&python, &g_args));
-        args_guess = Some(g_args);
-        if has_romfs_dir {
-            let s_args = vec![
-                split_py.display().to_string(),
-                romfs_dir.display().to_string(),
-                main_nso.display().to_string(),
-                work_dir.join("shaders_pkg").display().to_string(),
-                work_dir.join("shader_map.tsv").display().to_string(),
-                work_dir.join("shader_facts.tsv").display().to_string(),
-                work_dir.join("shader_pairs.tsv").display().to_string(),
+        if let Some(ref guess_path) = guess_py {
+            let g_args = vec![
+                guess_path.display().to_string(),
+                exefs_dir.display().to_string(),
+                romfs_arg.display().to_string(),
             ];
-            planned_commands.push(format_cmd(&python, &s_args));
+            planned_commands.push(format_cmd(&python, &g_args));
+            args_guess = Some(g_args);
+        } else {
+            missing_romfs_tools
+                .push(format!("Skipped profile_guess.py: not found under {} (games/ or dm/games/).", repo.display()));
+        }
+        if has_romfs_dir {
+            if let Some(ref split_path) = split_py {
+                let s_args = vec![
+                    split_path.display().to_string(),
+                    romfs_dir.display().to_string(),
+                    main_nso.display().to_string(),
+                    work_dir.join("shaders_pkg").display().to_string(),
+                    work_dir.join("shader_map.tsv").display().to_string(),
+                    work_dir.join("shader_facts.tsv").display().to_string(),
+                    work_dir.join("shader_pairs.tsv").display().to_string(),
+                ];
+                planned_commands.push(format_cmd(&python, &s_args));
+            } else {
+                missing_romfs_tools.push(format!(
+                    "Skipped shader_split.py: not found under {} (packer/ or dm/gfx/tools/).",
+                    repo.display()
+                ));
+            }
         }
     }
 
@@ -1588,29 +1682,25 @@ pub fn recomp_survey(
         loader_summary =
             r_loader.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).take(25).map(str::to_string).collect();
 
+        warnings.extend(missing_romfs_tools);
         if let Some(ref g_args) = args_guess {
-            if guess_py.is_file() {
-                let r_guess = runner.run(&python, g_args, Some(&repo), &[])?;
-                if r_guess.status != 0 {
-                    warnings.push(format!("profile_guess.py exited {}: {}", r_guess.status, r_guess.stderr.trim()));
-                }
-                profile_guess_lines = r_guess
-                    .stdout
-                    .lines()
-                    .map(str::trim_end)
-                    .filter(|l| !l.trim().is_empty())
-                    .map(str::to_string)
-                    .collect();
-                checklist.push(SurveyChecklistItem {
-                    area: "Profile guess".into(),
-                    status: if profile_guess_lines.is_empty() { "check".into() } else { "ready".into() },
-                    summary: format!("{} line(s) from profile_guess.py.", profile_guess_lines.len()),
-                    next_hint: "Review guessed modules and memory layout; run shader_split.py to build shader maps."
-                        .into(),
-                });
-            } else {
-                warnings.push(format!("Skipped profile_guess.py: missing at {}", guess_py.display()));
+            let r_guess = runner.run(&python, g_args, Some(&repo), &[])?;
+            if r_guess.status != 0 {
+                warnings.push(format!("profile_guess.py exited {}: {}", r_guess.status, r_guess.stderr.trim()));
             }
+            profile_guess_lines = r_guess
+                .stdout
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_string)
+                .collect();
+            checklist.push(SurveyChecklistItem {
+                area: "Profile guess".into(),
+                status: if profile_guess_lines.is_empty() { "check".into() } else { "ready".into() },
+                summary: format!("{} line(s) from profile_guess.py.", profile_guess_lines.len()),
+                next_hint: "Review guessed modules and memory layout; run shader_split.py to build shader maps.".into(),
+            });
         }
 
         checklist.push(SurveyChecklistItem {
@@ -1623,7 +1713,10 @@ pub fn recomp_survey(
             area: "Host HLE imports".into(),
             status: "review".into(),
             summary: format!("{} symbol summary line(s) from nso_syms.py.", syms_summary.len()),
-            next_hint: "Any unhooked IPC symbol reaching nn::sm::Initialize needs a hook in dm/host/.".into(),
+            next_hint: format!(
+                "Any unhooked IPC symbol reaching nn::sm::Initialize needs a hook in {}/.",
+                host_dir_label(layout)
+            ),
         });
         checklist.push(SurveyChecklistItem {
             area: "Graphics loader".into(),
@@ -1789,12 +1882,14 @@ fn build_importer_with_tools(
 ) -> Result<RecompBuildImporterReport> {
     let repo = resolve_repo(cfg)
         .ok_or_else(|| Error::coded("recomp.engine_missing", "Target engine repository is not connected yet."))?;
-    let src_dir = repo.join("dm").join("peanuts").join("import");
-    if !src_dir.join("CMakeLists.txt").is_file() {
-        return Err(Error::Value(format!("Missing importer CMakeLists.txt at {}", src_dir.display())));
-    }
+    let src_dir = resolve_importer_src_dir(&repo).ok_or_else(|| {
+        Error::Value(format!(
+            "Missing importer CMakeLists.txt under {} (checked engine/peanuts/import and dm/peanuts/import)",
+            repo.display()
+        ))
+    })?;
 
-    let build_dir = opts.build_dir.clone().unwrap_or_else(|| repo.join("peanuts").join(".build").join("nximport"));
+    let build_dir = opts.build_dir.clone().unwrap_or_else(|| default_importer_build_dir(&repo));
     let generator = if ninja.is_some() {
         Some("Ninja".to_string())
     } else if cfg!(windows) {
@@ -1943,8 +2038,8 @@ fn build_importer_with_tools(
     })
 }
 
-/// Plans or runs a CMake build of `<peanuts_repo>/dm/peanuts/import` into `build_dir`
-/// (default `<peanuts_repo>/peanuts/.build/nximport`).
+/// Plans or runs a CMake build of `engine/peanuts/import` (or `dm/peanuts/import`) into `build_dir`
+/// (default `<peanuts_repo>/.build/nximport` for restructured repos or `<peanuts_repo>/peanuts/.build/nximport` for legacy).
 pub fn recomp_build_importer(
     cfg: &RecompEnvConfig,
     opts: &RecompBuildImporterOptions,
@@ -2168,13 +2263,10 @@ pub fn recomp_port_update(
             .ok_or_else(|| Error::coded("recomp.engine_missing", "Target engine repository is not connected yet."))?;
         let python = resolve_python(cfg)
             .ok_or_else(|| Error::coded("recomp.python_missing", "Python runtime is not installed yet."))?;
-        let nso_py = repo.join("dm/tools/nso.py");
-        let fnmap_py = repo.join("dm/tools/nso_fnmap.py");
-        for tool in [&nso_py, &fnmap_py] {
-            if !tool.is_file() {
-                return Err(Error::Value(format!("Missing porting tool: {}", tool.display())));
-            }
-        }
+        let nso_py = resolve_repo_tool(&repo, "nso.py")
+            .ok_or_else(|| Error::Value(format!("Missing porting tool nso.py under {}", repo.display())))?;
+        let fnmap_py = resolve_repo_tool(&repo, "nso_fnmap.py")
+            .ok_or_else(|| Error::Value(format!("Missing porting tool nso_fnmap.py under {}", repo.display())))?;
 
         let tmp_base = opts.project_dir.parent().unwrap_or(&opts.project_dir).join(".recomp-port-tmp");
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2319,7 +2411,7 @@ pub fn recomp_port_update(
     })
 }
 
-/// Runs or plans `peanuts/scripts/peanuts_build.py` (.nsp/.xci/update/.nup -> Android pack).
+/// Runs or plans `peanuts_build.py` (.nsp/.xci/update/.nup -> Android pack).
 pub fn recomp_pack(
     cfg: &RecompEnvConfig,
     opts: &RecompPackOptions,
@@ -2332,10 +2424,8 @@ pub fn recomp_pack(
         .ok_or_else(|| Error::coded("recomp.engine_missing", "Target engine repository is not connected yet."))?;
     let python = resolve_python(cfg)
         .ok_or_else(|| Error::coded("recomp.python_missing", "Python runtime is not installed yet."))?;
-    let build_py = repo.join("peanuts/scripts/peanuts_build.py");
-    if !build_py.is_file() {
-        return Err(Error::Value(format!("Missing build script at {}", build_py.display())));
-    }
+    let build_py = resolve_repo_tool(&repo, "peanuts_build.py")
+        .ok_or_else(|| Error::Value(format!("Missing peanuts_build.py under {}", repo.display())))?;
 
     let mut args = vec![build_py.display().to_string()];
     for p in &opts.inputs {
@@ -2421,7 +2511,7 @@ pub fn recomp_pack(
     })
 }
 
-/// Runs `dm/tools/log_digest.py --json` and maps verdict, crashes, and symptoms to concrete agent actions.
+/// Runs `log_digest.py --json` and maps verdict, crashes, and symptoms to concrete agent actions.
 pub fn recomp_diagnose(
     cfg: &RecompEnvConfig,
     opts: &RecompDiagnoseOptions,
@@ -2434,10 +2524,9 @@ pub fn recomp_diagnose(
         .ok_or_else(|| Error::coded("recomp.engine_missing", "Target engine repository is not connected yet."))?;
     let python = resolve_python(cfg)
         .ok_or_else(|| Error::coded("recomp.python_missing", "Python runtime is not installed yet."))?;
-    let digest_py = repo.join("dm/tools/log_digest.py");
-    if !digest_py.is_file() {
-        return Err(Error::Value(format!("Missing log_digest tool at {}", digest_py.display())));
-    }
+    let digest_py = resolve_repo_tool(&repo, "log_digest.py")
+        .ok_or_else(|| Error::Value(format!("Missing log_digest.py under {}", repo.display())))?;
+    let layout = detect_repo_layout(&repo);
 
     let mut args = vec![
         digest_py.display().to_string(),
@@ -2461,10 +2550,10 @@ pub fn recomp_diagnose(
     }
     let digest: Value = serde_json::from_str(&res.stdout)
         .map_err(|e| Error::Value(format!("Failed to parse log_digest JSON output: {e}")))?;
-    Ok(summarize_log_digest(digest))
+    Ok(summarize_log_digest(digest, layout))
 }
 
-fn summarize_log_digest(digest: Value) -> RecompDiagnoseReport {
+fn summarize_log_digest(digest: Value, layout: PeanutsRepoLayout) -> RecompDiagnoseReport {
     let stage = digest.get("stage");
     let stage_number = stage.and_then(|s| s.get("number")).and_then(Value::as_u64).map(|n| n as u32);
     let stage_name = stage.and_then(|s| s.get("name")).and_then(Value::as_str).map(str::to_string);
@@ -2507,7 +2596,7 @@ fn summarize_log_digest(digest: Value) -> RecompDiagnoseReport {
 
     if lower_crash.contains("initialize") || lower_crash.contains("svc") || lower_cause.contains("svc") {
         recommended_actions.push(DiagnoseAction {
-            area: "dm/host".into(),
+            area: host_dir_label(layout).into(),
             action: "Add missing HLE service hook or SVC handler".into(),
             reason: "Crash or fatal line points to an unhandled Horizon service or SVC call.".into(),
         });
@@ -2767,22 +2856,39 @@ mod tests {
         d
     }
 
-    fn make_fake_toolchain(root: &Path) -> RecompEnvConfig {
+    fn make_fake_toolchain_for_layout(root: &Path, layout: PeanutsRepoLayout) -> RecompEnvConfig {
         let repo = root.join("peanuts-native");
-        for rel in [
-            "dm/tools/insn_census.py",
-            "dm/tools/nso_syms.py",
-            "dm/tools/loader_census.py",
-            "dm/tools/log_digest.py",
-            "dm/tools/nso.py",
-            "dm/tools/nso_fnmap.py",
-            "dm/games/profile_guess.py",
-            "dm/gfx/tools/shader_split.py",
-            "dm/peanuts/import/CMakeLists.txt",
-            "dm/host/hle_svc.c",
-            "peanuts/scripts/peanuts_build.py",
-            "scripts/pack_android.py",
-        ] {
+        let files: &[&str] = match layout {
+            PeanutsRepoLayout::Restructured => &[
+                "packer/insn_census.py",
+                "packer/nso_syms.py",
+                "packer/loader_census.py",
+                "packer/log_digest.py",
+                "packer/nso.py",
+                "packer/nso_fnmap.py",
+                "packer/shader_split.py",
+                "games/profile_guess.py",
+                "engine/peanuts/import/CMakeLists.txt",
+                "engine/host/hle_svc.c",
+                "scripts/peanuts_build.py",
+                "scripts/pack_android.py",
+            ],
+            PeanutsRepoLayout::LegacyDm => &[
+                "dm/tools/insn_census.py",
+                "dm/tools/nso_syms.py",
+                "dm/tools/loader_census.py",
+                "dm/tools/log_digest.py",
+                "dm/tools/nso.py",
+                "dm/tools/nso_fnmap.py",
+                "dm/games/profile_guess.py",
+                "dm/gfx/tools/shader_split.py",
+                "dm/peanuts/import/CMakeLists.txt",
+                "dm/host/hle_svc.c",
+                "peanuts/scripts/peanuts_build.py",
+                "scripts/pack_android.py",
+            ],
+        };
+        for rel in files {
             let p = repo.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, b"").unwrap();
@@ -2810,6 +2916,10 @@ mod tests {
             toolchain_dir: None,
             engines: BTreeMap::from([("peanuts".into(), repo.display().to_string())]),
         }
+    }
+
+    fn make_fake_toolchain(root: &Path) -> RecompEnvConfig {
+        make_fake_toolchain_for_layout(root, PeanutsRepoLayout::LegacyDm)
     }
 
     #[test]
@@ -3399,6 +3509,225 @@ reason = "synthetic cut"
         if cfg!(windows) {
             assert_eq!(find_cmake_bin(&cfg), Some(cmake_exe));
         }
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn layout_helpers_and_commands_support_restructured_and_legacy_repos() {
+        for (tag, layout) in
+            [("restructured", PeanutsRepoLayout::Restructured), ("legacy", PeanutsRepoLayout::LegacyDm)]
+        {
+            let root = temp_dir(&format!("layout-{tag}"));
+            let cfg = make_fake_toolchain_for_layout(&root, layout);
+            let repo = PathBuf::from(cfg.peanuts_repo.as_ref().unwrap());
+
+            assert_eq!(detect_repo_layout(&repo), layout);
+            match layout {
+                PeanutsRepoLayout::Restructured => {
+                    assert_eq!(resolve_importer_src_dir(&repo), Some(repo.join("engine/peanuts/import")));
+                    assert_eq!(resolve_packer_dir(&repo), Some(repo.join("packer")));
+                    assert_eq!(resolve_games_dir(&repo), Some(repo.join("games")));
+                    assert_eq!(resolve_host_dir(&repo), Some(repo.join("engine/host")));
+                    assert_eq!(
+                        resolve_repo_tool(&repo, "peanuts_build.py"),
+                        Some(repo.join("scripts/peanuts_build.py"))
+                    );
+                    assert_eq!(resolve_repo_tool(&repo, "shader_split.py"), Some(repo.join("packer/shader_split.py")));
+                    assert_eq!(resolve_repo_tool(&repo, "profile_guess.py"), Some(repo.join("games/profile_guess.py")));
+                }
+                PeanutsRepoLayout::LegacyDm => {
+                    assert_eq!(resolve_importer_src_dir(&repo), Some(repo.join("dm/peanuts/import")));
+                    assert_eq!(resolve_packer_dir(&repo), Some(repo.join("dm/tools")));
+                    assert_eq!(resolve_games_dir(&repo), Some(repo.join("dm/games")));
+                    assert_eq!(resolve_host_dir(&repo), Some(repo.join("dm/host")));
+                    assert_eq!(
+                        resolve_repo_tool(&repo, "peanuts_build.py"),
+                        Some(repo.join("peanuts/scripts/peanuts_build.py"))
+                    );
+                    assert_eq!(
+                        resolve_repo_tool(&repo, "shader_split.py"),
+                        Some(repo.join("dm/gfx/tools/shader_split.py"))
+                    );
+                    assert_eq!(
+                        resolve_repo_tool(&repo, "profile_guess.py"),
+                        Some(repo.join("dm/games/profile_guess.py"))
+                    );
+                }
+            }
+
+            // recomp_doctor
+            let doc = recomp_doctor(&cfg);
+            assert!(
+                doc.ready_for_ingest && doc.ready_for_survey && doc.ready_for_pack && doc.ready_for_diagnose,
+                "doctor failed for {tag}: {doc:?}"
+            );
+
+            // recomp_build_importer (dry_run)
+            let noop_runner = FakeRunner {
+                calls: RefCell::new(Vec::new()),
+                responder: Box::new(|_, _| CmdOutput { status: 0, stdout: String::new(), stderr: String::new() }),
+            };
+            let imp = recomp_build_importer(
+                &cfg,
+                &RecompBuildImporterOptions { build_dir: None, dry_run: true },
+                &noop_runner,
+            )
+            .unwrap();
+            assert!(imp.ok && imp.dry_run);
+            let expected_src = resolve_importer_src_dir(&repo).unwrap().display().to_string();
+            assert!(imp.planned_commands[0].contains(&expected_src));
+            let expected_bld = match layout {
+                PeanutsRepoLayout::Restructured => repo.join(".build").join("nximport"),
+                PeanutsRepoLayout::LegacyDm => repo.join("peanuts").join(".build").join("nximport"),
+            };
+            assert_eq!(imp.build_dir, expected_bld.display().to_string());
+
+            // recomp_survey
+            let work = root.join("survey-work");
+            std::fs::create_dir_all(work.join("exefs")).unwrap();
+            std::fs::create_dir_all(work.join("romfs")).unwrap();
+            std::fs::write(
+                work.join("exefs").join("main"),
+                synthetic_nso_with_build_and_code(&[0x33; 16], &[0u8; 0x40]),
+            )
+            .unwrap();
+            let survey_runner = FakeRunner {
+                calls: RefCell::new(Vec::new()),
+                responder: Box::new(|_, args| {
+                    if args.iter().any(|a| a.contains("insn_census.py")) {
+                        return CmdOutput { status: 0, stdout: "svc: 2\n".into(), stderr: String::new() };
+                    }
+                    if args.iter().any(|a| a.contains("profile_guess.py")) {
+                        return CmdOutput { status: 0, stdout: "modules\tmain\n".into(), stderr: String::new() };
+                    }
+                    CmdOutput { status: 0, stdout: "ok\n".into(), stderr: String::new() }
+                }),
+            };
+            let surv = recomp_survey(
+                &cfg,
+                &RecompSurveyOptions { work_or_exefs_dir: work.clone(), reference_exefs_dir: None, dry_run: false },
+                &survey_runner,
+            )
+            .unwrap();
+            assert!(surv.ok);
+            assert_eq!(surv.insn_counts.get("svc"), Some(&2));
+            let expected_host = resolve_host_dir(&repo).unwrap().display().to_string();
+            assert!(surv.planned_commands.iter().any(|c| c.contains(&expected_host)));
+            assert!(surv.planned_commands.iter().any(|c| c.contains("shader_split.py")));
+
+            // recomp_pack (dry_run)
+            let nup_in = root.join("game.nup");
+            std::fs::write(&nup_in, b"NUP1").unwrap();
+            let pack = recomp_pack(
+                &cfg,
+                &RecompPackOptions { inputs: vec![nup_in], dry_run: true, ..Default::default() },
+                &noop_runner,
+            )
+            .unwrap();
+            assert!(pack.ok && pack.dry_run);
+            let expected_build_py = resolve_repo_tool(&repo, "peanuts_build.py").unwrap().display().to_string();
+            assert!(pack.planned_commands[0].contains(&expected_build_py));
+
+            // recomp_diagnose
+            let log_file = root.join("run.log");
+            std::fs::write(&log_file, b"[RED] abort").unwrap();
+            let diag_runner = FakeRunner {
+                calls: RefCell::new(Vec::new()),
+                responder: Box::new(|_, _| {
+                    CmdOutput {
+                    status: 0,
+                    stdout: r#"{"stage":{"number":5,"name":"host"},"verdict":{"kind":"host_fatal","label":"host FATAL","cause":"unhooked SVC"},"crash":{"text":"nn::sm::Initialize abort"}}"#.into(),
+                    stderr: String::new(),
+                }
+                }),
+            };
+            let diag = recomp_diagnose(
+                &cfg,
+                &RecompDiagnoseOptions { log_path: log_file, logcat_path: None, exit_info_path: None, tail_lines: 20 },
+                &diag_runner,
+            )
+            .unwrap();
+            let expected_area = match layout {
+                PeanutsRepoLayout::Restructured => "engine/host",
+                PeanutsRepoLayout::LegacyDm => "dm/host",
+            };
+            assert!(diag.recommended_actions.iter().any(|a| a.area == expected_area));
+
+            // recomp_port_update
+            let old_dump = root.join("old_dump");
+            let new_dump = root.join("new_dump");
+            std::fs::create_dir_all(old_dump.join("exefs")).unwrap();
+            std::fs::create_dir_all(new_dump.join("exefs")).unwrap();
+            std::fs::write(
+                old_dump.join("exefs").join("main"),
+                synthetic_nso_with_build_and_code(&[0x11; 16], &[0u8; 0x40]),
+            )
+            .unwrap();
+            std::fs::write(
+                new_dump.join("exefs").join("main"),
+                synthetic_nso_with_build_and_code(&[0x22; 16], &[0u8; 0x40]),
+            )
+            .unwrap();
+            let proj = root.join("project");
+            std::fs::create_dir_all(proj.join("profile")).unwrap();
+            std::fs::write(
+                proj.join("mistel.toml"),
+                b"format = \"mistel-project/1\"\nid = \"example/layout\"\ntitle_id = \"0100000000ABC000\"\nname = \"Layout\"\nversion = \"1.0.0\"\n\n[game]\nplatform = \"switch\"\nprogram_id = \"0100000000ABC000\"\nengine = \"sead\"\n\n[targets.peanuts]\ncore_api = 2\n",
+            )
+            .unwrap();
+            std::fs::write(
+                proj.join("profile").join("patches.toml"),
+                b"format = \"patch-ops/1\"\n\n[[op]]\nid = \"fps\"\nop = \"nop\"\nsite = 0x10\ncount = 1\nexpect = \"00 00 00 00\"\n",
+            )
+            .unwrap();
+            let port = recomp_port_update(
+                &cfg,
+                &RecompPortUpdateOptions {
+                    old_exefs_dir: old_dump,
+                    new_exefs_dir: new_dump,
+                    project_dir: proj,
+                    version_label: Some("1.1.0".into()),
+                    dry_run: true,
+                },
+                &noop_runner,
+            )
+            .unwrap();
+            assert!(port.ok && port.dry_run);
+            assert_eq!(port.planned_commands.len(), 3, "warnings: {:?}", port.warnings);
+            let expected_nso = resolve_repo_tool(&repo, "nso.py").unwrap().display().to_string();
+            let expected_fnmap = resolve_repo_tool(&repo, "nso_fnmap.py").unwrap().display().to_string();
+            assert!(port.planned_commands[0].contains(&expected_nso));
+            assert!(port.planned_commands[2].contains(&expected_fnmap));
+
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn restructured_layout_precedes_leftover_dm_and_discovers_built_importer() {
+        let root = temp_dir("layout-precedence");
+        let cfg = make_fake_toolchain_for_layout(&root, PeanutsRepoLayout::Restructured);
+        let repo = PathBuf::from(cfg.peanuts_repo.as_ref().unwrap());
+
+        // Add leftover legacy dm/ files alongside restructured layout.
+        std::fs::create_dir_all(repo.join("dm/peanuts/import")).unwrap();
+        std::fs::write(repo.join("dm/peanuts/import/CMakeLists.txt"), b"").unwrap();
+        std::fs::create_dir_all(repo.join("dm/tools")).unwrap();
+        std::fs::write(repo.join("dm/tools/nso.py"), b"").unwrap();
+
+        assert_eq!(detect_repo_layout(&repo), PeanutsRepoLayout::Restructured);
+        assert_eq!(resolve_importer_src_dir(&repo), Some(repo.join("engine/peanuts/import")));
+        assert_eq!(resolve_packer_dir(&repo), Some(repo.join("packer")));
+        assert_eq!(resolve_repo_tool(&repo, "nso.py"), Some(repo.join("packer/nso.py")));
+
+        // resolve_nximport_cli finds .build/nximport/<exe> in restructured repo without explicit cfg override.
+        let exe_name = if cfg!(windows) { "nximport_cli.exe" } else { "nximport_cli" };
+        let built = repo.join(".build").join("nximport").join(exe_name);
+        std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+        std::fs::write(&built, b"MZ").unwrap();
+        let no_override = RecompEnvConfig { nximport_cli: None, ..cfg };
+        assert_eq!(resolve_nximport_cli(&no_override, Some(&repo)), Some(built));
 
         std::fs::remove_dir_all(&root).unwrap();
     }

@@ -532,10 +532,10 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "recomp.build_importer".to_string(),
-            description: "Configure and build nximport_cli from <peanuts_repo>/dm/peanuts/import using CMake (MinGW Makefiles on Windows, default generator on Linux/macOS).".to_string(),
+            description: "Configure and build nximport_cli from <peanuts_repo>/engine/peanuts/import (or dm/peanuts/import) using CMake (MinGW Makefiles on Windows, default generator on Linux/macOS).".to_string(),
             input_schema: recomp_env_schema(
                 vec![
-                    ("build_dir", json!({ "type": "string", "description": "Optional CMake build directory (defaults to <peanuts_repo>/peanuts/.build/nximport)." })),
+                    ("build_dir", json!({ "type": "string", "description": "Optional CMake build directory (defaults to <peanuts_repo>/.build/nximport or peanuts/.build/nximport)." })),
                     ("dry_run", json!({ "type": "boolean", "description": "When true, plan CMake commands without executing them." })),
                 ],
                 vec![],
