@@ -191,6 +191,22 @@ pub struct SmokeAspectRun {
     pub fps_samples: Vec<f64>,
     pub fps_avg: Option<f64>,
     pub fps_p1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_c_avg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_c_peak: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_w_avg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_frame_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_frame_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_peak_mb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_drift_mb_per_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_passes_avg: Option<f64>,
     pub missing_shaders: Vec<String>,
     pub error_lines: Vec<String>,
     pub screenshot_path: Option<PathBuf>,
@@ -615,6 +631,122 @@ fn summarize_fps(samples: &[f64]) -> (Option<f64>, Option<f64>) {
     (Some(round2(avg)), Some(round2(p1)))
 }
 
+#[derive(Debug, Default)]
+struct LogTelemetry {
+    temp_c_avg: Option<f64>,
+    temp_c_peak: Option<f64>,
+    power_w_avg: Option<f64>,
+    cpu_frame_ms: Option<f64>,
+    gpu_frame_ms: Option<f64>,
+    ram_peak_mb: Option<f64>,
+    ram_drift_mb_per_min: Option<f64>,
+    render_passes_avg: Option<f64>,
+}
+
+fn extract_kv_number(lower: &str, keys: &[&str]) -> Option<f64> {
+    for key in keys {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(key) {
+            let start = search_from + rel;
+            let boundary_ok = start == 0 || !lower[..start].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+            let rest = &lower[start + key.len()..];
+            search_from = start + key.len();
+            if !boundary_ok {
+                continue;
+            }
+            let tail = rest.trim_start();
+            let end =
+                tail.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+')).unwrap_or(tail.len());
+            if end > 0 {
+                if let Ok(v) = tail[..end].parse::<f64>() {
+                    if v.is_finite() {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn summarize_mean(samples: &[f64]) -> Option<f64> {
+    if samples.is_empty() {
+        return None;
+    }
+    let avg = samples.iter().sum::<f64>() / samples.len() as f64;
+    Some((avg * 100.0).round() / 100.0)
+}
+
+fn parse_telemetry_from_logs(log: &str) -> LogTelemetry {
+    let mut temp_samples = Vec::new();
+    let mut temp_peaks = Vec::new();
+    let mut power_samples = Vec::new();
+    let mut cpu_samples = Vec::new();
+    let mut gpu_samples = Vec::new();
+    let mut ram_peaks = Vec::new();
+    let mut ram_drifts = Vec::new();
+    let mut render_pass_samples = Vec::new();
+
+    for line in log.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(v) = extract_kv_number(&lower, &["temp_c_avg=", "temp_c=", "temp_c:"]) {
+            temp_samples.push(v);
+        }
+        if let Some(v) = extract_kv_number(&lower, &["temp_c_peak=", "temp_peak="]) {
+            temp_peaks.push(v);
+        }
+        if let Some(v) = extract_kv_number(&lower, &["power_w_avg=", "power_w=", "power_w:"]) {
+            if v >= 0.0 {
+                power_samples.push(v);
+            }
+        }
+        if let Some(v) = extract_kv_number(&lower, &["cpu_frame_ms=", "cpu_ms="]) {
+            if v >= 0.0 {
+                cpu_samples.push(v);
+            }
+        }
+        if let Some(v) = extract_kv_number(&lower, &["gpu_frame_ms=", "gpu_ms="]) {
+            if v >= 0.0 {
+                gpu_samples.push(v);
+            }
+        }
+        if let Some(v) = extract_kv_number(&lower, &["ram_peak_mb=", "ram_mb="]) {
+            if v >= 0.0 {
+                ram_peaks.push(v);
+            }
+        }
+        if let Some(v) = extract_kv_number(&lower, &["ram_drift_mb_per_min=", "ram_drift="]) {
+            ram_drifts.push(v);
+        }
+        if let Some(v) = extract_kv_number(&lower, &["render_passes_avg=", "render_passes="]) {
+            if v >= 0.0 {
+                render_pass_samples.push(v);
+            }
+        }
+    }
+
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+    let max_temp_sample = temp_samples.iter().copied().fold(None::<f64>, |acc, v| Some(acc.map_or(v, |m| m.max(v))));
+    let max_explicit_peak = temp_peaks.iter().copied().fold(None::<f64>, |acc, v| Some(acc.map_or(v, |m| m.max(v))));
+    let temp_c_peak = match (max_explicit_peak, max_temp_sample) {
+        (Some(a), Some(b)) => Some(round2(a.max(b))),
+        (Some(a), None) => Some(round2(a)),
+        (None, Some(b)) => Some(round2(b)),
+        (None, None) => None,
+    };
+
+    LogTelemetry {
+        temp_c_avg: summarize_mean(&temp_samples),
+        temp_c_peak,
+        power_w_avg: summarize_mean(&power_samples),
+        cpu_frame_ms: summarize_mean(&cpu_samples),
+        gpu_frame_ms: summarize_mean(&gpu_samples),
+        ram_peak_mb: ram_peaks.into_iter().reduce(f64::max).map(round2),
+        ram_drift_mb_per_min: summarize_mean(&ram_drifts),
+        render_passes_avg: summarize_mean(&render_pass_samples),
+    }
+}
+
 fn logcat_level(line: &str) -> Option<char> {
     let slash = line.find('/')?;
     let level = line[..slash].chars().last()?;
@@ -745,6 +877,14 @@ fn planned_smoke_runs(
                 fps_samples: Vec::new(),
                 fps_avg: None,
                 fps_p1: None,
+                temp_c_avg: None,
+                temp_c_peak: None,
+                power_w_avg: None,
+                cpu_frame_ms: None,
+                gpu_frame_ms: None,
+                ram_peak_mb: None,
+                ram_drift_mb_per_min: None,
+                render_passes_avg: None,
                 missing_shaders: Vec::new(),
                 error_lines: Vec::new(),
                 screenshot_path,
@@ -1488,6 +1628,7 @@ impl LabBackend for AndroidAdbBackend {
 
             let fps_samples = parse_fps_from_logs(&log_out);
             let (fps_avg, fps_p1) = summarize_fps(&fps_samples);
+            let telemetry = parse_telemetry_from_logs(&log_out);
             let (missing_shaders, error_lines) = collect_error_and_shader_lines(&log_out);
             let log_excerpt = smoke_log_excerpt(&log_out);
 
@@ -1539,6 +1680,14 @@ impl LabBackend for AndroidAdbBackend {
                 fps_samples,
                 fps_avg,
                 fps_p1,
+                temp_c_avg: telemetry.temp_c_avg,
+                temp_c_peak: telemetry.temp_c_peak,
+                power_w_avg: telemetry.power_w_avg,
+                cpu_frame_ms: telemetry.cpu_frame_ms,
+                gpu_frame_ms: telemetry.gpu_frame_ms,
+                ram_peak_mb: telemetry.ram_peak_mb,
+                ram_drift_mb_per_min: telemetry.ram_drift_mb_per_min,
+                render_passes_avg: telemetry.render_passes_avg,
                 missing_shaders,
                 error_lines,
                 screenshot_path,
@@ -2214,6 +2363,7 @@ impl LabBackend for DesktopLocalBackend {
                 if out.stderr.trim().is_empty() { out.text() } else { format!("{}\n{}", out.text(), out.stderr) };
             let fps_samples = parse_fps_from_logs(&combined_log);
             let (fps_avg, fps_p1) = summarize_fps(&fps_samples);
+            let telemetry = parse_telemetry_from_logs(&combined_log);
             let (missing_shaders, error_lines) = collect_error_and_shader_lines(&combined_log);
             let log_excerpt = smoke_log_excerpt(&combined_log);
             let screenshot_path = out_png.filter(|p| p.is_file());
@@ -2229,6 +2379,14 @@ impl LabBackend for DesktopLocalBackend {
                 fps_samples,
                 fps_avg,
                 fps_p1,
+                temp_c_avg: telemetry.temp_c_avg,
+                temp_c_peak: telemetry.temp_c_peak,
+                power_w_avg: telemetry.power_w_avg,
+                cpu_frame_ms: telemetry.cpu_frame_ms,
+                gpu_frame_ms: telemetry.gpu_frame_ms,
+                ram_peak_mb: telemetry.ram_peak_mb,
+                ram_drift_mb_per_min: telemetry.ram_drift_mb_per_min,
+                render_passes_avg: telemetry.render_passes_avg,
                 missing_shaders,
                 error_lines,
                 screenshot_path,
@@ -2762,6 +2920,19 @@ version = \"1.0.0\"\n\
         assert_eq!(errs.len(), 2);
         assert!(errs[0].contains("[RED]"));
         assert!(errs[1].contains("E/nxnative"));
+
+        let telemetry = parse_telemetry_from_logs(
+            "stats temp_c=44.2 power_w=5.10 cpu_ms=7.5 gpu_ms=11.2 ram_mb=1780 ram_drift=0.08 render_passes=14\n\
+             stats temp_c=45.4 temp_c_peak=46.1 power_w=5.30 ram_mb=1810 render_passes=16\n",
+        );
+        assert_eq!(telemetry.temp_c_avg, Some(44.8));
+        assert_eq!(telemetry.temp_c_peak, Some(46.1));
+        assert_eq!(telemetry.power_w_avg, Some(5.2));
+        assert_eq!(telemetry.cpu_frame_ms, Some(7.5));
+        assert_eq!(telemetry.gpu_frame_ms, Some(11.2));
+        assert_eq!(telemetry.ram_peak_mb, Some(1810.0));
+        assert_eq!(telemetry.ram_drift_mb_per_min, Some(0.08));
+        assert_eq!(telemetry.render_passes_avg, Some(15.0));
     }
 
     #[test]

@@ -13,6 +13,7 @@ pub mod kit;
 pub mod manifest;
 pub mod patches;
 pub mod resolve;
+pub mod runtime;
 pub mod trust;
 
 pub use container::{
@@ -28,14 +29,15 @@ pub use extra::{
 pub use kit::{load, PnkKit};
 pub use manifest::{
     parse_compat_report, parse_kit_manifest, AbiSpec, BuildEntry, BuildStatus, Capabilities, CompatConfidence,
-    CompatFeatures, CompatReport, CompatStatus, DeviceReport, GameEngine, GameSpec, IssueSeverity, KitManifest,
-    KnownIssue, ModuleDigest, OverallCompat, ShaderResolutionMode, UpdateImpact,
+    CompatFeatures, CompatReport, CompatStatus, DeviceReport, EngineHold, GameEngine, GameSpec, IssueSeverity,
+    KitManifest, KnownIssue, ModuleDigest, OverallCompat, ShaderResolutionMode, UpdateImpact,
 };
 pub use patches::{
     parse_patches, parse_patches_with_capabilities, AspectFormula, PatchManifest, PatchSite, RawCut, TypedPatch,
     TypedPatchOp,
 };
 pub use resolve::{resolve_build_in, BuildMatchKind, ResolvedBuild, ShaderPlan};
+pub use runtime::{parse_runtime_config, RuntimeConfig, RuntimeMemory};
 pub use trust::{
     evaluate_capabilities, kit_toml_digest, sign_kit_toml, verify_kit_signature, CapabilityDecision, CapabilityGate,
     KitVerification, TrustPolicy, TrustTier,

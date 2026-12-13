@@ -311,6 +311,28 @@ export interface VerifyFileRow {
   status: string;
 }
 
+export interface AbiHoldInfo {
+  gate: string;
+  reason: string;
+}
+
+export interface VerifyAbiSummary {
+  coreApi: number | null;
+  minApp: string | null;
+  profileSchema: number | null;
+  shaderChain: number | null;
+  engineBaseline: number | null;
+  engineHolds: AbiHoldInfo[];
+}
+
+export interface VerifyRuntimeSummary {
+  hasRuntimeConfig: boolean;
+  engineFamily: string | null;
+  preset: string | null;
+  driverOverrideBackends: string[];
+  legacyEnvCount: number;
+}
+
 export interface VerifyCompatSummary {
   present: boolean;
   format: string | null;
@@ -322,6 +344,14 @@ export interface VerifyCompatSummary {
   features: Record<string, string>;
   deviceReportCount: number;
   knownIssueCount: number;
+  tempCAvg?: number | null;
+  tempCPeak?: number | null;
+  powerWAvg?: number | null;
+  cpuFrameMs?: number | null;
+  gpuFrameMs?: number | null;
+  ramPeakMb?: number | null;
+  ramDriftMbPerMin?: number | null;
+  renderPassesAvg?: number | null;
 }
 
 export interface VerifySignatureSummary {
@@ -478,6 +508,14 @@ export interface DeviceReportDraft {
   status: string;
   fpsAvg?: number | null;
   fpsP1?: number | null;
+  tempCAvg?: number | null;
+  tempCPeak?: number | null;
+  powerWAvg?: number | null;
+  cpuFrameMs?: number | null;
+  gpuFrameMs?: number | null;
+  ramPeakMb?: number | null;
+  ramDriftMbPerMin?: number | null;
+  renderPassesAvg?: number | null;
   screenShape?: string | null;
   testedOn?: string | null;
   notes?: string | null;
@@ -620,6 +658,14 @@ export interface SmokeAspectRun {
   fpsSamples: number[];
   fpsAvg: number | null;
   fpsP1: number | null;
+  tempCAvg?: number | null;
+  tempCPeak?: number | null;
+  powerWAvg?: number | null;
+  cpuFrameMs?: number | null;
+  gpuFrameMs?: number | null;
+  ramPeakMb?: number | null;
+  ramDriftMbPerMin?: number | null;
+  renderPassesAvg?: number | null;
   missingShaders: string[];
   errorLines: string[];
   screenshotPath: string | null;

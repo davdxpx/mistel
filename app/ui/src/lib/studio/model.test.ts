@@ -149,8 +149,38 @@ describe('studio model helpers', () => {
       trustTier: 'local_unsigned',
       capabilities: { typed_patches: true },
       details: {
-        modules: [{ name: 'profile', declaredSha256: 'aa', computedSha256: 'aa', impact: 'code', fileCount: 2, status: 'ok' }],
-        compat: { present: true, format: 'pnk-compat/1', status: 'playable', confidence: 'device-verified', testedVersions: ['1.0.0'], recommendedVersion: '1.0.0', summary: 'Good', features: {}, deviceReportCount: 1, knownIssueCount: 0 },
+        modules: [{ name: 'profile', declaredSha256: 'aa', computedSha256: 'aa', impact: 'play', fileCount: 2, status: 'ok' }],
+        abi: {
+          present: true,
+          coreApi: 2,
+          minApp: '0.3.0',
+          profileSchema: 7,
+          shaderChain: 1,
+          engineBaseline: 14,
+          engineHolds: [{ gate: 'audio_pacing', reason: 'Hold while host tick stabilizes' }],
+        },
+        compat: {
+          present: true,
+          format: 'pnk-compat/1',
+          status: 'playable',
+          confidence: 'device-verified',
+          testedVersions: ['1.0.0'],
+          recommendedVersion: '1.0.0',
+          summary: 'Good',
+          features: {},
+          deviceReportCount: 1,
+          knownIssueCount: 0,
+          tempCAvg: 44.8,
+          powerWAvg: 5.2,
+          ramPeakMb: 1810,
+        },
+        patches: {
+          hasRuntimeConfig: true,
+          runtimeEngineFamily: 'ue4',
+          runtimePreset: 'ue4_lean_v1',
+          driverOverrideBackends: ['turnip'],
+          legacyEnvCount: 0,
+        },
         signature: { present: false, status: 'unsigned', signers: [], keyIds: [] },
         game: { platform: 'switch', engine: 'ue4', programId: '0100000000ABC000' },
       },
@@ -159,7 +189,12 @@ describe('studio model helpers', () => {
     };
     const parsed = extractVerifyDetails(verify);
     expect(parsed.modules).toHaveLength(1);
+    expect(parsed.abi?.engineBaseline).toBe(14);
+    expect(parsed.abi?.engineHolds).toHaveLength(1);
+    expect(parsed.runtime?.preset).toBe('ue4_lean_v1');
+    expect(parsed.runtime?.driverOverrideBackends).toEqual(['turnip']);
     expect(parsed.compat?.status).toBe('playable');
+    expect(parsed.compat?.tempCAvg).toBe(44.8);
     expect(parsed.signature?.status).toBe('unsigned');
     expect(parsed.gameEngine).toBe('ue4');
 
@@ -336,6 +371,7 @@ describe('Kit Studio model: gates, checks, insets, runs', () => {
   it('compares a shape between runs and drafts a device report', () => {
     const pass = (missing: number, p1: number | null) => ({
       aspect: '20:9', started: true, stopped: true, durationSecs: 20, fpsSamples: [], fpsAvg: 59.6, fpsP1: p1,
+      tempCAvg: 45.1, powerWAvg: 5.35, ramPeakMb: 1840, ramDriftMbPerMin: 0.04,
       missingShaders: Array.from({ length: missing }, (_, i) => `s${i}`), errorLines: [], screenshotPath: null, logExcerpt: [],
     });
     expect(passDelta(pass(4, 54.2), pass(0, 56.3))).toEqual({ missingFewer: 4, fpsP1Delta: 2.1 });
@@ -343,6 +379,10 @@ describe('Kit Studio model: gates, checks, insets, runs', () => {
     const draft = deviceReportDraft({ device: 'Example Handheld', gameVersion: '1.0.2', kitVersion: '1.0.1', pass: pass(2, 54), today: '2026-12-13' });
     expect(draft.status).toBe('playable');
     expect(draft.screenShape).toBe('20:9');
+    expect(draft.tempCAvg).toBe(45.1);
+    expect(draft.powerWAvg).toBe(5.35);
+    expect(draft.ramPeakMb).toBe(1840);
+    expect(draft.ramDriftMbPerMin).toBe(0.04);
     expect(draft.notes).toBe('2 shaders built during play');
   });
 

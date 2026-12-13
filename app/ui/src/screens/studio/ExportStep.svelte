@@ -182,7 +182,7 @@
             <div class="ks-bl" style="grid-template-columns:90px 1fr auto;padding:6px 14px"><span class="mono">{m.name}</span><span class="ks-hash">{m.sha256.slice(0, 16)}...{m.codeSha256 ? ', code part' : ''}</span><span class="meta">{m.impact}</span></div>
           {/each}
         </div>
-        <span class="meta">kit.toml first{report?.signed ? ', kit.sig second,' : ''} stored; display carries code_sha256 when it has [resolution] or [camera].</span>
+        <span class="meta">kit.toml first{report?.signed ? ', kit.sig second,' : ''} stored; display carries code_sha256 when it has [resolution] or [camera], and profile carries code_sha256 when runtime.toml is present.</span>
       </InspectorSection>
     {/if}
 
@@ -191,6 +191,12 @@
         <dl class="kv">
           <dt>Trust</dt><dd class="ks-mono13">{verify.trustTier}</dd>
           <dt>Signature</dt><dd class="ks-mono13">{details.signature?.status ?? 'unsigned'}</dd>
+          {#if details.abi?.engineBaseline !== null && details.abi?.engineBaseline !== undefined}
+            <dt>Engine baseline</dt><dd class="ks-mono13">epoch {details.abi.engineBaseline}{details.abi.engineHolds.length ? `, ${details.abi.engineHolds.length} hold` : ''}</dd>
+          {/if}
+          {#if details.runtime?.hasRuntimeConfig}
+            <dt>Runtime</dt><dd class="ks-mono13">{details.runtime.preset ?? details.runtime.engineFamily ?? 'pnk-runtime/1'}{details.runtime.driverOverrideBackends.length ? ` (${details.runtime.driverOverrideBackends.join(', ')})` : ''}</dd>
+          {/if}
           {#if details.buildResolution}<dt>Your dump</dt><dd class="ks-mono13">{details.buildResolution.version ?? 'unlisted'}, {details.buildResolution.matchKind}</dd>{/if}
         </dl>
         {#each verify.errors as e, i (i)}<span class="note bad">{e}</span>{/each}

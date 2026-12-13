@@ -822,3 +822,127 @@ native_screen_fill = false
     let big_zip = build_zip(&[("kit.toml", &big_kit_toml, 0, 0), ("profile/game.tsv", &big_tsv, 8, 0)], &[]);
     assert_eq!(load(&big_zip, &policy).unwrap_err().code, "size");
 }
+
+#[test]
+fn core_v2_baseline_runtime_and_telemetry_validate_cleanly() {
+    let runtime_toml = br#"format = "pnk-runtime/1"
+
+[engine]
+family = "sead"
+preset = "sead_lean_v1"
+
+[memory]
+app_pool_bytes = 3444572160
+heap_size_bytes = 1073741824
+stack_size_kb = 1024
+mem_mode = "standard"
+
+[policies.gpu]
+tex_coherency = "gpu_only"
+barrier_mode = "coalesced"
+
+[policies.host]
+thread_pacing = "power_save"
+spin_budget_us = 25
+
+[policies.power]
+gpu_floor = "off"
+target_profile = "cool_60"
+
+[driver_overrides.mali_stock]
+tex_residency = "aggressive_evict"
+"#;
+    let compat_toml = br#"format = "pnk-compat/1"
+
+[overall]
+status = "playable"
+confidence = "device-verified"
+tested_versions = ["1.0.2"]
+
+[[device_reports]]
+device = "AYN Thor"
+game_version = "1.0.2"
+status = "playable"
+fps_avg = 59.8
+fps_p1 = 54.2
+temp_c_avg = 45.2
+temp_c_peak = 47.6
+power_w_avg = 3.8
+cpu_frame_ms = 5.4
+gpu_frame_ms = 11.2
+ram_peak_mb = 2840.0
+ram_drift_mb_per_min = 0.0
+render_passes_avg = 18.0
+"#;
+    let mods = compute_modules_toml(&[("profile/runtime.toml", runtime_toml), ("compat.toml", compat_toml)]);
+    let kit_toml = format!(
+        r#"format = "pnk/1"
+id = "peanuts/0100000000abc000"
+title_id = "0100000000ABC000"
+name = "Core v2 Demo"
+version = "1.0.0"
+
+[abi]
+core_api = 2
+min_app = "0.3.0"
+profile_schema = 8
+shader_chain = 2
+engine_baseline = 14
+engine_holds = [{{ gate = "gpu.tex_dead_sweep_v2", reason = "Flicker on area transition" }}]
+
+[game]
+program_id = "0100000000ABC000"
+engine = "nintendo"
+
+[capabilities]
+runtime_tuning = true
+
+{mods}"#
+    );
+    let zip = build_zip(
+        &[
+            ("kit.toml", kit_toml.as_bytes(), 0, 0),
+            ("compat.toml", compat_toml, 0, 0),
+            ("profile/runtime.toml", runtime_toml, 0, 0),
+        ],
+        &[],
+    );
+    let kit = load(&zip, &TrustPolicy::default()).unwrap();
+    assert_eq!(kit.manifest.abi.engine_baseline, Some(14));
+    assert_eq!(kit.manifest.abi.engine_holds.len(), 1);
+    assert!(kit.manifest.abi.within_epoch_window(12, 16));
+    assert!(!kit.manifest.abi.within_epoch_window(15, 16));
+
+    let rt = kit.runtime.as_ref().unwrap();
+    assert_eq!(rt.engine_family, "sead");
+    assert_eq!(rt.engine_preset.as_deref(), Some("sead_lean_v1"));
+    assert_eq!(rt.spin_budget_us, Some(25));
+    assert_eq!(rt.driver_overrides["mali_stock"]["tex_residency"], "aggressive_evict");
+
+    let dr = &kit.compat.as_ref().unwrap().device_reports[0];
+    assert_eq!(dr.temp_c_avg, Some(45.2));
+    assert_eq!(dr.power_w_avg, Some(3.8));
+    assert_eq!(dr.ram_drift_mb_per_min, Some(0.0));
+    assert_eq!(dr.render_passes_avg, Some(18.0));
+
+    // Capability enforcement: runtime.toml with runtime_tuning = false must fail
+    let kit_toml_no_rt = kit_toml.replace("runtime_tuning = true", "runtime_tuning = false");
+    let zip_bad_cap = build_zip(
+        &[
+            ("kit.toml", kit_toml_no_rt.as_bytes(), 0, 0),
+            ("compat.toml", compat_toml, 0, 0),
+            ("profile/runtime.toml", runtime_toml, 0, 0),
+        ],
+        &[],
+    );
+    assert_eq!(load(&zip_bad_cap, &TrustPolicy::default()).unwrap_err().code, "capability");
+
+    // Unknown driver backend rejected
+    let bad_drv =
+        b"format = \"pnk-runtime/1\"\n[engine]\nfamily = \"sead\"\n[driver_overrides.unknown_gpu]\ntex = \"x\"\n";
+    assert_eq!(pnk::parse_runtime_config(bad_drv).unwrap_err().code, "schema:driver_overrides");
+
+    // Negative power_w_avg rejected
+    let bad_compat = b"format = \"pnk-compat/1\"\n[overall]\nstatus = \"playable\"\nconfidence = \"device-verified\"\n[[device_reports]]\ndevice = \"X\"\ngame_version = \"1.0\"\nstatus = \"playable\"\npower_w_avg = -1.0\n";
+    assert_eq!(pnk::parse_compat_report(bad_compat).unwrap_err().code, "schema:device_reports.power_w_avg");
+}

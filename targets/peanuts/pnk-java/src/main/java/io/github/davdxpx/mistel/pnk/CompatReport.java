@@ -227,12 +227,30 @@ public final class CompatReport {
         private final Status status;
         private final Double fpsAvg;
         private final Double fpsP1;
+        private final Double tempCAvg;
+        private final Double tempCPeak;
+        private final Double powerWAvg;
+        private final Double cpuFrameMs;
+        private final Double gpuFrameMs;
+        private final Double ramPeakMb;
+        private final Double ramDriftMbPerMin;
+        private final Double renderPassesAvg;
         private final String screenShape;
         private final String testedOn;
         private final String notes;
 
         public DeviceReport(String device, String soc, String gpu, String driver, String gameVersion,
                 String kitVersion, String appVersion, Status status, Double fpsAvg, Double fpsP1,
+                String screenShape, String testedOn, String notes) {
+            this(device, soc, gpu, driver, gameVersion, kitVersion, appVersion, status,
+                    fpsAvg, fpsP1, null, null, null, null, null, null, null, null,
+                    screenShape, testedOn, notes);
+        }
+
+        public DeviceReport(String device, String soc, String gpu, String driver, String gameVersion,
+                String kitVersion, String appVersion, Status status, Double fpsAvg, Double fpsP1,
+                Double tempCAvg, Double tempCPeak, Double powerWAvg, Double cpuFrameMs,
+                Double gpuFrameMs, Double ramPeakMb, Double ramDriftMbPerMin, Double renderPassesAvg,
                 String screenShape, String testedOn, String notes) {
             this.device = Objects.requireNonNull(device, "device");
             this.soc = soc;
@@ -244,6 +262,14 @@ public final class CompatReport {
             this.status = Objects.requireNonNull(status, "status");
             this.fpsAvg = fpsAvg;
             this.fpsP1 = fpsP1;
+            this.tempCAvg = tempCAvg;
+            this.tempCPeak = tempCPeak;
+            this.powerWAvg = powerWAvg;
+            this.cpuFrameMs = cpuFrameMs;
+            this.gpuFrameMs = gpuFrameMs;
+            this.ramPeakMb = ramPeakMb;
+            this.ramDriftMbPerMin = ramDriftMbPerMin;
+            this.renderPassesAvg = renderPassesAvg;
             this.screenShape = screenShape;
             this.testedOn = testedOn;
             this.notes = notes;
@@ -289,6 +315,38 @@ public final class CompatReport {
             return fpsP1;
         }
 
+        public Double tempCAvg() {
+            return tempCAvg;
+        }
+
+        public Double tempCPeak() {
+            return tempCPeak;
+        }
+
+        public Double powerWAvg() {
+            return powerWAvg;
+        }
+
+        public Double cpuFrameMs() {
+            return cpuFrameMs;
+        }
+
+        public Double gpuFrameMs() {
+            return gpuFrameMs;
+        }
+
+        public Double ramPeakMb() {
+            return ramPeakMb;
+        }
+
+        public Double ramDriftMbPerMin() {
+            return ramDriftMbPerMin;
+        }
+
+        public Double renderPassesAvg() {
+            return renderPassesAvg;
+        }
+
         public String screenShape() {
             return screenShape;
         }
@@ -320,6 +378,14 @@ public final class CompatReport {
                     && status == that.status
                     && Objects.equals(fpsAvg, that.fpsAvg)
                     && Objects.equals(fpsP1, that.fpsP1)
+                    && Objects.equals(tempCAvg, that.tempCAvg)
+                    && Objects.equals(tempCPeak, that.tempCPeak)
+                    && Objects.equals(powerWAvg, that.powerWAvg)
+                    && Objects.equals(cpuFrameMs, that.cpuFrameMs)
+                    && Objects.equals(gpuFrameMs, that.gpuFrameMs)
+                    && Objects.equals(ramPeakMb, that.ramPeakMb)
+                    && Objects.equals(ramDriftMbPerMin, that.ramDriftMbPerMin)
+                    && Objects.equals(renderPassesAvg, that.renderPassesAvg)
                     && Objects.equals(screenShape, that.screenShape)
                     && Objects.equals(testedOn, that.testedOn)
                     && Objects.equals(notes, that.notes);
@@ -328,7 +394,8 @@ public final class CompatReport {
         @Override
         public int hashCode() {
             return Objects.hash(device, soc, gpu, driver, gameVersion, kitVersion, appVersion,
-                    status, fpsAvg, fpsP1, screenShape, testedOn, notes);
+                    status, fpsAvg, fpsP1, tempCAvg, tempCPeak, powerWAvg, cpuFrameMs, gpuFrameMs,
+                    ramPeakMb, ramDriftMbPerMin, renderPassesAvg, screenShape, testedOn, notes);
         }
     }
 
@@ -477,8 +544,16 @@ public final class CompatReport {
                         PnkUtf8.optStr(t, "kit_version", "device_reports"),
                         PnkUtf8.optStr(t, "app_version", "device_reports"),
                         st,
-                        PnkUtf8.optFiniteDouble(t, "fps_avg", "device_reports"),
-                        PnkUtf8.optFiniteDouble(t, "fps_p1", "device_reports"),
+                        PnkUtf8.optNonNegFiniteDouble(t, "fps_avg", "device_reports"),
+                        PnkUtf8.optNonNegFiniteDouble(t, "fps_p1", "device_reports"),
+                        PnkUtf8.optFiniteDouble(t, "temp_c_avg", "device_reports"),
+                        PnkUtf8.optFiniteDouble(t, "temp_c_peak", "device_reports"),
+                        PnkUtf8.optNonNegFiniteDouble(t, "power_w_avg", "device_reports"),
+                        PnkUtf8.optNonNegFiniteDouble(t, "cpu_frame_ms", "device_reports"),
+                        PnkUtf8.optNonNegFiniteDouble(t, "gpu_frame_ms", "device_reports"),
+                        PnkUtf8.optNonNegFiniteDouble(t, "ram_peak_mb", "device_reports"),
+                        PnkUtf8.optFiniteDouble(t, "ram_drift_mb_per_min", "device_reports"),
+                        PnkUtf8.optNonNegFiniteDouble(t, "render_passes_avg", "device_reports"),
                         PnkUtf8.optStr(t, "screen_shape", "device_reports"),
                         PnkUtf8.optStr(t, "tested_on", "device_reports"),
                         PnkUtf8.optStr(t, "notes", "device_reports")));

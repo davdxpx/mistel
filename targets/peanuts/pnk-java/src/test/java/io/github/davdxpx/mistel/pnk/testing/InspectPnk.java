@@ -120,13 +120,31 @@ public final class InspectPnk {
         sb.append(",\"typed_patches\":").append(caps.typedPatches());
         sb.append("}");
 
+        sb.append(",\"abi\":{");
+        sb.append("\"engineBaseline\":").append(m.abi().engineBaseline());
+        sb.append(",\"engineHoldsCount\":").append(m.abi().engineHolds().size());
+        sb.append("}");
+
+        sb.append(",\"runtime\":{");
+        if (kit.runtime() == null) {
+            sb.append("\"present\":false,\"engineFamily\":null,\"enginePreset\":null");
+        } else {
+            sb.append("\"present\":true,\"engineFamily\":").append(jsonStr(kit.runtime().engineFamily()));
+            sb.append(",\"enginePreset\":").append(kit.runtime().enginePreset() == null ? "null" : jsonStr(kit.runtime().enginePreset()));
+        }
+        sb.append("}");
+
         sb.append(",\"compat\":{");
         if (compat == null) {
-            sb.append("\"present\":false,\"status\":null,\"confidence\":null");
+            sb.append("\"present\":false,\"status\":null,\"confidence\":null,\"tempCAvg\":null,\"powerWAvg\":null");
         } else {
             sb.append("\"present\":true");
             sb.append(",\"status\":").append(jsonStr(compat.overall().status().wireName()));
             sb.append(",\"confidence\":").append(jsonStr(compat.overall().confidence().wireName()));
+            Double tc = compat.deviceReports().isEmpty() ? null : compat.deviceReports().get(0).tempCAvg();
+            Double pw = compat.deviceReports().isEmpty() ? null : compat.deviceReports().get(0).powerWAvg();
+            sb.append(",\"tempCAvg\":").append(tc);
+            sb.append(",\"powerWAvg\":").append(pw);
         }
         sb.append("}");
 

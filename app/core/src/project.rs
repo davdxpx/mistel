@@ -79,6 +79,14 @@ pub struct ProjectCapabilities {
     pub anchors: bool,
 }
 
+/// Explicit hold on a Core behavior epoch gate under `[targets.peanuts]` / `[abi]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineHoldSpec {
+    pub gate: String,
+    pub reason: String,
+}
+
 /// Optional Peanuts Native adapter settings under `[targets.peanuts]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +95,10 @@ pub struct PeanutsTargetConfig {
     pub min_app: Option<String>,
     pub profile_schema: Option<u32>,
     pub shader_chain: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_baseline: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engine_holds: Vec<EngineHoldSpec>,
 }
 
 /// Optional `.mnmf` mod adapter settings under `[targets.mnmf]`.
@@ -315,6 +327,28 @@ fn parse_builds(doc: &Table, default_status: Option<&str>) -> Result<BTreeMap<St
     Ok(builds)
 }
 
+fn parse_engine_holds(tbl: &Table, scope: &str) -> Result<Vec<EngineHoldSpec>> {
+    let Some(arr_val) = tbl.get("engine_holds") else {
+        return Ok(Vec::new());
+    };
+    let arr =
+        arr_val.as_array().ok_or_else(|| Error::Value(format!("{scope}.engine_holds must be an array of tables")))?;
+    let mut holds = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let t = item.as_table().ok_or_else(|| Error::Value(format!("{scope}.engine_holds[{idx}] must be a table")))?;
+        let gate = match t.get("gate").and_then(Value::as_str) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => return Err(Error::Value(format!("{scope}.engine_holds[{idx}].gate must be a non-empty string"))),
+        };
+        let reason = match t.get("reason").and_then(Value::as_str) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => return Err(Error::Value(format!("{scope}.engine_holds[{idx}].reason must be a non-empty string"))),
+        };
+        holds.push(EngineHoldSpec { gate, reason });
+    }
+    Ok(holds)
+}
+
 fn parse_capabilities(doc: &Table, required: bool) -> Result<ProjectCapabilities> {
     let cap_tbl = if required {
         Some(req_table(doc, "capabilities", "project")?)
@@ -381,6 +415,8 @@ pub fn parse_mistel_project_bytes(bytes: &[u8]) -> Result<MistelProject> {
                 min_app: opt_str(p_tbl, "min_app", "targets.peanuts")?.map(str::to_string),
                 profile_schema: opt_pos_u32(p_tbl, "profile_schema", "targets.peanuts")?,
                 shader_chain: opt_pos_u32(p_tbl, "shader_chain", "targets.peanuts")?,
+                engine_baseline: opt_pos_u32(p_tbl, "engine_baseline", "targets.peanuts")?,
+                engine_holds: parse_engine_holds(p_tbl, "targets.peanuts")?,
             });
         }
         if let Some(m_tbl) = opt_table(targets_tbl, "mnmf", "targets")? {
@@ -439,6 +475,8 @@ pub fn parse_legacy_kit_project_bytes(bytes: &[u8]) -> Result<MistelProject> {
         min_app: Some(req_str(abi_tbl, "min_app", "abi")?.to_string()),
         profile_schema: opt_pos_u32(abi_tbl, "profile_schema", "abi")?,
         shader_chain: opt_pos_u32(abi_tbl, "shader_chain", "abi")?,
+        engine_baseline: opt_pos_u32(abi_tbl, "engine_baseline", "abi")?,
+        engine_holds: parse_engine_holds(abi_tbl, "abi")?,
     });
 
     let game_tbl = req_table(&doc, "game", "kit")?;
@@ -528,6 +566,9 @@ impl MistelProject {
         let profile_schema = p.and_then(|c| c.profile_schema).unwrap_or(7);
         let shader_chain = p.and_then(|c| c.shader_chain).unwrap_or(1);
 
+        let engine_baseline = p.and_then(|c| c.engine_baseline);
+        let engine_holds = p.map(|c| c.engine_holds.as_slice()).unwrap_or(&[]);
+
         let mut out = String::new();
         out.push_str("format = \"pnk/1\"\n");
         out.push_str(&format!("id = {}\n", string(&self.id)));
@@ -545,6 +586,16 @@ impl MistelProject {
         out.push_str(&format!("min_app = {}\n", string(min_app)));
         out.push_str(&format!("profile_schema = {profile_schema}\n"));
         out.push_str(&format!("shader_chain = {shader_chain}\n"));
+        if let Some(baseline) = engine_baseline {
+            out.push_str(&format!("engine_baseline = {baseline}\n"));
+        }
+        if !engine_holds.is_empty() {
+            let items: Vec<String> = engine_holds
+                .iter()
+                .map(|h| format!("{{ gate = {}, reason = {} }}", string(&h.gate), string(&h.reason)))
+                .collect();
+            out.push_str(&format!("engine_holds = [{}]\n", items.join(", ")));
+        }
 
         out.push_str("\n[game]\n");
         out.push_str(&format!("program_id = {}\n", string(&self.game.program_id)));
@@ -618,6 +669,22 @@ pub struct DeviceReportDraft {
     #[serde(default)]
     pub fps_p1: Option<f64>,
     #[serde(default)]
+    pub temp_c_avg: Option<f64>,
+    #[serde(default)]
+    pub temp_c_peak: Option<f64>,
+    #[serde(default)]
+    pub power_w_avg: Option<f64>,
+    #[serde(default)]
+    pub cpu_frame_ms: Option<f64>,
+    #[serde(default)]
+    pub gpu_frame_ms: Option<f64>,
+    #[serde(default)]
+    pub ram_peak_mb: Option<f64>,
+    #[serde(default)]
+    pub ram_drift_mb_per_min: Option<f64>,
+    #[serde(default)]
+    pub render_passes_avg: Option<f64>,
+    #[serde(default)]
     pub screen_shape: Option<String>,
     #[serde(default)]
     pub tested_on: Option<String>,
@@ -645,6 +712,20 @@ impl DeviceReportDraft {
         for (k, v) in [("fps_avg", self.fps_avg), ("fps_p1", self.fps_p1)] {
             if let Some(v) = v.filter(|v| v.is_finite()) {
                 out.push_str(&format!("{k} = {:.1}\n", v));
+            }
+        }
+        for (k, v) in [
+            ("temp_c_avg", self.temp_c_avg),
+            ("temp_c_peak", self.temp_c_peak),
+            ("power_w_avg", self.power_w_avg),
+            ("cpu_frame_ms", self.cpu_frame_ms),
+            ("gpu_frame_ms", self.gpu_frame_ms),
+            ("ram_peak_mb", self.ram_peak_mb),
+            ("ram_drift_mb_per_min", self.ram_drift_mb_per_min),
+            ("render_passes_avg", self.render_passes_avg),
+        ] {
+            if let Some(v) = v.filter(|v| v.is_finite()) {
+                out.push_str(&format!("{k} = {:.2}\n", v));
             }
         }
         for (k, v) in [("screen_shape", &self.screen_shape), ("tested_on", &self.tested_on), ("notes", &self.notes)] {
@@ -1386,6 +1467,14 @@ mod device_report_tests {
             status: "playable".into(),
             fps_avg: Some(59.64),
             fps_p1: Some(f64::NAN),
+            temp_c_avg: Some(44.8),
+            temp_c_peak: Some(46.2),
+            power_w_avg: Some(5.45),
+            cpu_frame_ms: None,
+            gpu_frame_ms: None,
+            ram_peak_mb: Some(1840.0),
+            ram_drift_mb_per_min: Some(0.12),
+            render_passes_avg: None,
             screen_shape: Some("20:9".into()),
             tested_on: None,
             notes: None,
@@ -1393,6 +1482,10 @@ mod device_report_tests {
         let text = append_device_report(&dir, &draft).unwrap();
         assert!(text.contains("[[device_reports]]\ndevice = \"Example Handheld\""));
         assert!(text.contains("fps_avg = 59.6\n"));
+        assert!(text.contains("temp_c_avg = 44.80\n"));
+        assert!(text.contains("power_w_avg = 5.45\n"));
+        assert!(text.contains("ram_peak_mb = 1840.00\n"));
+        assert!(text.contains("ram_drift_mb_per_min = 0.12\n"));
         assert!(!text.contains("fps_p1"));
         assert_eq!(std::fs::read_to_string(dir.join("compat.toml")).unwrap(), text);
 

@@ -187,6 +187,11 @@ compat  = { sha256 = "1111111111111111111111111111111111111111111111111111111111
 - `profile_schema`: positive integer (on-device `profile.bin` compiler schema).
 - `shader_chain`: positive integer (unified shader chain version).
 
+Optional Core v2 baseline fields in `[abi]`:
+
+- `engine_baseline`: optional positive integer (monotonic Core behavior epoch pinned across runtime and packer subsystems within the host app epoch window `[F .. E]`).
+- `engine_holds`: optional array of `{ gate = "...", reason = "..." }` tables pinning specific gates while staying on an updated `engine_baseline`.
+
 `[game]` requires:
 
 - `program_id`: 16 hexadecimal digits (matching `title_id` without regard to case).
@@ -231,7 +236,7 @@ Readers MUST enforce `[capabilities]` strictly against the archive payload:
 
 - `sha256`: 64 lower-case hexadecimal digits.
 - `impact`: one of `"meta"`, `"play"`, `"content"`, `"shaders"`, `"code"`.
-- `code_sha256` (optional): 64 lower-case hexadecimal digits. The digest of the part of the module whose change needs the rewriter. For `display` it covers the `[resolution]` and `[camera]` tables of `display/screen.toml` in canonical form (keys sorted, typed values; comments, spacing and key order do not count). Readers that do not know the key ignore it. A malformed value is a `schema:modules.code_sha256` error.
+- `code_sha256` (optional): 64 lower-case hexadecimal digits. The digest of the part of the module whose change needs the rewriter. For `display` it covers the `[resolution]` and `[camera]` tables of `display/screen.toml` in canonical form (keys sorted, typed values; comments, spacing and key order do not count); for `profile` (when `profile/runtime.toml` is present) it covers `profile/patches.toml` and `profile/game.tsv` so policy-only edits stay `play`. Readers that do not know the key ignore it. A malformed value is a `schema:modules.code_sha256` error.
 
 How a module's canonical SHA-256 digest is computed:
 
@@ -313,6 +318,8 @@ workaround = "Switch to Turnip or select the Safe Shadows preset."
 
 ### Status and feature vocabularies
 
+`[[device_reports]]` accepts `device`, `soc`, `gpu`, `driver`, `game_version`, `kit_version`, `app_version`, `status`, `fps_avg`, `fps_p1`, `screen_shape`, `tested_on`, `notes`, plus optional Core v2 efficiency telemetry fields (`temp_c_avg`, `temp_c_peak`, `power_w_avg`, `cpu_frame_ms`, `gpu_frame_ms`, `ram_peak_mb`, `ram_drift_mb_per_min`, `render_passes_avg`).
+
 - `[overall].status` and `[[device_reports]].status`: `perfect | playable | ingame | menus | boots | broken`.
 - `[overall].confidence`: `device-verified | community-tested | experimental`.
 - `[features].native_screen_fill`: `full | 3d-only | pillarbox-ui | none`.
@@ -322,6 +329,16 @@ workaround = "Switch to Turnip or select the Safe Shadows preset."
 - `[features].dual_screen_companion`: `supported | community | none`.
 - `[features].online_local`: `supported | local-only | none`.
 - `[[known_issues]].severity`: `blocker | major | minor | cosmetic`.
+
+### 6.1 Typed runtime config (`profile/runtime.toml`, `pnk-runtime/1`)
+
+When `capabilities.runtime_tuning = true`, `profile/runtime.toml` MAY replace flat `profile/game.tsv` environment flags with `format = "pnk-runtime/1"`:
+
+- `[engine]`: required `family` (`"sead"`, `"unity_2018"`, `"unity_2020"`, `"ue4"`, `"ue5"`, `"monolith"`, `"re_engine"`, `"ktgl"`, `"custom"`) and optional `preset` (for example `"sead_lean_v1"`).
+- `[memory]`: optional `app_pool_bytes`, `heap_size_bytes`, `stack_size_kb`, and `mem_mode` (`"standard" | "large_pool" | "sparse_heavy"`).
+- `[policies.gpu]`, `[policies.nvn]`, `[policies.host]` (including `spin_budget_us`), `[policies.power]`: typed subsystem policies.
+- `[driver_overrides.<backend>]`: per-GPU-family overrides for `"turnip"`, `"qualcomm_stock"`, `"mali_stock"`, `"mali_panvk"`, or `"xclipse"`.
+- `[legacy_env]`: tracked L1 debt escape hatch only.
 
 ## 7. Typed patch operations (`profile/patches.toml`, `patch-ops/1`)
 
@@ -409,7 +426,7 @@ Default impact mapping by module name (when computing diffs):
 | Impact | Modules | On-device action |
 |---|---|---|
 | `meta` | `compat`, `kit.toml` metadata | Replace metadata only; no rebuild. |
-| `play` | `seeds`, `presets`, `ux` | Swap seeds, presets, or layouts in place; no rebuild. |
+| `play` | `profile` (runtime-only), `seeds`, `presets`, `ux` | Silently recompile `profile.bin` (`< 10 ms`) or swap seeds, presets, or layouts in place; zero code or shader rebuild. |
 | `content` | `content`, `display` | Re-run fast Prepare-time RomFS/UI overlay pass only. |
 | `shaders` | `shaders` | Re-run shader stage only; skip code rewrite. |
 | `code` | `profile`, `mods`, `readers` | Re-run rewriter stage (`profile.bin`); explicit update prompt. |

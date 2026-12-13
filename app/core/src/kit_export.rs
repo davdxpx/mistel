@@ -40,7 +40,7 @@ pub struct ExportedModuleDigest {
 }
 
 /// Structured result returned by [`export_peanuts_kit`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KitExportReport {
     pub ok: bool,
@@ -119,6 +119,20 @@ fn extract_impact_overrides(doc: &mncf::Table) -> Result<BTreeMap<String, Update
         }
     }
     Ok(overrides)
+}
+
+/// Digest of the rewriter-relevant files inside `profile/` (`profile/patches.toml`, `profile/game.tsv`)
+/// when `profile/runtime.toml` is present. Changing only `profile/runtime.toml` keeps `code_sha256` equal so
+/// updates classify as `play` (`< 10 ms` silent `profile.bin` recompile); changing `patches.toml` raises to `code`.
+/// Returns `None` for legacy projects without `profile/runtime.toml`.
+pub fn profile_code_digest(files: &[(&str, &[u8])]) -> Option<String> {
+    if !files.iter().any(|(rel, _)| *rel == "profile/runtime.toml") {
+        return None;
+    }
+    let mut code_files: Vec<(&str, &[u8])> =
+        files.iter().copied().filter(|(rel, _)| *rel == "profile/patches.toml" || *rel == "profile/game.tsv").collect();
+    code_files.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
+    Some(canonical_module_digest(&code_files))
 }
 
 /// Digest of the part of `display/screen.toml` whose change needs the rewriter: its `[resolution]` and `[camera]`
@@ -228,8 +242,21 @@ fn emit_canonical_kit_toml(
         let mut sorted = files.clone();
         sorted.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
         let sha256 = canonical_module_digest(&sorted);
-        let impact = impact_overrides.get(module).copied().unwrap_or_else(|| default_module_impact(module));
-        let code_sha256 = if module == "display" { display_code_digest(&sorted)? } else { None };
+        let has_runtime_toml = sorted.iter().any(|(rel, _)| *rel == "profile/runtime.toml");
+        let impact = impact_overrides.get(module).copied().unwrap_or_else(|| {
+            if module == "profile" && has_runtime_toml {
+                UpdateImpact::Play
+            } else {
+                default_module_impact(module)
+            }
+        });
+        let code_sha256 = if module == "display" {
+            display_code_digest(&sorted)?
+        } else if module == "profile" {
+            profile_code_digest(&sorted)
+        } else {
+            None
+        };
         digests.insert(
             module.clone(),
             ExportedModuleDigest { sha256, impact: impact.as_str().to_string(), file_count: sorted.len(), code_sha256 },

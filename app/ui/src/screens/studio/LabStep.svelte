@@ -175,6 +175,18 @@
           <div><div class="v">{pass.fpsAvg.toFixed(1)}</div><div class="meta">avg fps</div></div>
           <div><div class="v">{pass.fpsP1?.toFixed(1) ?? '-'}</div><div class="meta">1% low</div></div>
           <div><div class="v">{pass.missingShaders.length}</div><div class="meta">missing shaders</div></div>
+          {#if pass.tempCAvg !== null && pass.tempCAvg !== undefined}
+            <div><div class="v">{pass.tempCAvg.toFixed(1)} C</div><div class="meta">avg temp{pass.tempCPeak !== null && pass.tempCPeak !== undefined ? ` (${pass.tempCPeak.toFixed(1)} peak)` : ''}</div></div>
+          {/if}
+          {#if pass.powerWAvg !== null && pass.powerWAvg !== undefined}
+            <div><div class="v">{pass.powerWAvg.toFixed(2)} W</div><div class="meta">avg power</div></div>
+          {/if}
+          {#if pass.ramPeakMb !== null && pass.ramPeakMb !== undefined}
+            <div><div class="v">{pass.ramPeakMb.toFixed(0)} MB</div><div class="meta">ram peak{pass.ramDriftMbPerMin !== null && pass.ramDriftMbPerMin !== undefined ? ` (${pass.ramDriftMbPerMin.toFixed(2)}/m)` : ''}</div></div>
+          {/if}
+          {#if pass.cpuFrameMs !== null && pass.cpuFrameMs !== undefined || pass.gpuFrameMs !== null && pass.gpuFrameMs !== undefined}
+            <div><div class="v">{pass.cpuFrameMs?.toFixed(1) ?? '-'} / {pass.gpuFrameMs?.toFixed(1) ?? '-'}</div><div class="meta">cpu / gpu ms</div></div>
+          {/if}
         </div>
       </InspectorSection>
       <InspectorSection title="What the runtime said" meta="log excerpt">
@@ -218,7 +230,7 @@
           <Field label="GPU" bind:value={() => draft?.gpu ?? '', (v) => draft && (draft.gpu = v)} />
           <Field label="Driver" bind:value={() => draft?.driver ?? '', (v) => draft && (draft.driver = v)} />
         </div>
-        <pre class="ks-code">[[device_reports]]{`\ndevice = "${draft.device}"\ngame_version = "${draft.gameVersion}"\nstatus = "${draft.status}"\nfps_avg = ${draft.fpsAvg?.toFixed(1) ?? '-'}\nscreen_shape = "${draft.screenShape}"`}</pre>
+        <pre class="ks-code">[[device_reports]]{`\ndevice = "${draft.device}"\ngame_version = "${draft.gameVersion}"\nstatus = "${draft.status}"\nfps_avg = ${draft.fpsAvg?.toFixed(1) ?? '-'}${draft.tempCAvg != null ? `\ntemp_c_avg = ${draft.tempCAvg.toFixed(2)}` : ''}${draft.powerWAvg != null ? `\npower_w_avg = ${draft.powerWAvg.toFixed(2)}` : ''}${draft.ramPeakMb != null ? `\nram_peak_mb = ${draft.ramPeakMb.toFixed(2)}` : ''}${draft.ramDriftMbPerMin != null ? `\nram_drift_mb_per_min = ${draft.ramDriftMbPerMin.toFixed(2)}` : ''}\nscreen_shape = "${draft.screenShape}"`}</pre>
         <div class="ks-line"><Button variant="pri" disabled={studio.compatBusy} onclick={addReport}>Add this report</Button><Button onclick={() => (draft = null)}>Not now</Button></div>
       {:else}
         <span class="note">A device report from the selected live pass. You check it before it is written; compat.toml must stay valid.</span>

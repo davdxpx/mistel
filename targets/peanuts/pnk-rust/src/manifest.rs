@@ -74,14 +74,26 @@ pub(crate) fn opt_bool(t: &Table, key: &str, default: bool, scope: &str) -> Resu
     }
 }
 
+pub(crate) fn opt_pos_u32(t: &Table, key: &str, scope: &str) -> Result<Option<u32>, PnkError> {
+    match t.get(key) {
+        None => Ok(None),
+        Some(v) => match v.as_int() {
+            Some(n) if (1..=u32::MAX as i128).contains(&n) => Ok(Some(n as u32)),
+            _ => Err(PnkError::new(
+                format!("schema:{}.{}", scope, key),
+                format!("{}.{} must be a positive 32-bit integer", scope, key),
+            )),
+        },
+    }
+}
+
 pub(crate) fn req_pos_u32(t: &Table, key: &str, scope: &str) -> Result<u32, PnkError> {
-    match t.get(key).and_then(Value::as_int) {
-        Some(v) if (1..=u32::MAX as i128).contains(&v) => Ok(v as u32),
-        _ => Err(PnkError::new(
+    opt_pos_u32(t, key, scope)?.ok_or_else(|| {
+        PnkError::new(
             format!("schema:{}.{}", scope, key),
             format!("{}.{} must be a positive 32-bit integer", scope, key),
-        )),
-    }
+        )
+    })
 }
 
 pub(crate) fn opt_str_list(t: &Table, key: &str, scope: &str) -> Result<Vec<String>, PnkError> {
@@ -106,6 +118,23 @@ pub(crate) fn opt_f64(t: &Table, key: &str, scope: &str) -> Result<Option<f64>, 
     }
 }
 
+pub(crate) fn opt_nonneg_f64(t: &Table, key: &str, scope: &str) -> Result<Option<f64>, PnkError> {
+    match opt_f64(t, key, scope)? {
+        Some(v) if v < 0.0 => Err(PnkError::new(
+            format!("schema:{}.{}", scope, key),
+            format!("{}.{} must be a non-negative finite number", scope, key),
+        )),
+        other => Ok(other),
+    }
+}
+
+/// Explicit hold on a specific Core behavior epoch gate under `[abi].engine_holds`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineHold {
+    pub gate: String,
+    pub reason: String,
+}
+
 /// Loader and shader chain ABI constraints from `[abi]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AbiSpec {
@@ -113,6 +142,15 @@ pub struct AbiSpec {
     pub min_app: String,
     pub profile_schema: u32,
     pub shader_chain: u32,
+    pub engine_baseline: Option<u32>,
+    pub engine_holds: Vec<EngineHold>,
+}
+
+impl AbiSpec {
+    /// Checks whether `engine_baseline` falls inside `[floor, current]` (or is omitted for legacy kits).
+    pub fn within_epoch_window(&self, floor: u32, current: u32) -> bool {
+        self.engine_baseline.is_none_or(|b| b >= floor && b <= current)
+    }
 }
 
 /// Game engine classification in `[game]`.
@@ -399,6 +437,41 @@ fn parse_modules(doc: &Table) -> Result<BTreeMap<String, ModuleDigest>, PnkError
     Ok(modules)
 }
 
+fn parse_engine_holds(abi_tbl: &Table) -> Result<Vec<EngineHold>, PnkError> {
+    let Some(arr_val) = abi_tbl.get("engine_holds") else {
+        return Ok(Vec::new());
+    };
+    let arr = arr_val
+        .as_array()
+        .ok_or_else(|| PnkError::new("schema:abi.engine_holds", "abi.engine_holds must be an array of tables"))?;
+    let mut holds = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let t = item.as_table().ok_or_else(|| {
+            PnkError::new("schema:abi.engine_holds", format!("abi.engine_holds[{}] must be a table", idx))
+        })?;
+        let gate = match t.get("gate").and_then(Value::as_str) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => {
+                return Err(PnkError::new(
+                    "schema:abi.engine_holds",
+                    format!("abi.engine_holds[{}].gate must be a non-empty string", idx),
+                ))
+            }
+        };
+        let reason = match t.get("reason").and_then(Value::as_str) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => {
+                return Err(PnkError::new(
+                    "schema:abi.engine_holds",
+                    format!("abi.engine_holds[{}].reason must be a non-empty string", idx),
+                ))
+            }
+        };
+        holds.push(EngineHold { gate, reason });
+    }
+    Ok(holds)
+}
+
 /// Parses and validates `kit.toml` (`pnk/1`).
 pub fn parse_kit_manifest(bytes: &[u8]) -> Result<KitManifest, PnkError> {
     let doc = parse_strict_toml(bytes, "pnk/1", "kit.toml")?;
@@ -422,6 +495,8 @@ pub fn parse_kit_manifest(bytes: &[u8]) -> Result<KitManifest, PnkError> {
         min_app: req_str(abi_tbl, "min_app", "abi")?.to_string(),
         profile_schema: req_pos_u32(abi_tbl, "profile_schema", "abi")?,
         shader_chain: req_pos_u32(abi_tbl, "shader_chain", "abi")?,
+        engine_baseline: opt_pos_u32(abi_tbl, "engine_baseline", "abi")?,
+        engine_holds: parse_engine_holds(abi_tbl)?,
     };
 
     let game_tbl = req_table(&doc, "game", "kit")?;
@@ -550,6 +625,14 @@ pub struct DeviceReport {
     pub status: CompatStatus,
     pub fps_avg: Option<f64>,
     pub fps_p1: Option<f64>,
+    pub temp_c_avg: Option<f64>,
+    pub temp_c_peak: Option<f64>,
+    pub power_w_avg: Option<f64>,
+    pub cpu_frame_ms: Option<f64>,
+    pub gpu_frame_ms: Option<f64>,
+    pub ram_peak_mb: Option<f64>,
+    pub ram_drift_mb_per_min: Option<f64>,
+    pub render_passes_avg: Option<f64>,
     pub screen_shape: Option<String>,
     pub tested_on: Option<String>,
     pub notes: Option<String>,
@@ -669,8 +752,16 @@ pub fn parse_compat_report(bytes: &[u8]) -> Result<CompatReport, PnkError> {
                 kit_version: opt_str(t, "kit_version", "device_reports")?.map(str::to_string),
                 app_version: opt_str(t, "app_version", "device_reports")?.map(str::to_string),
                 status: st,
-                fps_avg: opt_f64(t, "fps_avg", "device_reports")?,
-                fps_p1: opt_f64(t, "fps_p1", "device_reports")?,
+                fps_avg: opt_nonneg_f64(t, "fps_avg", "device_reports")?,
+                fps_p1: opt_nonneg_f64(t, "fps_p1", "device_reports")?,
+                temp_c_avg: opt_f64(t, "temp_c_avg", "device_reports")?,
+                temp_c_peak: opt_f64(t, "temp_c_peak", "device_reports")?,
+                power_w_avg: opt_nonneg_f64(t, "power_w_avg", "device_reports")?,
+                cpu_frame_ms: opt_nonneg_f64(t, "cpu_frame_ms", "device_reports")?,
+                gpu_frame_ms: opt_nonneg_f64(t, "gpu_frame_ms", "device_reports")?,
+                ram_peak_mb: opt_nonneg_f64(t, "ram_peak_mb", "device_reports")?,
+                ram_drift_mb_per_min: opt_f64(t, "ram_drift_mb_per_min", "device_reports")?,
+                render_passes_avg: opt_nonneg_f64(t, "render_passes_avg", "device_reports")?,
                 screen_shape: opt_str(t, "screen_shape", "device_reports")?.map(str::to_string),
                 tested_on: opt_str(t, "tested_on", "device_reports")?.map(str::to_string),
                 notes: opt_str(t, "notes", "device_reports")?.map(str::to_string),

@@ -37,7 +37,11 @@ cargo build --manifest-path "$REPO_ROOT/app/Cargo.toml" --offline -p mistel-cli 
 echo "[2/3] Building and testing pnk-java..."
 sh "$REPO_ROOT/targets/peanuts/pnk-java/build.sh" >/dev/null
 
-CLI_BIN="app/target/debug/mistel-cli${EXE_EXT}"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/app/target}"
+if command -v cygpath >/dev/null 2>&1; then
+    TARGET_ROOT="$(cygpath -m "$TARGET_ROOT")"
+fi
+CLI_BIN="$TARGET_ROOT/debug/mistel-cli${EXE_EXT}"
 
 echo "[3/3] Running Rust <-> Java .pnk conformance checks..."
 PYTHONUTF8=1 "$PY_BIN" - "$CLI_BIN" "$JAVA_BIN" <<'PY'
@@ -52,7 +56,8 @@ import zipfile
 from pathlib import Path
 
 repo_root = Path.cwd()
-cli_bin = str(repo_root / sys.argv[1])
+cli_bin_path = Path(sys.argv[1])
+cli_bin = str(cli_bin_path if cli_bin_path.is_absolute() else (repo_root / cli_bin_path))
 java_bin = sys.argv[2]
 java_cp = os.pathsep.join([
     str(repo_root / "targets" / "peanuts" / "pnk-java" / "build" / "classes"),
@@ -95,7 +100,14 @@ def create_dump(root: Path, name: str, build_id: str) -> Path:
     return dump
 
 
-def create_project(project: Path, version: str, seed_body: str, base_shader: str) -> None:
+def create_project(
+    project: Path,
+    version: str,
+    seed_body: str,
+    base_shader: str,
+    runtime_preset: str = "ue4_lean_v1",
+    fps_site: str = "0x1040",
+) -> None:
     write_lf(
         project / "kit.toml",
         f"""format = "pnk/1"
@@ -113,6 +125,8 @@ core_api = 2
 min_app = "0.3.0"
 profile_schema = 7
 shader_chain = 1
+engine_baseline = 14
+engine_holds = [{{ gate = "audio_pacing", reason = "Hold for host tick calibration" }}]
 
 [game]
 program_id = "0100000000ABC000"
@@ -162,17 +176,46 @@ native_screen_fill = "full"
 fps_60 = "stable"
 audio = "clean"
 saves = "working"
+
+[[device_reports]]
+device = "Conformance Handheld"
+game_version = "1.0.2"
+status = "playable"
+fps_avg = 59.8
+temp_c_avg = 44.8
+temp_c_peak = 46.2
+power_w_avg = 5.35
+cpu_frame_ms = 6.1
+gpu_frame_ms = 10.2
+ram_peak_mb = 1820.0
+ram_drift_mb_per_min = 0.05
+render_passes_avg = 14.0
 """,
     )
     write_lf(project / "profile/game.tsv", "title\t0100000000ABC000\nengine\tue4\n")
     write_lf(
+        project / "profile/runtime.toml",
+        f"""format = "pnk-runtime/1"
+
+[engine]
+family = "ue4"
+preset = "{runtime_preset}"
+
+[memory]
+mem_mode = "standard"
+
+[driver_overrides.turnip]
+pso_prewarm = true
+""",
+    )
+    write_lf(
         project / "profile/patches.toml",
-        """format = "patch-ops/1"
+        f"""format = "patch-ops/1"
 
 [[op]]
 id = "fps-interval"
 op = "fps_interval"
-site = 0x1040
+site = {fps_site}
 expect = "1F 20 03 D5"
 mode = "from_target_fps"
 
@@ -308,16 +351,22 @@ try:
     proj_v1 = tmp / "proj-v1"
     proj_v2 = tmp / "proj-v2"
     proj_v3 = tmp / "proj-v3"
+    proj_v4 = tmp / "proj-v4"
+    proj_v5 = tmp / "proj-v5"
     create_project(proj_v1, "1.0.0", "seed-v1\n", "hash\tname\n0123456789abcdef\tbase_vs\n")
     create_project(proj_v2, "1.0.1", "seed-v2-updated\n", "hash\tname\n0123456789abcdef\tbase_vs\n")
     create_project(proj_v3, "1.1.0", "seed-v2-updated\n", "hash\tname\n0123456789abcdef\tbase_vs_v3\n")
+    create_project(proj_v4, "1.1.1", "seed-v2-updated\n", "hash\tname\n0123456789abcdef\tbase_vs_v3\n", runtime_preset="ue4_ultra_v2")
+    create_project(proj_v5, "1.2.0", "seed-v2-updated\n", "hash\tname\n0123456789abcdef\tbase_vs_v3\n", runtime_preset="ue4_ultra_v2", fps_site="0x1044")
 
     pnk_v1 = tmp / "v1.pnk"
     pnk_v2 = tmp / "v2.pnk"
     pnk_v3 = tmp / "v3.pnk"
+    pnk_v4 = tmp / "v4.pnk"
+    pnk_v5 = tmp / "v5.pnk"
     pnk_tampered = tmp / "tampered.pnk"
 
-    for proj, out_pnk in [(proj_v1, pnk_v1), (proj_v2, pnk_v2), (proj_v3, pnk_v3)]:
+    for proj, out_pnk in [(proj_v1, pnk_v1), (proj_v2, pnk_v2), (proj_v3, pnk_v3), (proj_v4, pnk_v4), (proj_v5, pnk_v5)]:
         run_cmd([cli_bin, "export", "peanuts", str(proj), "-o", str(out_pnk), "--json"])
 
     make_tampered_copy(pnk_v1, pnk_tampered)
@@ -330,12 +379,20 @@ try:
     assert_eq("v1.id", rust_v1["identity"]["id"], java_v1["id"])
     assert_eq("v1.titleId", rust_v1["identity"]["titleId"], java_v1["titleId"])
     assert_eq("v1.version", rust_v1["identity"]["version"], java_v1["version"])
+    assert_eq("v1.abi.engineBaseline", rust_v1["abi"]["engineBaseline"], java_v1["abi"]["engineBaseline"])
+    assert_eq("v1.abi.engineBaseline.expected", rust_v1["abi"]["engineBaseline"], 14)
+    assert_eq("v1.abi.engineHoldsCount", len(rust_v1["abi"]["engineHolds"]), java_v1["abi"]["engineHoldsCount"])
     assert_eq("v1.trustTier", rust_v1["trustTier"], java_v1["trustTier"])
     assert_eq("v1.trustTier==local_unsigned", rust_v1["trustTier"], "local_unsigned")
     assert_eq("v1.signatureStatus", rust_v1["signature"]["status"], java_v1["signatureStatus"])
     assert_eq("v1.capabilities", rust_v1["capabilities"], java_v1["capabilities"])
     assert_eq("v1.compat.status", rust_v1["compat"]["status"], java_v1["compat"]["status"])
     assert_eq("v1.compat.confidence", rust_v1["compat"]["confidence"], java_v1["compat"]["confidence"])
+    assert_eq("v1.compat.tempCAvg", rust_v1["compat"]["tempCAvg"], java_v1["compat"]["tempCAvg"])
+    assert_eq("v1.compat.powerWAvg", rust_v1["compat"]["powerWAvg"], java_v1["compat"]["powerWAvg"])
+    assert_eq("v1.patches.hasRuntimeConfig", rust_v1["patches"]["hasRuntimeConfig"], java_v1["runtime"]["present"])
+    assert_eq("v1.patches.runtimeEngineFamily", rust_v1["patches"]["runtimeEngineFamily"], java_v1["runtime"]["engineFamily"])
+    assert_eq("v1.patches.runtimePreset", rust_v1["patches"]["runtimePreset"], java_v1["runtime"]["enginePreset"])
     assert_eq("v1.patches.typedOpCount", rust_v1["patches"]["typedOpCount"], java_v1["patches"]["typedOpCount"])
     assert_eq("v1.patches.rawCutCount", rust_v1["patches"]["rawCutCount"], java_v1["patches"]["rawCutCount"])
     assert_eq("v1.patches.anchorCount", rust_v1["patches"]["anchorCount"], java_v1["patches"]["anchorCount"])
@@ -376,10 +433,12 @@ try:
         assert_eq(f"build.{label}.seedsIndex", r_res["seedsIndex"], j_res["seedsIndex"])
         print(f"  PASS: BuildResolver [{label}] -> mode={r_res['shaderMode']}, match={r_res['matchKind']}, files={len(r_res['shaderFiles'])}")
 
-    # 3. Granular update impact diffs (v1->v2 play, v2->v3 shaders)
+    # 3. Granular update impact diffs (v1->v2 seeds play, v2->v3 shaders, v3->v4 runtime-only play, v4->v5 patches code)
     diff_cases = [
         ("v1->v2", pnk_v1, pnk_v2, "play", ["seeds"]),
         ("v2->v3", pnk_v2, pnk_v3, "shaders", ["shaders"]),
+        ("v3->v4", pnk_v3, pnk_v4, "play", ["profile"]),
+        ("v4->v5", pnk_v4, pnk_v5, "code", ["profile"]),
     ]
     for label, old_p, new_p, exp_impact, exp_mods in diff_cases:
         r_diff = json.loads(run_cmd([cli_bin, "diff-kit", str(old_p), str(new_p), "--json"]).stdout)

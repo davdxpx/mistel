@@ -75,7 +75,9 @@ public final class KitManifest {
                 PnkUtf8.reqPosU32(abiTbl, "core_api", "abi"),
                 PnkUtf8.reqStr(abiTbl, "min_app", "abi"),
                 PnkUtf8.reqPosU32(abiTbl, "profile_schema", "abi"),
-                PnkUtf8.reqPosU32(abiTbl, "shader_chain", "abi"));
+                PnkUtf8.reqPosU32(abiTbl, "shader_chain", "abi"),
+                PnkUtf8.optPosU32(abiTbl, "engine_baseline", "abi"),
+                parseEngineHolds(abiTbl));
 
         Map<String, Object> gameTbl = PnkUtf8.reqTable(doc, "game", "kit");
         String programId = PnkUtf8.reqStr(gameTbl, "program_id", "game");
@@ -109,6 +111,40 @@ public final class KitManifest {
 
         return new KitManifest(id, titleId, name, version, released, authors, license, source, summary,
                 signers, abi, game, builds, capabilities, modules);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<AbiSpec.EngineHold> parseEngineHolds(Map<String, Object> abiTbl) throws PnkException {
+        if (!abiTbl.containsKey("engine_holds")) {
+            return Collections.emptyList();
+        }
+        Object raw = abiTbl.get("engine_holds");
+        if (!(raw instanceof List)) {
+            throw new PnkException("schema:abi.engine_holds",
+                    "abi.engine_holds must be an array of tables");
+        }
+        List<?> arr = (List<?>) raw;
+        List<AbiSpec.EngineHold> holds = new ArrayList<>(arr.size());
+        for (int i = 0; i < arr.size(); i++) {
+            Object item = arr.get(i);
+            if (!(item instanceof Map)) {
+                throw new PnkException("schema:abi.engine_holds",
+                        "abi.engine_holds[" + i + "] must be a table");
+            }
+            Map<String, Object> t = (Map<String, Object>) item;
+            Object gateVal = t.get("gate");
+            if (!(gateVal instanceof String) || ((String) gateVal).isEmpty()) {
+                throw new PnkException("schema:abi.engine_holds",
+                        "abi.engine_holds[" + i + "].gate must be a non-empty string");
+            }
+            Object reasonVal = t.get("reason");
+            if (!(reasonVal instanceof String) || ((String) reasonVal).isEmpty()) {
+                throw new PnkException("schema:abi.engine_holds",
+                        "abi.engine_holds[" + i + "].reason must be a non-empty string");
+            }
+            holds.add(new AbiSpec.EngineHold((String) gateVal, (String) reasonVal));
+        }
+        return holds;
     }
 
     private static List<byte[]> parseSigners(Map<String, Object> doc) throws PnkException {

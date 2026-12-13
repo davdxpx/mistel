@@ -16,6 +16,7 @@ public final class PnkKit {
     private final TrustEvaluator.VerificationResult verification;
     private final TrustEvaluator.CapabilityPolicy capabilityPolicy;
     private final CompatReport compat;
+    private final RuntimeConfig runtime;
     private final PatchSet patches;
     private final AnchorsManifest anchors;
     private final ScreenConfig screen;
@@ -24,13 +25,14 @@ public final class PnkKit {
     private PnkKit(PnkArchive archive, KitManifest manifest,
             TrustEvaluator.VerificationResult verification,
             TrustEvaluator.CapabilityPolicy capabilityPolicy,
-            CompatReport compat, PatchSet patches, AnchorsManifest anchors,
+            CompatReport compat, RuntimeConfig runtime, PatchSet patches, AnchorsManifest anchors,
             ScreenConfig screen, List<ContentRecipe> contentRecipes) {
         this.archive = archive;
         this.manifest = manifest;
         this.verification = verification;
         this.capabilityPolicy = capabilityPolicy;
         this.compat = compat;
+        this.runtime = runtime;
         this.patches = patches;
         this.anchors = anchors;
         this.screen = screen;
@@ -56,6 +58,16 @@ public final class PnkKit {
         byte[] compatBytes = archive.internalEntries().get("compat.toml");
         CompatReport compat = compatBytes == null ? null : CompatReport.parse(compatBytes);
 
+        byte[] runtimeBytes = archive.internalEntries().get("profile/runtime.toml");
+        RuntimeConfig runtime = null;
+        if (runtimeBytes != null) {
+            if (!manifest.capabilities().runtimeTuning()) {
+                throw new PnkException("capability",
+                        "archive contains profile/runtime.toml but capabilities.runtime_tuning is false");
+            }
+            runtime = RuntimeConfig.parse(runtimeBytes);
+        }
+
         byte[] patchesBytes = archive.internalEntries().get("profile/patches.toml");
         PatchSet patches = patchesBytes == null ? null : PatchSet.parse(patchesBytes, manifest.capabilities());
 
@@ -78,7 +90,7 @@ public final class PnkKit {
                 TrustEvaluator.evaluateCapabilities(verification.tier(), manifest.capabilities());
 
         return new PnkKit(archive, manifest, verification, capPolicy,
-                compat, patches, anchors, screen, contentRecipes);
+                compat, runtime, patches, anchors, screen, contentRecipes);
     }
 
     private static void verifyModules(PnkArchive archive, KitManifest manifest) throws PnkException {
@@ -144,6 +156,10 @@ public final class PnkKit {
 
     public CompatReport compat() {
         return compat;
+    }
+
+    public RuntimeConfig runtime() {
+        return runtime;
     }
 
     public PatchSet patches() {

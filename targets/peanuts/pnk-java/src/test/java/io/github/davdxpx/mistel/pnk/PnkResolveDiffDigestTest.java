@@ -169,4 +169,48 @@ public final class PnkResolveDiffDigestTest {
         String gotUtf8 = PnkArchive.canonicalModuleDigest(utf8Order);
         Check.equal("0757c3ebf435ccf884f6239b9a584448b10acae1615e609a2ed230c5e6c85d81", gotUtf8);
     }
+
+    public static void testCoreV2BaselineRuntimeAndTelemetry() throws Exception {
+        byte[] runtimeToml = PnkFixtures.utf8(
+                "format = \"pnk-runtime/1\"\n\n"
+                + "[engine]\nfamily = \"sead\"\npreset = \"sead_lean_v1\"\n\n"
+                + "[policies.host]\nthread_pacing = \"power_save\"\nspin_budget_us = 25\n\n"
+                + "[driver_overrides.mali_stock]\ntex_residency = \"aggressive_evict\"\n");
+        byte[] compatToml = PnkFixtures.utf8(
+                "format = \"pnk-compat/1\"\n\n[overall]\nstatus = \"playable\"\n"
+                + "confidence = \"device-verified\"\ntested_versions = [\"1.0.2\"]\n\n"
+                + "[[device_reports]]\ndevice = \"AYN Thor\"\ngame_version = \"1.0.2\"\n"
+                + "status = \"playable\"\nfps_avg = 59.8\ntemp_c_avg = 45.2\npower_w_avg = 3.8\n"
+                + "ram_peak_mb = 2840.0\nram_drift_mb_per_min = 0.0\nrender_passes_avg = 18.0\n");
+        Map<String, byte[]> payload = new LinkedHashMap<>();
+        payload.put("compat.toml", compatToml);
+        payload.put("profile/runtime.toml", runtimeToml);
+        String mods = PnkFixtures.computeModulesToml(payload);
+        String kitToml = "format = \"pnk/1\"\n"
+                + "id = \"peanuts/0100000000abc000\"\n"
+                + "title_id = \"0100000000ABC000\"\n"
+                + "name = \"Core v2 Demo\"\n"
+                + "version = \"1.0.0\"\n\n"
+                + "[abi]\ncore_api = 2\nmin_app = \"0.3.0\"\nprofile_schema = 8\nshader_chain = 2\n"
+                + "engine_baseline = 14\n"
+                + "engine_holds = [{ gate = \"gpu.tex_dead_sweep_v2\", reason = \"Flicker on area transition\" }]\n\n"
+                + "[game]\nprogram_id = \"0100000000ABC000\"\nengine = \"nintendo\"\n\n"
+                + "[capabilities]\nruntime_tuning = true\n\n" + mods;
+        byte[] zip = PnkFixtures.packArchive(PnkFixtures.utf8(kitToml), null, payload, 0);
+        PnkKit kit = PnkKit.load(zip);
+        Check.equal(Long.valueOf(14L), kit.manifest().abi().engineBaseline());
+        Check.equal(1, kit.manifest().abi().engineHolds().size());
+        Check.isTrue(kit.manifest().abi().withinEpochWindow(12, 16), "within epoch window");
+        Check.isTrue(!kit.manifest().abi().withinEpochWindow(15, 16), "outside epoch window");
+        Check.equal("sead", kit.runtime().engineFamily());
+        Check.equal(Long.valueOf(25L), kit.runtime().spinBudgetUs());
+        Check.equal(Double.valueOf(45.2), kit.compat().deviceReports().get(0).tempCAvg());
+        Check.equal(Double.valueOf(3.8), kit.compat().deviceReports().get(0).powerWAvg());
+
+        Check.pnkError("schema:driver_overrides", () -> RuntimeConfig.parse(PnkFixtures.utf8(
+                "format = \"pnk-runtime/1\"\n[engine]\nfamily = \"sead\"\n[driver_overrides.bad]\na = \"b\"\n")));
+        Check.pnkError("schema:device_reports.power_w_avg", () -> CompatReport.parse(PnkFixtures.utf8(
+                "format = \"pnk-compat/1\"\n[overall]\nstatus = \"playable\"\nconfidence = \"device-verified\"\n"
+                + "[[device_reports]]\ndevice = \"X\"\ngame_version = \"1.0\"\nstatus = \"playable\"\npower_w_avg = -1.0\n")));
+    }
 }

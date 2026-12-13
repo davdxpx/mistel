@@ -14,9 +14,9 @@ use pnk::container::{module_for_path, MAX_PATH_BYTES};
 use pnk::extra::{parse_anchors_with_capabilities, parse_content_recipe, parse_screen_config};
 use pnk::{
     canonical_module_digest, evaluate_capabilities, is_valid_entry_path, open_container, parse_compat_report,
-    parse_kit_manifest, parse_patches_with_capabilities, resolve_build_in, verify_kit_signature, BuildMatchKind,
-    BuildStatus, Capabilities, CapabilityDecision, CapabilityGate, ChangeKind, CompatConfidence, CompatStatus,
-    GameEngine, ShaderResolutionMode, TrustPolicy, TrustTier, TypedPatchOp,
+    parse_kit_manifest, parse_patches_with_capabilities, parse_runtime_config, resolve_build_in, verify_kit_signature,
+    BuildMatchKind, BuildStatus, Capabilities, CapabilityDecision, CapabilityGate, ChangeKind, CompatConfidence,
+    CompatStatus, GameEngine, ShaderResolutionMode, TrustPolicy, TrustTier, TypedPatchOp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -65,12 +65,21 @@ pub struct KitIdentity {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AbiHoldInfo {
+    pub gate: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AbiInfo {
     pub present: bool,
     pub core_api: Option<i64>,
     pub min_app: Option<String>,
     pub profile_schema: Option<i64>,
     pub shader_chain: Option<i64>,
+    pub engine_baseline: Option<u32>,
+    pub engine_holds: Vec<AbiHoldInfo>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,7 +127,7 @@ pub struct SignatureCheck {
     pub key_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompatSummary {
     pub present: bool,
@@ -131,6 +140,22 @@ pub struct CompatSummary {
     pub features: BTreeMap<String, String>,
     pub device_report_count: usize,
     pub known_issue_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_c_avg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_c_peak: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_w_avg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_frame_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_frame_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_peak_mb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_drift_mb_per_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_passes_avg: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +169,15 @@ pub struct PatchSummary {
     pub content_recipe_count: usize,
     pub content_patch_count: usize,
     pub has_screen_config: bool,
+    pub has_runtime_config: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_engine_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_preset: Option<String>,
+    #[serde(default)]
+    pub driver_override_backends: Vec<String>,
+    #[serde(default)]
+    pub legacy_env_count: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,7 +204,7 @@ pub struct BuildResolutionReport {
     pub seeds_index: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KitVerifyReport {
     pub ok: bool,
@@ -505,6 +539,13 @@ pub fn verify_kit_bytes_with_policy(
         min_app: Some(manifest.abi.min_app.clone()),
         profile_schema: Some(i64::from(manifest.abi.profile_schema)),
         shader_chain: Some(i64::from(manifest.abi.shader_chain)),
+        engine_baseline: manifest.abi.engine_baseline,
+        engine_holds: manifest
+            .abi
+            .engine_holds
+            .iter()
+            .map(|h| AbiHoldInfo { gate: h.gate.clone(), reason: h.reason.clone() })
+            .collect(),
     };
     report.game = GameInfo {
         present: true,
@@ -643,6 +684,16 @@ pub fn verify_kit_bytes_with_policy(
                 report.compat.summary = compat.overall.summary;
                 report.compat.device_report_count = compat.device_reports.len();
                 report.compat.known_issue_count = compat.known_issues.len();
+                if let Some(first) = compat.device_reports.first() {
+                    report.compat.temp_c_avg = first.temp_c_avg;
+                    report.compat.temp_c_peak = first.temp_c_peak;
+                    report.compat.power_w_avg = first.power_w_avg;
+                    report.compat.cpu_frame_ms = first.cpu_frame_ms;
+                    report.compat.gpu_frame_ms = first.gpu_frame_ms;
+                    report.compat.ram_peak_mb = first.ram_peak_mb;
+                    report.compat.ram_drift_mb_per_min = first.ram_drift_mb_per_min;
+                    report.compat.render_passes_avg = first.render_passes_avg;
+                }
                 let mut features = BTreeMap::new();
                 if let Some(v) = compat.features.native_screen_fill {
                     features.insert("native_screen_fill".to_string(), v);
@@ -663,6 +714,20 @@ pub fn verify_kit_bytes_with_policy(
                     features.insert("online_local".to_string(), v);
                 }
                 report.compat.features = features;
+            }
+            Err(e) => report.errors.push(e.to_string()),
+        }
+    }
+
+    // Validate `profile/runtime.toml` (`pnk-runtime/1`) via `pnk::parse_runtime_config`.
+    if let Some(runtime_bytes) = container.get("profile/runtime.toml") {
+        match parse_runtime_config(runtime_bytes) {
+            Ok(rc) => {
+                report.patches.has_runtime_config = true;
+                report.patches.runtime_engine_family = Some(rc.engine_family);
+                report.patches.runtime_preset = rc.engine_preset;
+                report.patches.driver_override_backends = rc.driver_overrides.keys().cloned().collect();
+                report.patches.legacy_env_count = rc.legacy_env.len();
             }
             Err(e) => report.errors.push(e.to_string()),
         }
@@ -983,5 +1048,88 @@ mod tests {
         let r2 = verify_kit_bytes(&with_keys, None, None).unwrap();
         assert!(!r2.ok);
         assert!(r2.errors.iter().any(|e| e.contains("forbidden")));
+    }
+
+    #[test]
+    fn core_v2_abi_runtime_and_compat_telemetry_are_reported() {
+        let runtime_toml = br#"format = "pnk-runtime/1"
+
+[engine]
+family = "ue4"
+preset = "ue4_lean_v1"
+
+[memory]
+mem_mode = "standard"
+
+[policies.gpu]
+tex_residency = "balanced"
+
+[driver_overrides.turnip]
+pso_prewarm = true
+
+[legacy_env]
+DM_OLD_FLAG = "1"
+"#;
+        let patches_toml = b"format = \"patch-ops/1\"\n\n[[op]]\nid = \"fps\"\nop = \"nop\"\nsite = 0x1000\ncount = 1\nexpect = \"000080D2\"\n";
+        let compat_toml = br#"format = "pnk-compat/1"
+
+[overall]
+status = "playable"
+confidence = "device-verified"
+
+[[device_reports]]
+device = "AYN Thor"
+game_version = "1.0.2"
+status = "playable"
+fps_avg = 59.6
+temp_c_avg = 44.5
+temp_c_peak = 46.8
+power_w_avg = 5.4
+cpu_frame_ms = 6.2
+gpu_frame_ms = 10.4
+ram_peak_mb = 1820.0
+ram_drift_mb_per_min = 0.05
+render_passes_avg = 14.0
+"#;
+        let compat_sha = compute_module_sha256([("compat.toml", compat_toml.as_slice())]);
+        let profile_sha = compute_module_sha256([
+            ("profile/patches.toml", patches_toml.as_slice()),
+            ("profile/runtime.toml", runtime_toml.as_slice()),
+        ]);
+        let profile_code_sha = compute_module_sha256([("profile/patches.toml", patches_toml.as_slice())]);
+        let kit_toml = format!(
+            "format = \"pnk/1\"\nid = \"peanuts/0100000000abc000\"\ntitle_id = \"0100000000ABC000\"\n\
+             name = \"Example\"\nversion = \"1.0.2\"\n\
+             [abi]\ncore_api = 2\nmin_app = \"0.3.0\"\nprofile_schema = 7\nshader_chain = 1\nengine_baseline = 14\n\
+             engine_holds = [{{ gate = \"audio_pacing\", reason = \"Wait for host tick stabilization\" }}]\n\
+             [game]\nprogram_id = \"0100000000ABC000\"\nengine = \"ue4\"\n\
+             [capabilities]\nruntime_tuning = true\ntyped_patches = true\n\
+             [modules]\ncompat = {{ sha256 = \"{compat_sha}\", impact = \"meta\" }}\n\
+             profile = {{ sha256 = \"{profile_sha}\", code_sha256 = \"{profile_code_sha}\", impact = \"play\" }}\n"
+        );
+        let bytes = write_stored(&[
+            ("kit.toml", kit_toml.as_bytes()),
+            ("compat.toml", compat_toml.as_slice()),
+            ("profile/runtime.toml", runtime_toml.as_slice()),
+            ("profile/patches.toml", patches_toml.as_slice()),
+        ]);
+        let report = verify_kit_bytes(&bytes, None, None).unwrap();
+        assert!(report.ok, "errors: {:?}", report.errors);
+        assert_eq!(report.abi.engine_baseline, Some(14));
+        assert_eq!(report.abi.engine_holds.len(), 1);
+        assert_eq!(report.abi.engine_holds[0].gate, "audio_pacing");
+        assert!(report.patches.has_runtime_config);
+        assert_eq!(report.patches.runtime_engine_family.as_deref(), Some("ue4"));
+        assert_eq!(report.patches.runtime_preset.as_deref(), Some("ue4_lean_v1"));
+        assert_eq!(report.patches.driver_override_backends, vec!["turnip".to_string()]);
+        assert_eq!(report.patches.legacy_env_count, 1);
+        assert_eq!(report.compat.temp_c_avg, Some(44.5));
+        assert_eq!(report.compat.temp_c_peak, Some(46.8));
+        assert_eq!(report.compat.power_w_avg, Some(5.4));
+        assert_eq!(report.compat.cpu_frame_ms, Some(6.2));
+        assert_eq!(report.compat.gpu_frame_ms, Some(10.4));
+        assert_eq!(report.compat.ram_peak_mb, Some(1820.0));
+        assert_eq!(report.compat.ram_drift_mb_per_min, Some(0.05));
+        assert_eq!(report.compat.render_passes_avg, Some(14.0));
     }
 }

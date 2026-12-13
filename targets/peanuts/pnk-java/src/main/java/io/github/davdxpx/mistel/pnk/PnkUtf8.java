@@ -270,16 +270,55 @@ final class PnkUtf8 {
         throw new PnkException("schema:" + scope + "." + key, scope + "." + key + " must be a boolean");
     }
 
-    static long reqPosU32(Map<String, Object> table, String key, String scope) throws PnkException {
+    static Long optPosU32(Map<String, Object> table, String key, String scope) throws PnkException {
+        if (!table.containsKey(key)) {
+            return null;
+        }
         Object v = table.get(key);
         if (v instanceof Long) {
             long n = ((Long) v).longValue();
             if (n >= 1L && n <= 0xFFFFFFFFL) {
-                return n;
+                return Long.valueOf(n);
             }
         }
         throw new PnkException("schema:" + scope + "." + key,
                 scope + "." + key + " must be a positive 32-bit integer");
+    }
+
+    static long reqPosU32(Map<String, Object> table, String key, String scope) throws PnkException {
+        Long out = optPosU32(table, key, scope);
+        if (out != null) {
+            return out.longValue();
+        }
+        throw new PnkException("schema:" + scope + "." + key,
+                scope + "." + key + " must be a positive 32-bit integer");
+    }
+
+    static Long optNonNegU32(Map<String, Object> table, String key, String scope) throws PnkException {
+        if (!table.containsKey(key)) {
+            return null;
+        }
+        Object v = table.get(key);
+        if (v instanceof Long) {
+            long n = ((Long) v).longValue();
+            if (n >= 0L && n <= 0xFFFFFFFFL) {
+                return Long.valueOf(n);
+            }
+        }
+        throw new PnkException("schema:" + scope + "." + key,
+                scope + "." + key + " must be a non-negative 32-bit integer");
+    }
+
+    static Long optNonNegLong(Map<String, Object> table, String key, String scope) throws PnkException {
+        if (!table.containsKey(key)) {
+            return null;
+        }
+        Object v = table.get(key);
+        if (v instanceof Long && ((Long) v).longValue() >= 0L) {
+            return (Long) v;
+        }
+        throw new PnkException("schema:" + scope + "." + key,
+                scope + "." + key + " must be a non-negative integer");
     }
 
     static List<String> optStrList(Map<String, Object> table, String key, String scope) throws PnkException {
@@ -300,6 +339,16 @@ final class PnkUtf8 {
             out.add((String) item);
         }
         return Collections.unmodifiableList(out);
+    }
+
+    static Double optNonNegFiniteDouble(Map<String, Object> table, String key, String scope)
+            throws PnkException {
+        Double d = optFiniteDouble(table, key, scope);
+        if (d != null && d.doubleValue() < 0.0) {
+            throw new PnkException("schema:" + scope + "." + key,
+                    scope + "." + key + " must be a non-negative finite number");
+        }
+        return d;
     }
 
     static Double optFiniteDouble(Map<String, Object> table, String key, String scope) throws PnkException {

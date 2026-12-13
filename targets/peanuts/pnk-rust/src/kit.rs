@@ -9,6 +9,7 @@ use crate::extra::{
 use crate::manifest::{parse_compat_report, parse_kit_manifest, CompatReport, KitManifest};
 use crate::patches::{parse_patches_with_capabilities, PatchManifest};
 use crate::resolve::{resolve_build_in, ResolvedBuild};
+use crate::runtime::{parse_runtime_config, RuntimeConfig};
 use crate::trust::{evaluate_capabilities, verify_kit_signature, CapabilityDecision, KitVerification, TrustPolicy};
 
 /// A fully verified and loaded `.pnk` kit.
@@ -19,6 +20,7 @@ pub struct PnkKit {
     pub verification: KitVerification,
     pub capability_policy: CapabilityDecision,
     pub compat: Option<CompatReport>,
+    pub runtime: Option<RuntimeConfig>,
     pub patches: Option<PatchManifest>,
     pub anchors: Option<AnchorsManifest>,
     pub screen: Option<ScreenConfig>,
@@ -89,6 +91,19 @@ pub fn load(data: &[u8], policy: &TrustPolicy) -> Result<PnkKit, PnkError> {
         None => None,
     };
 
+    let runtime = match container.get("profile/runtime.toml") {
+        Some(bytes) => {
+            if !manifest.capabilities.runtime_tuning {
+                return Err(PnkError::new(
+                    "capability",
+                    "archive contains profile/runtime.toml but capabilities.runtime_tuning is false",
+                ));
+            }
+            Some(parse_runtime_config(bytes)?)
+        }
+        None => None,
+    };
+
     let patches = match container.get("profile/patches.toml") {
         Some(bytes) => Some(parse_patches_with_capabilities(bytes, &manifest.capabilities)?),
         None => None,
@@ -119,6 +134,7 @@ pub fn load(data: &[u8], policy: &TrustPolicy) -> Result<PnkKit, PnkError> {
         verification,
         capability_policy,
         compat,
+        runtime,
         patches,
         anchors,
         screen,

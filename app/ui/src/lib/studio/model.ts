@@ -1,4 +1,5 @@
 import type {
+  AbiHoldInfo,
   ContentListReport,
   ContentMergeReport,
   DeviceReportDraft,
@@ -14,11 +15,13 @@ import type {
   TargetValidation,
   UniversalExportReport,
   UniversalVerifyReport,
+  VerifyAbiSummary,
   VerifyBuildResolution,
   VerifyCompatSummary,
   VerifyDumpMatch,
   VerifyFileRow,
   VerifyModuleRow,
+  VerifyRuntimeSummary,
   VerifySignatureSummary,
 } from './types';
 
@@ -461,6 +464,10 @@ function asNum(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0;
 }
 
+function asOptNum(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
 function asBool(value: unknown): boolean {
   return value === true;
 }
@@ -469,6 +476,8 @@ function asBool(value: unknown): boolean {
 export function extractVerifyDetails(report: UniversalVerifyReport): {
   modules: VerifyModuleRow[];
   files: VerifyFileRow[];
+  abi: VerifyAbiSummary | null;
+  runtime: VerifyRuntimeSummary | null;
   compat: VerifyCompatSummary | null;
   signature: VerifySignatureSummary | null;
   buildResolution: VerifyBuildResolution | null;
@@ -519,8 +528,47 @@ export function extractVerifyDetails(report: UniversalVerifyReport): {
         ),
         deviceReportCount: asNum(compatRec.deviceReportCount),
         knownIssueCount: asNum(compatRec.knownIssueCount),
+        tempCAvg: asOptNum(compatRec.tempCAvg),
+        tempCPeak: asOptNum(compatRec.tempCPeak),
+        powerWAvg: asOptNum(compatRec.powerWAvg),
+        cpuFrameMs: asOptNum(compatRec.cpuFrameMs),
+        gpuFrameMs: asOptNum(compatRec.gpuFrameMs),
+        ramPeakMb: asOptNum(compatRec.ramPeakMb),
+        ramDriftMbPerMin: asOptNum(compatRec.ramDriftMbPerMin),
+        renderPassesAvg: asOptNum(compatRec.renderPassesAvg),
       }
     : null;
+
+  const abiRec = asRecord(d.abi);
+  const engineHolds: AbiHoldInfo[] = asArray(abiRec?.engineHolds)
+    .map(asRecord)
+    .filter((h): h is Record<string, unknown> => !!h)
+    .map((h) => ({ gate: asStr(h.gate) ?? '', reason: asStr(h.reason) ?? '' }))
+    .filter((h) => h.gate !== '');
+  const abi: VerifyAbiSummary | null = abiRec && asBool(abiRec.present)
+    ? {
+        coreApi: asOptNum(abiRec.coreApi),
+        minApp: asStr(abiRec.minApp),
+        profileSchema: asOptNum(abiRec.profileSchema),
+        shaderChain: asOptNum(abiRec.shaderChain),
+        engineBaseline: asOptNum(abiRec.engineBaseline),
+        engineHolds,
+      }
+    : null;
+
+  const patchesRec = asRecord(d.patches);
+  const runtime: VerifyRuntimeSummary | null =
+    patchesRec && asBool(patchesRec.hasRuntimeConfig)
+      ? {
+          hasRuntimeConfig: true,
+          engineFamily: asStr(patchesRec.runtimeEngineFamily),
+          preset: asStr(patchesRec.runtimePreset),
+          driverOverrideBackends: asArray(patchesRec.driverOverrideBackends).filter(
+            (v): v is string => typeof v === 'string',
+          ),
+          legacyEnvCount: asNum(patchesRec.legacyEnvCount),
+        }
+      : null;
 
   const sigRec = asRecord(d.signature);
   const signature: VerifySignatureSummary | null = sigRec
@@ -563,6 +611,8 @@ export function extractVerifyDetails(report: UniversalVerifyReport): {
   return {
     modules,
     files,
+    abi,
+    runtime,
     compat,
     signature,
     buildResolution,
@@ -793,6 +843,14 @@ export function deviceReportDraft(input: {
     status: ok ? 'playable' : 'ingame',
     fpsAvg: input.pass.fpsAvg,
     fpsP1: input.pass.fpsP1,
+    tempCAvg: input.pass.tempCAvg ?? null,
+    tempCPeak: input.pass.tempCPeak ?? null,
+    powerWAvg: input.pass.powerWAvg ?? null,
+    cpuFrameMs: input.pass.cpuFrameMs ?? null,
+    gpuFrameMs: input.pass.gpuFrameMs ?? null,
+    ramPeakMb: input.pass.ramPeakMb ?? null,
+    ramDriftMbPerMin: input.pass.ramDriftMbPerMin ?? null,
+    renderPassesAvg: input.pass.renderPassesAvg ?? null,
     screenShape: input.pass.aspect,
     testedOn: input.today,
     notes: input.pass.missingShaders.length ? `${input.pass.missingShaders.length} shaders built during play` : null,
