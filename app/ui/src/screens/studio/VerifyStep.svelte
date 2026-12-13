@@ -201,7 +201,7 @@
           <div class="ks-box">
             <div class="ks-bh">
               <span class="h3">Engine ABI and runtime policy</span>
-              <span class="meta push">Core v2 baseline contract</span>
+              <span class="meta push">Engine baseline contract</span>
             </div>
             <div class="ks-pad">
               {#if det.abi}

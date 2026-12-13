@@ -879,7 +879,7 @@ render_passes_avg = 18.0
         r#"format = "pnk/1"
 id = "peanuts/0100000000abc000"
 title_id = "0100000000ABC000"
-name = "Core v2 Demo"
+name = "Peanuts Demo"
 version = "1.0.0"
 
 [abi]
