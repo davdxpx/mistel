@@ -4,6 +4,7 @@
 
 mod mcp;
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -14,17 +15,34 @@ use mistel_core::content_patch::{
 };
 use mistel_core::display_plan::DisplayPlanReport;
 use mistel_core::dump::DumpReport;
-use mistel_core::kit_export::KitExportReport;
-use mistel_core::kit_verify::{KitDiffReport, KitVerifyReport};
+use mistel_core::error::write_atomic;
+use mistel_core::kit_cert::{
+    inspect_kit_cert_bytes, inspect_kit_cert_file, issue_kit_cert, parse_pubkey_input,
+    parse_revoked_input, parse_root_keys_map, read_secret_seed_file, CertificateInfo,
+    DelegationRole, MAX_CERT_FILE,
+};
+use mistel_core::kit_export::{
+    export_signed_peanuts_kit_with_cert, ExportOptions, KitExportReport,
+};
+use mistel_core::kit_verify::{
+    load_trust_list_file, verify_kit_file_with_options, KitDiffReport, KitVerifyReport,
+    VerifyOptions,
+};
 use mistel_core::lab::{LabDiscoveryReport, LabPullReport, LabPushReport, SmokeReport};
-use mistel_core::profile_edit::PatchesCheckReport;
+use mistel_core::profile_edit::{
+    compile_runtime_profile, CompileProfileReport, PatchesCheckReport,
+};
 use mistel_core::project::ProjectInitReport;
 use mistel_core::recomp::{
     ConnectEngineOptions, ConnectEngineReport, EngineDescriptor, RecompBuildImporterReport,
     RecompDiagnoseReport, RecompDoctorReport, RecompGuideReport, RecompIngestReport,
     RecompPackReport, RecompPortUpdateReport, RecompProbeReport, RecompSurveyReport,
 };
-use mistel_core::targets::{TargetInfo, UniversalExportReport, UniversalVerifyReport};
+use mistel_core::targets::peanuts::PeanutsTarget;
+use mistel_core::targets::{
+    verify_artifact_with_options, TargetInfo, UniversalExportReport, UniversalVerifyReport,
+};
+use mistel_core::Seed;
 use serde_json::{json, Value};
 
 const USAGE: &str = "\
@@ -33,10 +51,13 @@ mistel-cli: command-line and local MCP server for Mistel
 Usage:
   mistel-cli init <dump-dir> -o <project-dir> [--name <name>] [--targets peanuts,mnmf] [--force] [--json]
   mistel-cli targets list [--json]
-  mistel-cli export --target <peanuts|mnmf> <project-dir> -o <out> [--dry-run] [--json]
-  mistel-cli export peanuts <project-dir> -o <out.pnk> [--dry-run] [--json]
-  mistel-cli verify <file> [--dump <dir>] [--trust <file>] [--json]
-  mistel-cli verify-kit <file.pnk> [--dump <dir>] [--trust <file>] [--json]
+  mistel-cli export --target <peanuts|mnmf> <project-dir> -o <out> [--key <file>]... [--cert <kit.cert>] [--dry-run] [--json]
+  mistel-cli export peanuts <project-dir> -o <out.pnk> [--key <file>]... [--cert <kit.cert>] [--dry-run] [--json]
+  mistel-cli verify <file> [--dump <dir>] [--trust <file>] [--root-key <hex|file>] [--revoked <file>] [--date <YYYY-MM-DD>] [--json]
+  mistel-cli verify-kit <file.pnk> [--dump <dir>] [--trust <file>] [--root-key <hex|file>] [--revoked <file>] [--date <YYYY-MM-DD>] [--json]
+  mistel-cli kit cert inspect <kit.cert> [--root-key <hex|file>] [--revoked <file>] [--date <YYYY-MM-DD>] [--json]
+  mistel-cli kit cert issue --root-key-file <file> --subject-pubkey <hex|b64|pubfile> --role <official_catalog|trusted_ci|maintainer> [--scope <tid[,tid...]>] [--valid-from <YYYY-MM-DD>] [--expires-at <YYYY-MM-DD>] -o <kit.cert> [--json]
+  mistel-cli kit compile-profile <project-dir> [-o <profile.bin>] [--json]
   mistel-cli diff-kit <old.pnk> <new.pnk> [--json]
   mistel-cli dump inspect <dir> [--json]
   mistel-cli lab targets [--json]
@@ -1038,6 +1059,27 @@ fn print_kit_text(report: &KitVerifyReport) {
         "trust: tier={}, signature={}",
         report.trust_tier, report.signature.status
     );
+    if let Some(ref root_id) = report.signature.delegated_by_root {
+        println!(
+            "delegation: root={}, role={}",
+            root_id,
+            report
+                .signature
+                .delegation_role
+                .as_deref()
+                .unwrap_or("unknown")
+        );
+    }
+    if let Some(ref cert) = report.signature.certificate {
+        println!(
+            "certificate: role={}, delegated_key_id={}, root_trusted={:?}, revoked={}, date_valid={:?}",
+            cert.role.as_deref().unwrap_or("unknown"),
+            cert.delegated_key_id.as_deref().unwrap_or("none"),
+            cert.root_trusted,
+            cert.revoked,
+            cert.date_valid
+        );
+    }
     if report.compat.present {
         println!(
             "compat: status={}, confidence={}, reports={}, issues={}",
@@ -1130,6 +1172,15 @@ fn print_universal_verify_text(report: &UniversalVerifyReport) {
         report.identity.version.as_deref().unwrap_or("unversioned")
     );
     println!("trust: {}", report.trust_tier);
+    if let Some(root_id) = report.details["signature"]["delegatedByRoot"].as_str() {
+        println!(
+            "delegation: root={}, role={}",
+            root_id,
+            report.details["signature"]["delegationRole"]
+                .as_str()
+                .unwrap_or("unknown")
+        );
+    }
     for w in &report.warnings {
         println!("warning: {w}");
     }
@@ -1295,6 +1346,414 @@ fn print_content_merge_text(report: &ContentMergeReport) {
     }
     for w in &report.warnings {
         println!("warning: {w}");
+    }
+}
+
+fn print_cert_text(info: &CertificateInfo) {
+    println!("present: {}", info.present);
+    println!("format: {}", info.format.as_deref().unwrap_or("unknown"));
+    println!(
+        "delegated_key_id: {}",
+        info.delegated_key_id.as_deref().unwrap_or("none")
+    );
+    println!("role: {}", info.role.as_deref().unwrap_or("none"));
+    if !info.scope_title_ids.is_empty() {
+        println!("scope_title_ids: {}", info.scope_title_ids.join(", "));
+    }
+    if info.valid_from.is_some() || info.expires_at.is_some() {
+        println!(
+            "validity: {} .. {}",
+            info.valid_from.as_deref().unwrap_or("-"),
+            info.expires_at.as_deref().unwrap_or("-")
+        );
+    }
+    println!(
+        "signed_by_root_key_id: {}",
+        info.signed_by_root_key_id.as_deref().unwrap_or("none")
+    );
+    println!(
+        "root_trusted: {:?} | revoked: {} | date_valid: {:?} (at {:?})",
+        info.root_trusted, info.revoked, info.date_valid, info.valid_at_date
+    );
+    for e in &info.errors {
+        println!("error: {e}");
+    }
+}
+
+fn print_compile_profile_text(report: &CompileProfileReport) {
+    println!("ok: {}", report.ok);
+    println!("runtime: {}", report.runtime_path);
+    if let Some(ref out) = report.output_path {
+        println!("output: {} (written={})", out, report.written);
+    }
+    println!(
+        "profile.bin: {} bytes, magic={}, format_v={}, sha256={}",
+        report.byte_len, report.magic, report.format_version, report.sha256
+    );
+    println!(
+        "engine_family={}, mem_mode={}, spin_budget_us={}, driver_overrides={}, legacy_env={}",
+        report.engine_family,
+        report.mem_mode,
+        report.spin_budget_us,
+        report.driver_override_count,
+        report.legacy_env_count
+    );
+}
+
+struct VerifyCliArgs<'a> {
+    file: &'a str,
+    dump: Option<&'a str>,
+    trust: Option<&'a str>,
+    root_key: Option<&'a str>,
+    revoked: Option<&'a str>,
+    date: Option<&'a str>,
+    as_json: bool,
+}
+
+fn parse_verify_args<'a>(
+    rest: &[&'a str],
+    cmd: &str,
+    missing_msg: &str,
+) -> Result<VerifyCliArgs<'a>, ExitCode> {
+    let mut file: Option<&'a str> = None;
+    let mut dump: Option<&'a str> = None;
+    let mut trust: Option<&'a str> = None;
+    let mut root_key: Option<&'a str> = None;
+    let mut revoked: Option<&'a str> = None;
+    let mut date: Option<&'a str> = None;
+    let mut as_json = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i];
+        if arg == "--json" {
+            as_json = true;
+            i += 1;
+        } else if matches!(
+            arg,
+            "--dump" | "--trust" | "--root-key" | "--revoked" | "--date"
+        ) {
+            if i + 1 >= rest.len() {
+                let placeholder = match arg {
+                    "--dump" => "<dir>",
+                    "--root-key" => "<hex|file>",
+                    "--date" => "<YYYY-MM-DD>",
+                    _ => "<file>",
+                };
+                eprintln!("mistel-cli {cmd}: {arg} requires {placeholder}");
+                return Err(ExitCode::from(2));
+            }
+            let val = rest[i + 1];
+            match arg {
+                "--dump" => dump = Some(val),
+                "--trust" => trust = Some(val),
+                "--root-key" => root_key = Some(val),
+                "--revoked" => revoked = Some(val),
+                "--date" => date = Some(val),
+                _ => {}
+            }
+            i += 2;
+        } else if arg.starts_with('-') || file.is_some() {
+            eprintln!("mistel-cli {cmd}: unexpected argument {arg:?}");
+            return Err(ExitCode::from(2));
+        } else {
+            file = Some(arg);
+            i += 1;
+        }
+    }
+    let Some(file) = file else {
+        eprintln!("mistel-cli {cmd}: {missing_msg}");
+        return Err(ExitCode::from(2));
+    };
+    Ok(VerifyCliArgs {
+        file,
+        dump,
+        trust,
+        root_key,
+        revoked,
+        date,
+        as_json,
+    })
+}
+
+struct RootAndRevoked {
+    root_keys: Option<HashMap<String, [u8; 32]>>,
+    revoked_ids: Option<HashSet<String>>,
+}
+
+fn load_root_and_revoked(
+    root_key: Option<&str>,
+    revoked: Option<&str>,
+) -> mistel_core::Result<RootAndRevoked> {
+    let root_keys = root_key.map(parse_root_keys_map).transpose()?;
+    let revoked_ids = revoked
+        .map(|p| parse_revoked_input(Path::new(p), root_keys.as_ref()))
+        .transpose()?;
+    Ok(RootAndRevoked {
+        root_keys,
+        revoked_ids,
+    })
+}
+
+fn read_signing_inputs(
+    key_files: &[&str],
+    cert_file: Option<&str>,
+) -> mistel_core::Result<(Vec<Seed>, Option<Vec<u8>>)> {
+    let mut seeds = Vec::with_capacity(key_files.len());
+    for kf in key_files {
+        seeds.push(read_secret_seed_file(Path::new(kf))?);
+    }
+    let cert_bytes = match cert_file {
+        Some(p) => {
+            let path = Path::new(p);
+            let meta =
+                std::fs::metadata(path).map_err(|e| mistel_core::error::io_error(path, &e))?;
+            if meta.len() > MAX_CERT_FILE {
+                return Err(mistel_core::Error::Value(format!(
+                    "{} exceeds the {} byte maximum kit.cert size",
+                    path.display(),
+                    MAX_CERT_FILE
+                )));
+            }
+            Some(mistel_core::error::read(path)?)
+        }
+        None => None,
+    };
+    Ok((seeds, cert_bytes))
+}
+
+fn run_kit(args: &[&str]) -> ExitCode {
+    match args {
+        ["cert", "inspect", rest @ ..] => {
+            let mut cert_path: Option<&str> = None;
+            let mut root_key: Option<&str> = None;
+            let mut revoked: Option<&str> = None;
+            let mut date: Option<&str> = None;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if matches!(arg, "--root-key" | "--revoked" | "--date") {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli kit cert inspect: {arg} requires a value");
+                        return ExitCode::from(2);
+                    }
+                    match arg {
+                        "--root-key" => root_key = Some(rest[i + 1]),
+                        "--revoked" => revoked = Some(rest[i + 1]),
+                        "--date" => date = Some(rest[i + 1]),
+                        _ => {}
+                    }
+                    i += 2;
+                } else if arg.starts_with('-') || cert_path.is_some() {
+                    eprintln!("mistel-cli kit cert inspect: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    cert_path = Some(arg);
+                    i += 1;
+                }
+            }
+            let Some(cert_path) = cert_path else {
+                eprintln!("mistel-cli kit cert inspect: missing <kit.cert>");
+                return ExitCode::from(2);
+            };
+            let trust_ctx = match load_root_and_revoked(root_key, revoked) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("mistel-cli kit cert inspect: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match inspect_kit_cert_file(
+                Path::new(cert_path),
+                trust_ctx.root_keys.as_ref(),
+                trust_ctx.revoked_ids.as_ref(),
+                date,
+            ) {
+                Ok(info) => {
+                    let ok = info.errors.is_empty() && !info.revoked;
+                    if as_json {
+                        if let Ok(val) = serde_json::to_value(&info) {
+                            print_json(&val);
+                        }
+                    } else {
+                        print_cert_text(&info);
+                    }
+                    if ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli kit cert inspect: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["cert", "issue", rest @ ..] => {
+            let mut root_key_file: Option<&str> = None;
+            let mut subject_pubkey: Option<&str> = None;
+            let mut role_str: Option<&str> = None;
+            let mut scope: Vec<String> = Vec::new();
+            let mut valid_from: Option<&str> = None;
+            let mut expires_at: Option<&str> = None;
+            let mut output_path: Option<&str> = None;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if matches!(
+                    arg,
+                    "--root-key-file"
+                        | "--subject-pubkey"
+                        | "--role"
+                        | "--scope"
+                        | "--valid-from"
+                        | "--expires-at"
+                        | "-o"
+                        | "--output"
+                ) {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli kit cert issue: {arg} requires a value");
+                        return ExitCode::from(2);
+                    }
+                    let val = rest[i + 1];
+                    match arg {
+                        "--root-key-file" => root_key_file = Some(val),
+                        "--subject-pubkey" => subject_pubkey = Some(val),
+                        "--role" => role_str = Some(val),
+                        "--scope" => {
+                            for part in val.split(',') {
+                                let t = part.trim();
+                                if !t.is_empty() {
+                                    scope.push(t.to_string());
+                                }
+                            }
+                        }
+                        "--valid-from" => valid_from = Some(val),
+                        "--expires-at" => expires_at = Some(val),
+                        "-o" | "--output" => output_path = Some(val),
+                        _ => {}
+                    }
+                    i += 2;
+                } else {
+                    eprintln!("mistel-cli kit cert issue: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                }
+            }
+            let Some(root_key_file) = root_key_file else {
+                eprintln!("mistel-cli kit cert issue: missing --root-key-file <file>");
+                return ExitCode::from(2);
+            };
+            let Some(subject_pubkey) = subject_pubkey else {
+                eprintln!("mistel-cli kit cert issue: missing --subject-pubkey <hex|b64|pubfile>");
+                return ExitCode::from(2);
+            };
+            let Some(role_raw) = role_str else {
+                eprintln!("mistel-cli kit cert issue: missing --role <official_catalog|trusted_ci|maintainer>");
+                return ExitCode::from(2);
+            };
+            let Some(role) = DelegationRole::parse(role_raw) else {
+                eprintln!("mistel-cli kit cert issue: unknown role {role_raw:?}");
+                return ExitCode::from(2);
+            };
+            let Some(output_path) = output_path else {
+                eprintln!("mistel-cli kit cert issue: missing -o <kit.cert>");
+                return ExitCode::from(2);
+            };
+
+            let run_issue = || -> mistel_core::Result<(CertificateInfo, usize)> {
+                let root_seed = read_secret_seed_file(Path::new(root_key_file))?;
+                let subject_pk = parse_pubkey_input(subject_pubkey)?;
+                let cert_bytes =
+                    issue_kit_cert(&root_seed, subject_pk, role, scope, valid_from, expires_at)?;
+                let out = Path::new(output_path);
+                if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| mistel_core::error::io_error(parent, &e))?;
+                }
+                write_atomic(out, &cert_bytes)?;
+                let info = inspect_kit_cert_bytes(&cert_bytes, None, None, None);
+                Ok((info, cert_bytes.len()))
+            };
+            match run_issue() {
+                Ok((info, byte_len)) => {
+                    if as_json {
+                        print_json(&json!({
+                            "ok": true,
+                            "outputPath": output_path,
+                            "byteLen": byte_len,
+                            "certificate": info,
+                        }));
+                    } else {
+                        println!("ok: true");
+                        println!("output: {output_path} ({byte_len} bytes)");
+                        print_cert_text(&info);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli kit cert issue: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["compile-profile", rest @ ..] => {
+            let mut project_dir: Option<&str> = None;
+            let mut output_path: Option<&str> = None;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "-o" || arg == "--output" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli kit compile-profile: {arg} requires <profile.bin>");
+                        return ExitCode::from(2);
+                    }
+                    output_path = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg.starts_with('-') || project_dir.is_some() {
+                    eprintln!("mistel-cli kit compile-profile: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    project_dir = Some(arg);
+                    i += 1;
+                }
+            }
+            let Some(project_dir) = project_dir else {
+                eprintln!("mistel-cli kit compile-profile: missing <project-dir>");
+                return ExitCode::from(2);
+            };
+            match compile_runtime_profile(Path::new(project_dir), output_path.map(Path::new)) {
+                Ok(rep) => {
+                    if as_json {
+                        if let Ok(val) = serde_json::to_value(&rep) {
+                            print_json(&val);
+                        }
+                    } else {
+                        print_compile_profile_text(&rep);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli kit compile-profile: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => {
+            eprintln!("mistel-cli kit: unknown subcommand\n\n{USAGE}");
+            ExitCode::from(2)
+        }
     }
 }
 
@@ -1781,54 +2240,56 @@ fn run(args: &[String]) -> ExitCode {
             }
         }
         ["verify", rest @ ..] => {
-            let mut file: Option<&str> = None;
-            let mut dump: Option<&str> = None;
-            let mut trust: Option<&str> = None;
-            let mut as_json = false;
-            let mut i = 0;
-            while i < rest.len() {
-                let arg = rest[i];
-                if arg == "--json" {
-                    as_json = true;
-                    i += 1;
-                } else if arg == "--dump" {
-                    if i + 1 >= rest.len() {
-                        eprintln!("mistel-cli verify: --dump requires <dir>");
-                        return ExitCode::from(2);
-                    }
-                    dump = Some(rest[i + 1]);
-                    i += 2;
-                } else if arg == "--trust" {
-                    if i + 1 >= rest.len() {
-                        eprintln!("mistel-cli verify: --trust requires <file>");
-                        return ExitCode::from(2);
-                    }
-                    trust = Some(rest[i + 1]);
-                    i += 2;
-                } else if arg.starts_with('-') || file.is_some() {
-                    eprintln!("mistel-cli verify: unexpected argument {arg:?}");
-                    return ExitCode::from(2);
-                } else {
-                    file = Some(arg);
-                    i += 1;
-                }
-            }
-            let Some(file) = file else {
-                eprintln!("mistel-cli verify: missing <file>");
-                return ExitCode::from(2);
+            let parsed = match parse_verify_args(rest, "verify", "missing <file>") {
+                Ok(v) => v,
+                Err(code) => return code,
             };
-            let mut params = serde_json::Map::new();
-            params.insert("path".to_string(), json!(file));
-            if let Some(d) = dump {
-                params.insert("dump".to_string(), json!(d));
-            }
-            if let Some(t) = trust {
-                params.insert("trust".to_string(), json!(t));
-            }
-            match call_tool(&ctx, "artifact.verify", Value::Object(params)) {
+            let res =
+                if parsed.root_key.is_some() || parsed.revoked.is_some() || parsed.date.is_some() {
+                    let trust = match parsed.trust {
+                        Some(p) => match load_trust_list_file(Path::new(p)) {
+                            Ok(t) => Some(t),
+                            Err(e) => {
+                                eprintln!("mistel-cli verify: {e}");
+                                return ExitCode::from(1);
+                            }
+                        },
+                        None => None,
+                    };
+                    let trust_ctx = match load_root_and_revoked(parsed.root_key, parsed.revoked) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            eprintln!("mistel-cli verify: {e}");
+                            return ExitCode::from(1);
+                        }
+                    };
+                    let opts = VerifyOptions {
+                        dump_dir: parsed.dump.map(Path::new),
+                        trust: trust.as_ref(),
+                        root_keys: trust_ctx.root_keys.as_ref(),
+                        revoked_ids: trust_ctx.revoked_ids.as_ref(),
+                        at_date: parsed.date,
+                    };
+                    verify_artifact_with_options(Path::new(parsed.file), &opts).and_then(|r| {
+                        serde_json::to_value(r)
+                            .map_err(|e| mistel_core::Error::Value(e.to_string()))
+                    })
+                } else {
+                    let mut params = serde_json::Map::new();
+                    params.insert("path".to_string(), json!(parsed.file));
+                    if let Some(d) = parsed.dump {
+                        params.insert("dump".to_string(), json!(d));
+                    }
+                    if let Some(t) = parsed.trust {
+                        params.insert("trust".to_string(), json!(t));
+                    }
+                    call_tool(&ctx, "artifact.verify", Value::Object(params))
+                        .map_err(|e| mistel_core::Error::Value(e.to_string()))
+                };
+            match res {
                 Ok(val) => {
                     let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                    if as_json {
+                    if parsed.as_json {
                         print_json(&val);
                     } else if let Ok(rep) = serde_json::from_value::<UniversalVerifyReport>(val) {
                         print_universal_verify_text(&rep);
@@ -1846,54 +2307,56 @@ fn run(args: &[String]) -> ExitCode {
             }
         }
         ["verify-kit", rest @ ..] => {
-            let mut file: Option<&str> = None;
-            let mut dump: Option<&str> = None;
-            let mut trust: Option<&str> = None;
-            let mut as_json = false;
-            let mut i = 0;
-            while i < rest.len() {
-                let arg = rest[i];
-                if arg == "--json" {
-                    as_json = true;
-                    i += 1;
-                } else if arg == "--dump" {
-                    if i + 1 >= rest.len() {
-                        eprintln!("mistel-cli verify-kit: --dump requires <dir>");
-                        return ExitCode::from(2);
-                    }
-                    dump = Some(rest[i + 1]);
-                    i += 2;
-                } else if arg == "--trust" {
-                    if i + 1 >= rest.len() {
-                        eprintln!("mistel-cli verify-kit: --trust requires <file>");
-                        return ExitCode::from(2);
-                    }
-                    trust = Some(rest[i + 1]);
-                    i += 2;
-                } else if arg.starts_with('-') || file.is_some() {
-                    eprintln!("mistel-cli verify-kit: unexpected argument {arg:?}");
-                    return ExitCode::from(2);
-                } else {
-                    file = Some(arg);
-                    i += 1;
-                }
-            }
-            let Some(file) = file else {
-                eprintln!("mistel-cli verify-kit: missing <file.pnk>");
-                return ExitCode::from(2);
+            let parsed = match parse_verify_args(rest, "verify-kit", "missing <file.pnk>") {
+                Ok(v) => v,
+                Err(code) => return code,
             };
-            let mut params = serde_json::Map::new();
-            params.insert("path".to_string(), json!(file));
-            if let Some(d) = dump {
-                params.insert("dump".to_string(), json!(d));
-            }
-            if let Some(t) = trust {
-                params.insert("trust".to_string(), json!(t));
-            }
-            match call_tool(&ctx, "kit.verify", Value::Object(params)) {
+            let res =
+                if parsed.root_key.is_some() || parsed.revoked.is_some() || parsed.date.is_some() {
+                    let trust = match parsed.trust {
+                        Some(p) => match load_trust_list_file(Path::new(p)) {
+                            Ok(t) => Some(t),
+                            Err(e) => {
+                                eprintln!("mistel-cli verify-kit: {e}");
+                                return ExitCode::from(1);
+                            }
+                        },
+                        None => None,
+                    };
+                    let trust_ctx = match load_root_and_revoked(parsed.root_key, parsed.revoked) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            eprintln!("mistel-cli verify-kit: {e}");
+                            return ExitCode::from(1);
+                        }
+                    };
+                    let opts = VerifyOptions {
+                        dump_dir: parsed.dump.map(Path::new),
+                        trust: trust.as_ref(),
+                        root_keys: trust_ctx.root_keys.as_ref(),
+                        revoked_ids: trust_ctx.revoked_ids.as_ref(),
+                        at_date: parsed.date,
+                    };
+                    verify_kit_file_with_options(Path::new(parsed.file), &opts).and_then(|r| {
+                        serde_json::to_value(r)
+                            .map_err(|e| mistel_core::Error::Value(e.to_string()))
+                    })
+                } else {
+                    let mut params = serde_json::Map::new();
+                    params.insert("path".to_string(), json!(parsed.file));
+                    if let Some(d) = parsed.dump {
+                        params.insert("dump".to_string(), json!(d));
+                    }
+                    if let Some(t) = parsed.trust {
+                        params.insert("trust".to_string(), json!(t));
+                    }
+                    call_tool(&ctx, "kit.verify", Value::Object(params))
+                        .map_err(|e| mistel_core::Error::Value(e.to_string()))
+                };
+            match res {
                 Ok(val) => {
                     let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                    if as_json {
+                    if parsed.as_json {
                         print_json(&val);
                     } else if let Ok(rep) = serde_json::from_value::<KitVerifyReport>(val) {
                         print_kit_text(&rep);
@@ -1913,6 +2376,8 @@ fn run(args: &[String]) -> ExitCode {
         ["export", "peanuts", rest @ ..] => {
             let mut project_dir: Option<&str> = None;
             let mut output_path: Option<&str> = None;
+            let mut key_files: Vec<&str> = Vec::new();
+            let mut cert_file: Option<&str> = None;
             let mut dry_run = false;
             let mut as_json = false;
             let mut i = 0;
@@ -1931,6 +2396,20 @@ fn run(args: &[String]) -> ExitCode {
                     }
                     output_path = Some(rest[i + 1]);
                     i += 2;
+                } else if arg == "--key" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli export peanuts: --key requires <key_file>");
+                        return ExitCode::from(2);
+                    }
+                    key_files.push(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--cert" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli export peanuts: --cert requires <kit.cert>");
+                        return ExitCode::from(2);
+                    }
+                    cert_file = Some(rest[i + 1]);
+                    i += 2;
                 } else if arg.starts_with('-') || project_dir.is_some() {
                     eprintln!("mistel-cli export peanuts: unexpected argument {arg:?}");
                     return ExitCode::from(2);
@@ -1947,26 +2426,64 @@ fn run(args: &[String]) -> ExitCode {
                 eprintln!("mistel-cli export peanuts: missing -o <out.pnk>");
                 return ExitCode::from(2);
             };
-            match call_tool(
-                &ctx,
-                "kit.export",
-                json!({
-                    "project_dir": project_dir,
-                    "output_path": output_path,
-                    "dry_run": dry_run
-                }),
-            ) {
-                Ok(val) => {
-                    if as_json {
-                        print_json(&val);
-                    } else if let Ok(rep) = serde_json::from_value::<KitExportReport>(val) {
-                        print_export_text(&rep);
+            if cert_file.is_some() && key_files.is_empty() {
+                eprintln!("mistel-cli export peanuts: --cert requires --key <key_file>");
+                return ExitCode::from(2);
+            }
+            if key_files.is_empty() {
+                match call_tool(
+                    &ctx,
+                    "kit.export",
+                    json!({
+                        "project_dir": project_dir,
+                        "output_path": output_path,
+                        "dry_run": dry_run
+                    }),
+                ) {
+                    Ok(val) => {
+                        if as_json {
+                            print_json(&val);
+                        } else if let Ok(rep) = serde_json::from_value::<KitExportReport>(val) {
+                            print_export_text(&rep);
+                        }
+                        ExitCode::SUCCESS
                     }
-                    ExitCode::SUCCESS
+                    Err(e) => {
+                        eprintln!("mistel-cli export peanuts: {e}");
+                        ExitCode::from(1)
+                    }
                 }
-                Err(e) => {
-                    eprintln!("mistel-cli export peanuts: {e}");
-                    ExitCode::from(1)
+            } else {
+                let (seeds, cert_bytes) = match read_signing_inputs(&key_files, cert_file) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("mistel-cli export peanuts: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let raw_seeds: Vec<[u8; 32]> = seeds.iter().map(|s| **s).collect();
+                match export_signed_peanuts_kit_with_cert(
+                    Path::new(project_dir),
+                    Path::new(output_path),
+                    ExportOptions { dry_run },
+                    &raw_seeds,
+                    None,
+                    cert_bytes.as_deref(),
+                ) {
+                    Ok(rep) => {
+                        if as_json {
+                            if let Ok(val) = serde_json::to_value(&rep) {
+                                print_json(&val);
+                            }
+                        } else {
+                            print_export_text(&rep);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("mistel-cli export peanuts: {e}");
+                        ExitCode::from(1)
+                    }
                 }
             }
         }
@@ -1974,6 +2491,8 @@ fn run(args: &[String]) -> ExitCode {
             let mut target: Option<&str> = None;
             let mut project_dir: Option<&str> = None;
             let mut output_path: Option<&str> = None;
+            let mut key_files: Vec<&str> = Vec::new();
+            let mut cert_file: Option<&str> = None;
             let mut dry_run = false;
             let mut as_json = false;
             let mut i = 0;
@@ -1999,6 +2518,20 @@ fn run(args: &[String]) -> ExitCode {
                     }
                     output_path = Some(rest[i + 1]);
                     i += 2;
+                } else if arg == "--key" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli export: --key requires <key_file>");
+                        return ExitCode::from(2);
+                    }
+                    key_files.push(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--cert" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli export: --cert requires <kit.cert>");
+                        return ExitCode::from(2);
+                    }
+                    cert_file = Some(rest[i + 1]);
+                    i += 2;
                 } else if arg.starts_with('-') || project_dir.is_some() {
                     eprintln!("mistel-cli export: unexpected argument {arg:?}");
                     return ExitCode::from(2);
@@ -2019,30 +2552,76 @@ fn run(args: &[String]) -> ExitCode {
                 eprintln!("mistel-cli export: missing -o <out>");
                 return ExitCode::from(2);
             };
-            match call_tool(
-                &ctx,
-                "project.export",
-                json!({
-                    "target": target,
-                    "project_dir": project_dir,
-                    "output_path": output_path,
-                    "dry_run": dry_run
-                }),
-            ) {
-                Ok(val) => {
-                    if as_json {
-                        print_json(&val);
-                    } else if let Ok(rep) = serde_json::from_value::<UniversalExportReport>(val) {
-                        print_universal_export_text(&rep);
-                    }
-                    ExitCode::SUCCESS
+            if cert_file.is_some() && key_files.is_empty() {
+                eprintln!("mistel-cli export: --cert requires --key <key_file>");
+                return ExitCode::from(2);
+            }
+            if !key_files.is_empty() {
+                if !target.trim().eq_ignore_ascii_case("peanuts") {
+                    eprintln!(
+                        "mistel-cli export: signed export with --key/--cert is only supported for target \"peanuts\""
+                    );
+                    return ExitCode::from(2);
                 }
-                Err(e) => {
-                    eprintln!("mistel-cli export: {e}");
-                    ExitCode::from(1)
+                let (seeds, cert_bytes) = match read_signing_inputs(&key_files, cert_file) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("mistel-cli export: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let raw_seeds: Vec<[u8; 32]> = seeds.iter().map(|s| **s).collect();
+                match PeanutsTarget::export_signed_with_cert(
+                    Path::new(project_dir),
+                    Path::new(output_path),
+                    dry_run,
+                    &raw_seeds,
+                    None,
+                    cert_bytes.as_deref(),
+                ) {
+                    Ok(rep) => {
+                        if as_json {
+                            if let Ok(val) = serde_json::to_value(&rep) {
+                                print_json(&val);
+                            }
+                        } else {
+                            print_universal_export_text(&rep);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("mistel-cli export: {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                match call_tool(
+                    &ctx,
+                    "project.export",
+                    json!({
+                        "target": target,
+                        "project_dir": project_dir,
+                        "output_path": output_path,
+                        "dry_run": dry_run
+                    }),
+                ) {
+                    Ok(val) => {
+                        if as_json {
+                            print_json(&val);
+                        } else if let Ok(rep) = serde_json::from_value::<UniversalExportReport>(val)
+                        {
+                            print_universal_export_text(&rep);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("mistel-cli export: {e}");
+                        ExitCode::from(1)
+                    }
                 }
             }
         }
+        ["kit", rest @ ..] => run_kit(rest),
         ["diff-kit", rest @ ..] => {
             let mut old_path: Option<&str> = None;
             let mut new_path: Option<&str> = None;
@@ -2457,4 +3036,183 @@ fn run(args: &[String]) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     run(&args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "mistel-cli-unit-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn run_args(args: &[&str]) -> ExitCode {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        run(&owned)
+    }
+
+    #[test]
+    fn cli_kit_cert_issue_inspect_export_verify_and_compile_profile() {
+        let root = temp_dir("kit-cert-flow");
+        let proj = root.join("proj");
+        std::fs::create_dir_all(proj.join("profile")).unwrap();
+        std::fs::write(
+            proj.join("mistel.toml"),
+            b"format = \"mistel-project/1\"\nid = \"example/0100000000abc000\"\ntitle_id = \"0100000000ABC000\"\n\
+              name = \"CLI Cert Test\"\nversion = \"1.0.0\"\n[game]\nplatform = \"switch\"\nengine = \"ue4\"\n\
+              [capabilities]\nruntime_tuning = true\n[targets.peanuts]\ncore_api = 2\nmin_app = \"0.3.0\"\n\
+              profile_schema = 7\nshader_chain = 1\nengine_baseline = 14\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("profile/game.tsv"),
+            b"title\t0100000000ABC000\nengine\tue4\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("profile/runtime.toml"),
+            b"format = \"pnk-runtime/1\"\n[engine]\nfamily = \"ue4\"\npreset = \"ue4_v1\"\n[memory]\nmem_mode = \"standard\"\n",
+        )
+        .unwrap();
+
+        let root_seed = [0x41u8; 32];
+        let del_seed = [0x42u8; 32];
+        let keys_dir = root.join("keys");
+        std::fs::create_dir_all(&keys_dir).unwrap();
+        let root_key_path = keys_dir.join("root.key");
+        let root_pub_path = keys_dir.join("root.pub");
+        let del_key_path = keys_dir.join("delegate.key");
+        let del_pub_path = keys_dir.join("delegate.pub");
+        let root_pub_txt =
+            mistel_core::keys::public_text("root", &mncf::signature::public_key(&root_seed));
+        let del_pub_txt =
+            mistel_core::keys::public_text("delegate", &mncf::signature::public_key(&del_seed));
+        std::fs::write(&root_pub_path, root_pub_txt).unwrap();
+        std::fs::write(&del_pub_path, del_pub_txt).unwrap();
+        let root_hex: String = root_seed.iter().map(|b| format!("{b:02x}")).collect();
+        let del_hex: String = del_seed.iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::write(&root_key_path, format!("{root_hex}\n")).unwrap();
+        std::fs::write(&del_key_path, format!("{del_hex}\n")).unwrap();
+
+        let cert_path = root.join("kit.cert");
+        assert_eq!(
+            run_args(&[
+                "kit",
+                "cert",
+                "issue",
+                "--root-key-file",
+                root_key_path.to_str().unwrap(),
+                "--subject-pubkey",
+                del_pub_path.to_str().unwrap(),
+                "--role",
+                "maintainer",
+                "--scope",
+                "0100000000ABC000",
+                "--valid-from",
+                "2026-01-01",
+                "--expires-at",
+                "2026-12-31",
+                "-o",
+                cert_path.to_str().unwrap(),
+                "--json",
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert!(cert_path.is_file());
+
+        assert_eq!(
+            run_args(&[
+                "kit",
+                "cert",
+                "inspect",
+                cert_path.to_str().unwrap(),
+                "--root-key",
+                root_pub_path.to_str().unwrap(),
+                "--date",
+                "2026-06-15",
+                "--json",
+            ]),
+            ExitCode::SUCCESS
+        );
+
+        let pnk_out = root.join("signed.pnk");
+        assert_eq!(
+            run_args(&[
+                "export",
+                "peanuts",
+                proj.to_str().unwrap(),
+                "-o",
+                pnk_out.to_str().unwrap(),
+                "--key",
+                del_key_path.to_str().unwrap(),
+                "--cert",
+                cert_path.to_str().unwrap(),
+                "--json",
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert!(pnk_out.is_file());
+
+        assert_eq!(
+            run_args(&[
+                "verify-kit",
+                pnk_out.to_str().unwrap(),
+                "--root-key",
+                root_pub_path.to_str().unwrap(),
+                "--date",
+                "2026-06-15",
+                "--json",
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run_args(&[
+                "verify",
+                pnk_out.to_str().unwrap(),
+                "--root-key",
+                root_pub_path.to_str().unwrap(),
+                "--date",
+                "2026-06-15",
+                "--json",
+            ]),
+            ExitCode::SUCCESS
+        );
+        // Expired date must return failure exit code 1.
+        assert_eq!(
+            run_args(&[
+                "verify-kit",
+                pnk_out.to_str().unwrap(),
+                "--root-key",
+                root_pub_path.to_str().unwrap(),
+                "--date",
+                "2027-02-01",
+            ]),
+            ExitCode::from(1)
+        );
+
+        let bin_out = root.join("profile.bin");
+        assert_eq!(
+            run_args(&[
+                "kit",
+                "compile-profile",
+                proj.to_str().unwrap(),
+                "-o",
+                bin_out.to_str().unwrap(),
+                "--json",
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert!(bin_out.is_file());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

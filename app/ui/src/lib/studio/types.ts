@@ -697,11 +697,47 @@ export interface VerifyCompatSummary {
   renderPassesAvg?: number | null;
 }
 
+export interface CertificateInfo {
+  present: boolean;
+  format: string | null;
+  delegatedKeyId: string | null;
+  delegatedPubkeyHex: string | null;
+  role: string | null;
+  scopeTitleIds: string[];
+  validFrom: string | null;
+  expiresAt: string | null;
+  signedByRootKeyId: string | null;
+  rootTrusted: boolean | null;
+  revoked: boolean;
+  dateValid: boolean | null;
+  validAtDate: string | null;
+  errors: string[];
+}
+
+export interface CompileProfileReport {
+  ok: boolean;
+  runtimePath: string;
+  outputPath: string | null;
+  written: boolean;
+  byteLen: number;
+  sha256: string;
+  magic: string;
+  formatVersion: number;
+  engineFamily: string;
+  memMode: string;
+  spinBudgetUs: number;
+  driverOverrideCount: number;
+  legacyEnvCount: number;
+}
+
 export interface VerifySignatureSummary {
   present: boolean;
   status: string;
   signers: string[];
   keyIds: string[];
+  delegatedByRoot?: string | null;
+  delegationRole?: string | null;
+  certificate?: CertificateInfo | null;
 }
 
 export interface VerifyBuildResolution {
@@ -725,7 +761,14 @@ export interface VerifyDumpMatch {
 
 export interface StudioBackend {
   targets(): Promise<TargetInfo[]>;
-  verify(path: string, dump: string | null, trust: string | null): Promise<UniversalVerifyReport>;
+  verify(
+    path: string,
+    dump: string | null,
+    trust: string | null,
+    rootKey?: string | null,
+    revoked?: string | null,
+    atDate?: string | null,
+  ): Promise<UniversalVerifyReport>;
   exportProject(
     target: string,
     projectDir: string,
@@ -738,7 +781,15 @@ export interface StudioBackend {
     outputPath: string,
     keyId: string,
     dryRun: boolean,
+    certPath?: string | null,
   ): Promise<UniversalExportReport>;
+  inspectCert(
+    certPath: string,
+    rootKey?: string | null,
+    revoked?: string | null,
+    atDate?: string | null,
+  ): Promise<CertificateInfo>;
+  compileProfile(projectDir: string, outputPath?: string | null): Promise<CompileProfileReport>;
   openProject(projectDir: string): Promise<StudioProjectInfo>;
   diff(oldPath: string, newPath: string): Promise<KitDiffReport>;
   contentList(path: string, inner: string | null): Promise<ContentListReport>;

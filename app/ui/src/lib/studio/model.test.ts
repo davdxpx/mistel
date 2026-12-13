@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildRecipeDraftPreview,
   conflictSummary,
+  delegationRoleBadge,
   diffEditedEntries,
   exportableTargets,
   extractExportModules,
@@ -9,6 +10,7 @@ import {
   filterEntries,
   formatArtifactKind,
   formatBytes,
+  formatVerifyMarkdown,
   impactLabel,
   inferRecipeKind,
   joinPath,
@@ -56,6 +58,12 @@ describe('studio model helpers', () => {
     expect(signatureBadge('unsigned')).toEqual({ label: 'Unsigned', tone: 'warn' });
     expect(signatureBadge('unknown-key')).toEqual({ label: 'Signed by unknown key', tone: 'warn' });
     expect(signatureBadge('revoked')).toEqual({ label: 'Revoked key', tone: 'bad' });
+
+    expect(delegationRoleBadge('official_catalog')).toEqual({ label: 'Official Catalog', tone: 'ok' });
+    expect(delegationRoleBadge('trusted_ci')).toEqual({ label: 'Trusted CI', tone: 'ok' });
+    expect(delegationRoleBadge('maintainer')).toEqual({ label: 'Maintainer', tone: 'ok' });
+    expect(delegationRoleBadge('custom_role')).toEqual({ label: 'custom_role', tone: 'warn' });
+    expect(delegationRoleBadge(null)).toEqual({ label: 'Unknown role', tone: 'mute' });
   });
 
   it('maps granular update impacts', () => {
@@ -219,6 +227,127 @@ describe('studio model helpers', () => {
       },
     };
     expect(extractExportModules(exp).map((m) => m.name)).toEqual(['compat', 'profile']);
+  });
+
+  it('extracts delegation certificate details and formats GitHub-ready Markdown without local paths', () => {
+    const verify: UniversalVerifyReport = {
+      ok: true,
+      artifactKind: 'pnk',
+      targetId: 'peanuts',
+      identity: {
+        format: 'pnk/1',
+        id: 'peanuts/0100000000abc000',
+        titleId: '0100000000ABC000',
+        name: 'Example Kit',
+        version: '1.2.0',
+        authors: ['maintainer'],
+        license: 'GPL-3.0-only',
+        source: null,
+        summary: null,
+      },
+      trustTier: 'official',
+      capabilities: { runtime_tuning: true },
+      details: {
+        modules: [
+          {
+            name: 'profile',
+            declaredSha256: '11223344556677889900aabbccddeeff',
+            computedSha256: '11223344556677889900aabbccddeeff',
+            impact: 'play',
+            fileCount: 2,
+            status: 'ok',
+          },
+        ],
+        abi: {
+          present: true,
+          coreApi: 2,
+          minApp: '0.2.0',
+          profileSchema: 7,
+          shaderChain: 1,
+          engineBaseline: 14,
+          engineHolds: [],
+        },
+        compat: {
+          present: true,
+          format: 'pnk-compat/1',
+          status: 'playable',
+          confidence: 'device-verified',
+          testedVersions: ['1.2.0'],
+          recommendedVersion: '1.2.0',
+          summary: 'Solid',
+          features: {},
+          deviceReportCount: 3,
+          knownIssueCount: 0,
+          tempCAvg: 43.2,
+          tempCPeak: 47.0,
+          powerWAvg: 5.1,
+          cpuFrameMs: 4.2,
+          gpuFrameMs: 8.4,
+          ramPeakMb: 1750,
+          ramDriftMbPerMin: 0.02,
+        },
+        signature: {
+          present: true,
+          status: 'verified',
+          signers: ['Catalog Bot'],
+          keyIds: ['delkey01'],
+          delegatedByRoot: 'rootkey01',
+          delegationRole: 'official_catalog',
+          certificate: {
+            present: true,
+            format: 'pnk-cert/1',
+            delegatedKeyId: 'delkey01',
+            delegatedPubkeyHex: 'abcd',
+            role: 'official_catalog',
+            scopeTitleIds: ['0100000000ABC000'],
+            validFrom: '2026-01-01',
+            expiresAt: '2027-01-01',
+            signedByRootKeyId: 'rootkey01',
+            rootTrusted: true,
+            revoked: false,
+            dateValid: true,
+            validAtDate: '2026-12-13',
+            errors: [],
+          },
+        },
+        dumpMatch: {
+          dumpPath: 'C:\\Users\\private\\secret_dump\\0100000000ABC000',
+          dumpTitleId: '0100000000ABC000',
+          titleIdMatches: true,
+          dumpMainBuildId: 'A1B2C3D4E5F60718',
+          matchedBuildVersion: '1.2.0',
+          romfsMarkerFound: true,
+        },
+        buildResolution: {
+          version: '1.2.0',
+          buildId: 'A1B2C3D4E5F60718',
+          status: 'verified',
+          matchKind: 'exact',
+          shaderMode: 'base',
+          shaderFiles: [],
+          seedsIndex: null,
+        },
+      },
+      warnings: [],
+      errors: [],
+    };
+
+    const det = extractVerifyDetails(verify);
+    expect(det.signature?.delegatedByRoot).toBe('rootkey01');
+    expect(det.signature?.delegationRole).toBe('official_catalog');
+    expect(det.signature?.certificate?.rootTrusted).toBe(true);
+    expect(det.signature?.certificate?.scopeTitleIds).toEqual(['0100000000ABC000']);
+
+    const md = formatVerifyMarkdown(verify);
+    expect(md).toContain('### Verification: Example Kit v1.2.0 (`.pnk`) — Passed');
+    expect(md).toContain('| Trust Tier | Official (`official`) |');
+    expect(md).toContain('Official Catalog');
+    expect(md).toContain('root: `rootkey01`');
+    expect(md).toContain('baseline 14');
+    expect(md).toContain('temp 43.2C / 47C peak');
+    expect(md).toContain('| `profile` | Play | 2 | ok | `1122334455667788` |');
+    expect(md).not.toContain('secret_dump');
+    expect(md).not.toContain('C:\\Users');
   });
 
   it('diffs, filters, infers recipe kind, and builds live recipe draft previews', () => {

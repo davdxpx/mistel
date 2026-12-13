@@ -4,12 +4,14 @@
   import Field from '../../components/Field.svelte';
   import InspectorSection from '../../components/InspectorSection.svelte';
   import State from '../../components/State.svelte';
+  import type { Fit } from '../../components/FitCell.svelte';
   import { tauriSettings, type KeyRow } from '$lib/settings/api';
   import { openSettings, settingsStore } from '$lib/settings/store.svelte';
   import { signable } from '$lib/settings/model';
   import { inTauri, status } from '$lib/status.svelte';
   import {
     CAPABILITY_WORDS,
+    delegationRoleBadge,
     exportChecks,
     extractExportModules,
     extractVerifyDetails,
@@ -39,7 +41,39 @@
   const diff = $derived(studio.diffReport);
   const verify = $derived(studio.verifyReport);
   const details = $derived(verify ? extractVerifyDetails(verify) : null);
-  const tier = $derived<KitTier>(verify ? kitTierOf(verify.trustTier) : signing ? 'trusted' : 'local');
+  const cert = $derived(studio.exportCertInfo);
+  const certKeyMatches = $derived(!cert || !cert.delegatedKeyId || cert.delegatedKeyId === studio.exportKeyId.trim());
+  const certScopeMatches = $derived(
+    !cert ||
+      cert.scopeTitleIds.length === 0 ||
+      !studio.activeProject?.titleId ||
+      cert.scopeTitleIds.some((t) => t.toLowerCase() === studio.activeProject!.titleId.toLowerCase()),
+  );
+  const certValid = $derived(
+    Boolean(
+      signing &&
+        cert &&
+        cert.present &&
+        !cert.revoked &&
+        cert.dateValid !== false &&
+        cert.errors.length === 0 &&
+        cert.rootTrusted === true &&
+        certKeyMatches &&
+        certScopeMatches,
+    ),
+  );
+  const certTier = $derived<KitTier>(
+    !signing ? 'local' : certValid ? (cert?.role === 'official_catalog' ? 'official' : 'trusted') : 'trusted',
+  );
+  const tier = $derived<KitTier>(
+    signing && certValid
+      ? certTier
+      : report?.verifyReport
+        ? kitTierOf(report.verifyReport.trustTier)
+        : verify
+          ? kitTierOf(verify.trustTier)
+          : certTier,
+  );
   const caps = $derived(report?.verifyReport.capabilities ?? verify?.capabilities ?? {});
   const gates = $derived(groupByGate(caps, tier));
   const name = $derived(studio.activeProject?.name ?? report?.verifyReport.identity.name ?? 'This kit');
@@ -86,6 +120,22 @@
     if (!p) return;
     studio.verifyPath = p;
     await studio.verify();
+  }
+
+  async function attachCert() {
+    const p = await pickFile('Attach delegation certificate (kit.cert)', [
+      { name: 'Delegation Certificate', extensions: ['cert', 'toml', 'json'] },
+    ]);
+    if (!p) return;
+    studio.exportCertPath = p;
+    await studio.inspectExportCert();
+  }
+
+  function badgeFit(tone: string): Fit {
+    if (tone === 'ok') return 'ok';
+    if (tone === 'warn') return 'warn';
+    if (tone === 'bad') return 'bad';
+    return 'off';
   }
 
   function checkIcon(state: string): string {
@@ -149,7 +199,75 @@
             <span style="font-weight:500">{k.name}{k.state === 'handing-over' ? ', handing over' : ''}</span><span class="ks-hash">ed25519 {k.key_id.slice(0, 4)}...{k.key_id.slice(-4)}</span>
           </label>
         {/each}
-        <div class="ks-bn">{signing ? 'Players who trust this key see Trusted Creator; everyone else sees Local, unsigned. Signing asks once per session; Check never opens the key.' : 'An unsigned kit asks players to allow every notice one by one.'}</div>
+        {#if signing}
+          <div class="certbox">
+            <div class="ks-pick">
+              <Field label="Delegation certificate (kit.cert, optional)" mono bind:value={studio.exportCertPath} placeholder="path/to/kit.cert" />
+              <Button class="sm" disabled={studio.exportCertBusy} onclick={attachCert}>Attach kit.cert</Button>
+              {#if studio.exportCertPath.trim()}
+                <Button class="sm" disabled={studio.exportCertBusy} onclick={() => void studio.inspectExportCert()}>
+                  {studio.exportCertBusy ? 'Checking' : 'Validate'}
+                </Button>
+                <Button class="sm" onclick={() => studio.clearExportCert()}>Clear</Button>
+              {/if}
+            </div>
+            {#if studio.exportCertError}
+              <div class="errline">{studio.exportCertError}</div>
+            {:else if cert}
+              {@const rb = delegationRoleBadge(cert.role)}
+              <div class="ks-line">
+                <State fit={certValid ? 'ok' : !certKeyMatches || !certScopeMatches || cert.revoked || cert.dateValid === false || cert.errors.length > 0 ? 'bad' : 'warn'}>
+                  {certValid
+                    ? 'Valid root-delegated cert'
+                    : cert.revoked
+                      ? 'Certificate revoked'
+                      : cert.dateValid === false
+                        ? 'Expired / not yet valid'
+                        : !certKeyMatches
+                          ? 'Key mismatch'
+                          : !certScopeMatches
+                            ? 'Title ID outside scope'
+                            : cert.rootTrusted === false
+                              ? 'Root key not trusted'
+                              : cert.errors.length > 0
+                                ? 'Certificate invalid'
+                                : 'Root trust unverified'}
+                </State>
+                <State fit={badgeFit(rb.tone)}>{rb.label}</State>
+                {#if cert.validFrom || cert.expiresAt}
+                  <span class="meta mono">{cert.validFrom ?? '..'} to {cert.expiresAt ?? '..'}</span>
+                {/if}
+                <span class="meta mono">Scope: {cert.scopeTitleIds.length ? cert.scopeTitleIds.join(', ') : 'All titles'}</span>
+              </div>
+              {#if !certKeyMatches}
+                <div class="warnline">
+                  Certificate delegates key <span class="mono">{cert.delegatedKeyId}</span>, which does not match selected signing key <span class="mono">{studio.exportKeyId}</span>.
+                </div>
+              {/if}
+              {#if !certScopeMatches}
+                <div class="warnline">
+                  Certificate scope ({cert.scopeTitleIds.join(', ')}) does not include this project ({studio.activeProject?.titleId}).
+                </div>
+              {/if}
+              {#if cert.errors.length > 0}
+                {#each cert.errors as err, idx (`exp-cert-err-${idx}`)}
+                  <div class="errline">{err}</div>
+                {/each}
+              {/if}
+            {/if}
+          </div>
+        {/if}
+        <div class="ks-bn">
+          {#if !signing}
+            An unsigned kit asks players to allow every notice one by one.
+          {:else if certValid && tier === 'official'}
+            Valid Official Catalog delegation certificate attached. Players see Official; Check never opens the key.
+          {:else if certValid}
+            Valid root-delegated certificate attached. Players who trust the root key see Trusted Creator; Check never opens the key.
+          {:else}
+            Players who trust this key see Trusted Creator; everyone else sees Local, unsigned. Signing asks once per session; Check never opens the key.
+          {/if}
+        </div>
       </div>
 
       <div class="ks-pick"><Field label="Save the kit to" mono bind:value={studio.exportOutput} /><Button onclick={saveAs}>Save as</Button></div>
@@ -182,7 +300,7 @@
         {/each}
         {#if gates.not_requested.length}<span class="mono meta" style="font-size:12px;margin-top:4px">not_requested: {gates.not_requested.join(', ')}</span>{/if}
       </div>
-      <span class="note">As a player who {tier === 'official' ? 'gets an official kit' : tier === 'trusted' ? 'trusts your key' : 'imports it unsigned'}. Gates as in pnk-java TrustEvaluator.</span>
+      <span class="note">As a player who {tier === 'official' ? 'gets an official kit' : tier === 'trusted' ? (certValid ? 'trusts the root-delegated certificate' : 'trusts your key') : 'imports it unsigned'}. Gates as in pnk-java TrustEvaluator.</span>
     </InspectorSection>
 
     {#if modules.length}
@@ -223,4 +341,7 @@
   .ck.bad { fill: var(--cell-bad); }
   .ck.off { fill: var(--cell-off); }
   .bad { color: var(--bad); }
+  .certbox { padding: 10px 14px; border-bottom: 1px solid var(--rule); display: flex; flex-direction: column; gap: 8px; background: var(--wash); }
+  .errline { padding: 8px 10px; border: 1px solid var(--bad); border-radius: var(--radius); color: var(--bad); font-size: 12px; }
+  .warnline { padding: 8px 10px; border: 1px solid var(--warn); border-radius: var(--radius); color: var(--warn); font-size: 12px; }
 </style>

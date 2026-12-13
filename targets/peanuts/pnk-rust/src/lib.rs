@@ -22,8 +22,9 @@ pub use pnk_patchops::anchors;
 pub use pnk_readers as readers;
 
 pub use container::{
-    canonical_module_digest, canonical_tree_digest, is_valid_entry_path, open_container, sha256_hex, write_container,
-    PnkContainer, MAX_ARCHIVE_BYTES, MAX_ENTRIES, MAX_MANIFEST_BYTES, MAX_UNPACKED_BYTES,
+    build_pnk_zip_with_cert, canonical_module_digest, canonical_tree_digest, is_valid_entry_path, open_container,
+    sha256_hex, write_container, write_container_with_cert, PnkContainer, MAX_ARCHIVE_BYTES, MAX_ENTRIES,
+    MAX_MANIFEST_BYTES, MAX_UNPACKED_BYTES,
 };
 pub use diff::{diff_impact, diff_kits, ChangeKind, KitDiff, ModuleChange, UpdateDiff};
 pub use error::PnkError;
@@ -51,8 +52,9 @@ pub use pnk_readers::{
 };
 pub use resolve::{resolve_build_in, BuildMatchKind, BuildResolution, BuildResolver, ResolvedBuild, ShaderPlan};
 pub use runtime::{
-    is_valid_driver_backend, is_valid_engine_family, is_valid_mem_mode, parse_runtime_config, parse_runtime_toml,
-    serialize_runtime_toml, RuntimeConfig, RuntimeMemory, RuntimeProfile, DRIVER_BACKENDS, ENGINE_FAMILIES, MEM_MODES,
+    compile_profile_bin, is_valid_driver_backend, is_valid_engine_family, is_valid_mem_mode, parse_runtime_config,
+    parse_runtime_toml, serialize_runtime_toml, verify_profile_bin, CompiledProfileHeader, ProfileBinError,
+    RuntimeConfig, RuntimeMemory, RuntimeProfile, DRIVER_BACKENDS, ENGINE_FAMILIES, MEM_MODES,
 };
 pub use trust::{
     evaluate_capabilities, kit_toml_digest, sign_kit_toml, verify_kit_signature, verify_kit_signature_with_cert,

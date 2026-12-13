@@ -95,6 +95,16 @@ pub trait TargetVerifier: Send + Sync {
         dump_dir: Option<&Path>,
         trust: Option<&TrustList>,
     ) -> Result<UniversalVerifyReport>;
+
+    /// Verifies artifact bytes using a full 3-tier [`pnk::TrustPolicy`] (including root keys, revocations, and date).
+    fn verify_bytes_with_policy(
+        &self,
+        bytes: &[u8],
+        dump_dir: Option<&Path>,
+        policy: &pnk::TrustPolicy,
+    ) -> Result<UniversalVerifyReport> {
+        self.verify_bytes(bytes, dump_dir, Some(&policy.trusted))
+    }
 }
 
 /// Built-in verifier for universal `.mncf` (`mncf/1`) cheat files.
@@ -311,13 +321,7 @@ impl TargetRegistry {
         exporter.export(project_dir, output_path, dry_run)
     }
 
-    /// Inspects an artifact file on disk, selects the matching verifier, and verifies it.
-    pub fn verify_artifact(
-        &self,
-        path: &Path,
-        dump_dir: Option<&Path>,
-        trust: Option<&TrustList>,
-    ) -> Result<UniversalVerifyReport> {
+    fn read_checked_artifact(path: &Path) -> Result<Vec<u8>> {
         let meta = std::fs::metadata(path).map_err(|e| crate::error::io_error(path, &e))?;
         if meta.len() > MAX_ARCHIVE_BYTES as u64 {
             return Err(Error::Value(format!(
@@ -326,8 +330,67 @@ impl TargetRegistry {
                 MAX_ARCHIVE_BYTES
             )));
         }
-        let bytes = read(path)?;
+        read(path)
+    }
+
+    fn select_verifier(&self, path_hint: &Path, bytes: &[u8]) -> Result<&dyn TargetVerifier> {
+        // Inspect ZIP entry layout first so renamed archives still route by manifest entry.
+        if bytes.starts_with(b"PK\x03\x04") {
+            if let Ok(arch) = Archive::open(bytes) {
+                if let Some(first) = arch.entries.first() {
+                    if first.name == "kit.toml" {
+                        if let Some(v) = self.verifiers.iter().find(|v| v.info().id == "peanuts") {
+                            return Ok(v.as_ref());
+                        }
+                    } else if first.name == "mod.toml" {
+                        if let Some(v) = self.verifiers.iter().find(|v| v.info().id == "mnmf") {
+                            return Ok(v.as_ref());
+                        }
+                    }
+                }
+                if arch.entries.iter().any(|e| e.name == "kit.toml") {
+                    if let Some(v) = self.verifiers.iter().find(|v| v.info().id == "peanuts") {
+                        return Ok(v.as_ref());
+                    }
+                }
+                if arch.entries.iter().any(|e| e.name == "mod.toml") {
+                    if let Some(v) = self.verifiers.iter().find(|v| v.info().id == "mnmf") {
+                        return Ok(v.as_ref());
+                    }
+                }
+            }
+        }
+
+        if let Some(verifier) = self.verifiers.iter().find(|v| v.can_verify_bytes(path_hint, bytes)) {
+            return Ok(verifier.as_ref());
+        }
+
+        Err(Error::Value(format!(
+            "unrecognized Mistel artifact format for {} (expected .pnk, .mnmf, or .mncf)",
+            path_hint.display()
+        )))
+    }
+
+    /// Inspects an artifact file on disk, selects the matching verifier, and verifies it.
+    pub fn verify_artifact(
+        &self,
+        path: &Path,
+        dump_dir: Option<&Path>,
+        trust: Option<&TrustList>,
+    ) -> Result<UniversalVerifyReport> {
+        let bytes = Self::read_checked_artifact(path)?;
         self.verify_artifact_bytes(path, &bytes, dump_dir, trust)
+    }
+
+    /// Inspects an artifact file on disk and verifies it using a full [`pnk::TrustPolicy`].
+    pub fn verify_artifact_with_policy(
+        &self,
+        path: &Path,
+        dump_dir: Option<&Path>,
+        policy: &pnk::TrustPolicy,
+    ) -> Result<UniversalVerifyReport> {
+        let bytes = Self::read_checked_artifact(path)?;
+        self.verify_artifact_bytes_with_policy(path, &bytes, dump_dir, policy)
     }
 
     /// Inspects artifact bytes in memory, selects the matching verifier, and verifies them.
@@ -338,41 +401,18 @@ impl TargetRegistry {
         dump_dir: Option<&Path>,
         trust: Option<&TrustList>,
     ) -> Result<UniversalVerifyReport> {
-        // Inspect ZIP entry layout first so renamed archives still route by manifest entry.
-        if bytes.starts_with(b"PK\x03\x04") {
-            if let Ok(arch) = Archive::open(bytes) {
-                if let Some(first) = arch.entries.first() {
-                    if first.name == "kit.toml" {
-                        if let Some(v) = self.verifiers.iter().find(|v| v.info().id == "peanuts") {
-                            return v.verify_bytes(bytes, dump_dir, trust);
-                        }
-                    } else if first.name == "mod.toml" {
-                        if let Some(v) = self.verifiers.iter().find(|v| v.info().id == "mnmf") {
-                            return v.verify_bytes(bytes, dump_dir, trust);
-                        }
-                    }
-                }
-                if arch.entries.iter().any(|e| e.name == "kit.toml") {
-                    if let Some(v) = self.verifiers.iter().find(|v| v.info().id == "peanuts") {
-                        return v.verify_bytes(bytes, dump_dir, trust);
-                    }
-                }
-                if arch.entries.iter().any(|e| e.name == "mod.toml") {
-                    if let Some(v) = self.verifiers.iter().find(|v| v.info().id == "mnmf") {
-                        return v.verify_bytes(bytes, dump_dir, trust);
-                    }
-                }
-            }
-        }
+        self.select_verifier(path_hint, bytes)?.verify_bytes(bytes, dump_dir, trust)
+    }
 
-        if let Some(verifier) = self.verifiers.iter().find(|v| v.can_verify_bytes(path_hint, bytes)) {
-            return verifier.verify_bytes(bytes, dump_dir, trust);
-        }
-
-        Err(Error::Value(format!(
-            "unrecognized Mistel artifact format for {} (expected .pnk, .mnmf, or .mncf)",
-            path_hint.display()
-        )))
+    /// Inspects artifact bytes in memory and verifies them using a full [`pnk::TrustPolicy`].
+    pub fn verify_artifact_bytes_with_policy(
+        &self,
+        path_hint: &Path,
+        bytes: &[u8],
+        dump_dir: Option<&Path>,
+        policy: &pnk::TrustPolicy,
+    ) -> Result<UniversalVerifyReport> {
+        self.select_verifier(path_hint, bytes)?.verify_bytes_with_policy(bytes, dump_dir, policy)
     }
 }
 
@@ -383,6 +423,24 @@ pub fn verify_artifact(
     trust: Option<&TrustList>,
 ) -> Result<UniversalVerifyReport> {
     TargetRegistry::with_defaults().verify_artifact(path, dump_dir, trust)
+}
+
+/// Verifies an artifact (`.pnk`, `.mnmf`, or `.mncf`) using the default [`TargetRegistry`] and a [`pnk::TrustPolicy`].
+pub fn verify_artifact_with_policy(
+    path: &Path,
+    dump_dir: Option<&Path>,
+    policy: &pnk::TrustPolicy,
+) -> Result<UniversalVerifyReport> {
+    TargetRegistry::with_defaults().verify_artifact_with_policy(path, dump_dir, policy)
+}
+
+/// Verifies an artifact (`.pnk`, `.mnmf`, or `.mncf`) using [`crate::kit_verify::VerifyOptions`].
+pub fn verify_artifact_with_options(
+    path: &Path,
+    opts: &crate::kit_verify::VerifyOptions<'_>,
+) -> Result<UniversalVerifyReport> {
+    let policy = crate::kit_verify::build_trust_policy(opts);
+    verify_artifact_with_policy(path, opts.dump_dir, &policy)
 }
 
 #[cfg(test)]

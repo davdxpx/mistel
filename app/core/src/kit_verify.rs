@@ -5,7 +5,7 @@
 //! multi-version build resolution, and granular update impact calculation to the GPL-3.0-only
 //! `pnk-crates` (`pnk`) crate, while adding Mistel's zero-game-data guardrail and local dump comparison.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use mncf::base64;
@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dump::inspect_dump;
 use crate::error::{io_error, read, Error, Result};
+use crate::kit_cert::{inspect_kit_cert_bytes, CertificateInfo};
 use crate::trust::{parse_keys, read_key_file};
 
 /// Maximum compressed `.pnk` archive size (64 MiB).
@@ -125,6 +126,22 @@ pub struct SignatureCheck {
     pub status: String,
     pub signers: Vec<String>,
     pub key_ids: Vec<String>,
+    #[serde(default)]
+    pub delegated_by_root: Option<String>,
+    #[serde(default)]
+    pub delegation_role: Option<String>,
+    #[serde(default)]
+    pub certificate: Option<CertificateInfo>,
+}
+
+/// Optional inputs controlling `.pnk` verification (dump match, creator trust list, root keys, revocations, date).
+#[derive(Debug, Clone, Default)]
+pub struct VerifyOptions<'a> {
+    pub dump_dir: Option<&'a Path>,
+    pub trust: Option<&'a TrustList>,
+    pub root_keys: Option<&'a HashMap<String, [u8; 32]>>,
+    pub revoked_ids: Option<&'a HashSet<String>>,
+    pub at_date: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -447,10 +464,31 @@ fn read_checked_pnk_file(path: &Path) -> Result<Vec<u8>> {
     read(path)
 }
 
+/// Builds a [`TrustPolicy`] from [`VerifyOptions`].
+pub fn build_trust_policy(opts: &VerifyOptions<'_>) -> TrustPolicy {
+    let mut policy = TrustPolicy::new(TrustList::new(), opts.trust.cloned().unwrap_or_default());
+    if let Some(rk) = opts.root_keys {
+        policy.root_keys = rk.clone();
+    }
+    if let Some(rev) = opts.revoked_ids {
+        policy.revoked_key_ids = rev.clone();
+    }
+    if let Some(date) = opts.at_date.map(str::trim).filter(|s| !s.is_empty()) {
+        policy.now_utc_date = Some(date.to_string());
+    }
+    policy
+}
+
 /// Verifies a `.pnk` file on disk using an optional creator [`TrustList`] and optional local dump folder.
 pub fn verify_kit_file(path: &Path, dump_dir: Option<&Path>, trust: Option<&TrustList>) -> Result<KitVerifyReport> {
     let policy = TrustPolicy::new(TrustList::new(), trust.cloned().unwrap_or_default());
     verify_kit_file_with_policy(path, dump_dir, &policy)
+}
+
+/// Verifies a `.pnk` file on disk using [`VerifyOptions`] (including delegation roots, revocations, and date).
+pub fn verify_kit_file_with_options(path: &Path, opts: &VerifyOptions<'_>) -> Result<KitVerifyReport> {
+    let policy = build_trust_policy(opts);
+    verify_kit_file_with_policy(path, opts.dump_dir, &policy)
 }
 
 /// Verifies a `.pnk` file on disk using a full 3-tier [`TrustPolicy`] and optional local dump folder.
@@ -467,6 +505,12 @@ pub fn verify_kit_file_with_policy(
 pub fn verify_kit_bytes(data: &[u8], dump_dir: Option<&Path>, trust: Option<&TrustList>) -> Result<KitVerifyReport> {
     let policy = TrustPolicy::new(TrustList::new(), trust.cloned().unwrap_or_default());
     verify_kit_bytes_with_policy(data, dump_dir, &policy)
+}
+
+/// Verifies `.pnk` bytes in memory using [`VerifyOptions`] (including delegation roots, revocations, and date).
+pub fn verify_kit_bytes_with_options(data: &[u8], opts: &VerifyOptions<'_>) -> Result<KitVerifyReport> {
+    let policy = build_trust_policy(opts);
+    verify_kit_bytes_with_policy(data, opts.dump_dir, &policy)
 }
 
 /// Verifies `.pnk` bytes in memory using a full 3-tier [`TrustPolicy`] and optional local dump folder.
@@ -570,6 +614,16 @@ pub fn verify_kit_bytes_with_policy(
         .collect();
 
     // 3-tier trust, `kit.cert`, and `kit.sig` verification through `pnk::verify_kit_signature_with_cert`.
+    if let Some(cert_bytes) = container.kit_cert() {
+        let mut effective_revoked = policy.revoked_key_ids.clone();
+        effective_revoked.extend(policy.official.revoked.iter().cloned());
+        effective_revoked.extend(policy.trusted.revoked.iter().cloned());
+        let root_keys_opt = (!policy.root_keys.is_empty()).then_some(&policy.root_keys);
+        let revoked_opt = (!effective_revoked.is_empty()).then_some(&effective_revoked);
+        report.signature.certificate =
+            Some(inspect_kit_cert_bytes(cert_bytes, root_keys_opt, revoked_opt, policy.now_utc_date.as_deref()));
+    }
+
     let tier = match verify_kit_signature_with_cert(
         container.kit_toml(),
         container.kit_sig(),
@@ -583,6 +637,8 @@ pub fn verify_kit_bytes_with_policy(
             report.signature.status = ver.signature.result;
             report.signature.signers = ver.signature.signers;
             report.signature.key_ids = ver.signature.key_ids;
+            report.signature.delegated_by_root = ver.delegated_by_root;
+            report.signature.delegation_role = ver.delegation_role;
             ver.tier
         }
         Err(e) => {
@@ -1138,5 +1194,90 @@ render_passes_avg = 14.0
         assert_eq!(report.compat.ram_peak_mb, Some(1820.0));
         assert_eq!(report.compat.ram_drift_mb_per_min, Some(0.05));
         assert_eq!(report.compat.render_passes_avg, Some(14.0));
+    }
+
+    #[test]
+    fn verifies_delegated_kit_cert_with_root_keys_dates_scope_and_revocation() {
+        let root_seed = [0x15u8; 32];
+        let root_vk = public_key(&root_seed);
+        let root_kid = mncf::signature::key_id(&root_vk);
+
+        let sub_seed = [0x25u8; 32];
+        let sub_vk = public_key(&sub_seed);
+        let sub_kid = mncf::signature::key_id(&sub_vk);
+
+        let cert_bytes = crate::kit_cert::issue_kit_cert(
+            &root_seed,
+            sub_vk,
+            crate::kit_cert::DelegationRole::OfficialCatalog,
+            vec!["0100000000ABC000".to_string()],
+            Some("2026-01-01"),
+            Some("2026-12-31"),
+        )
+        .unwrap();
+
+        let profile_game = b"title\t0100000000ABC000\nengine\tue4\n";
+        let profile_sha = compute_module_sha256([("profile/game.tsv", profile_game.as_slice())]);
+        let kit_toml = format!(
+            "format = \"pnk/1\"\nid = \"peanuts/0100000000abc000\"\ntitle_id = \"0100000000ABC000\"\n\
+             name = \"Delegated Kit\"\nversion = \"1.0.0\"\n[abi]\ncore_api = 2\nmin_app = \"0.3.0\"\n\
+             profile_schema = 7\nshader_chain = 1\n[game]\nprogram_id = \"0100000000ABC000\"\nengine = \"ue4\"\n\
+             [capabilities]\ntyped_patches = true\n[modules]\nprofile = {{ sha256 = \"{profile_sha}\", impact = \"code\" }}\n"
+        );
+        let sig_bytes = sign_kit_toml(&sub_seed, kit_toml.as_bytes());
+        let pnk_bytes = pnk::build_pnk_zip_with_cert(
+            kit_toml.as_bytes(),
+            Some(&sig_bytes),
+            Some(&cert_bytes),
+            &[("profile/game.tsv", profile_game.as_slice(), false)],
+        )
+        .unwrap();
+
+        // Trusted root key at valid date promotes to Official tier.
+        let root_map = std::collections::HashMap::from([(root_kid.clone(), root_vk)]);
+        let ok_rep = verify_kit_bytes_with_options(
+            &pnk_bytes,
+            &VerifyOptions { root_keys: Some(&root_map), at_date: Some("2026-06-15"), ..VerifyOptions::default() },
+        )
+        .unwrap();
+        assert!(ok_rep.ok, "errors: {:?}", ok_rep.errors);
+        assert_eq!(ok_rep.trust_tier, "official");
+        assert_eq!(ok_rep.signature.status, "verified");
+        assert_eq!(ok_rep.signature.delegated_by_root.as_deref(), Some(root_kid.as_str()));
+        assert_eq!(ok_rep.signature.delegation_role.as_deref(), Some("official_catalog"));
+        let cert_rep = ok_rep.signature.certificate.as_ref().unwrap();
+        assert_eq!(cert_rep.root_trusted, Some(true));
+        assert_eq!(cert_rep.date_valid, Some(true));
+        assert_eq!(cert_rep.delegated_key_id.as_deref(), Some(sub_kid.as_str()));
+
+        // Without root key -> stays local_unsigned with certificate metadata populated.
+        let unverified = verify_kit_bytes(&pnk_bytes, None, None).unwrap();
+        assert!(unverified.ok);
+        assert_eq!(unverified.trust_tier, "local_unsigned");
+        assert_eq!(unverified.signature.certificate.as_ref().unwrap().root_trusted, None);
+
+        // Expired date fails verification.
+        let expired = verify_kit_bytes_with_options(
+            &pnk_bytes,
+            &VerifyOptions { root_keys: Some(&root_map), at_date: Some("2027-01-01"), ..VerifyOptions::default() },
+        )
+        .unwrap();
+        assert!(!expired.ok);
+        assert_eq!(expired.signature.status, "invalid");
+
+        // Revoked delegated key fails with status = "revoked".
+        let revoked = HashSet::from([sub_kid]);
+        let rev_rep = verify_kit_bytes_with_options(
+            &pnk_bytes,
+            &VerifyOptions {
+                root_keys: Some(&root_map),
+                revoked_ids: Some(&revoked),
+                at_date: Some("2026-06-15"),
+                ..VerifyOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!rev_rep.ok);
+        assert_eq!(rev_rep.signature.status, "revoked");
     }
 }

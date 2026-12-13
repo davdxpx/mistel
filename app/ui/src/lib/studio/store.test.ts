@@ -66,7 +66,7 @@ function makeBackend(over: Partial<StudioBackend> = {}): StudioBackend {
       },
       details: {},
     })),
-    exportSignedProject: vi.fn(async (target, projectDir, outputPath, _keyId, dryRun) => ({
+    exportSignedProject: vi.fn(async (target, projectDir, outputPath, _keyId, dryRun, certPath) => ({
       ok: true,
       targetId: target,
       extension: 'pnk',
@@ -93,13 +93,44 @@ function makeBackend(over: Partial<StudioBackend> = {}): StudioBackend {
           source: null,
           summary: null,
         },
-        trustTier: 'trusted_creator',
+        trustTier: certPath ? 'official' : 'trusted_creator',
         capabilities: {},
         details: {},
         warnings: [],
         errors: [],
       },
       details: {},
+    })),
+    inspectCert: vi.fn(async () => ({
+      present: true,
+      format: 'pnk-cert/1',
+      delegatedKeyId: 'key-1',
+      delegatedPubkeyHex: 'abcd',
+      role: 'official_catalog',
+      scopeTitleIds: ['0100000000ABC000'],
+      validFrom: '2026-01-01',
+      expiresAt: '2027-01-01',
+      signedByRootKeyId: 'root-1',
+      rootTrusted: true,
+      revoked: false,
+      dateValid: true,
+      validAtDate: '2026-12-13',
+      errors: [],
+    })),
+    compileProfile: vi.fn(async (projectDir, outputPath) => ({
+      ok: true,
+      runtimePath: `${projectDir}/profile/runtime.toml`,
+      outputPath: outputPath ?? null,
+      written: Boolean(outputPath),
+      byteLen: 128,
+      sha256: 'f'.repeat(64),
+      magic: 'PNPF',
+      formatVersion: 1,
+      engineFamily: 'ue4',
+      memMode: 'standard',
+      spinBudgetUs: 500,
+      driverOverrideCount: 1,
+      legacyEnvCount: 0,
     })),
     openProject: vi.fn(async (projectDir) => {
       const sep = projectDir.includes('\\') && !projectDir.includes('/') ? '\\' : '/';
@@ -701,7 +732,14 @@ describe('StudioStore', () => {
     s.verifyPath = 'mods/sample.mnmf';
     const rep = await s.verify();
     expect(rep?.artifactKind).toBe('mnmf');
-    expect(api.verify).toHaveBeenCalledWith('mods/sample.mnmf', null, null);
+    expect(api.verify).toHaveBeenCalledWith('mods/sample.mnmf', null, null, null, null, null);
+
+    s.verifyPath = 'kits/sample.pnk';
+    s.verifyRootKey = 'root.pub';
+    s.verifyRevoked = 'revoked.toml';
+    s.verifyDate = '2026-12-13';
+    await s.verify();
+    expect(api.verify).toHaveBeenLastCalledWith('kits/sample.pnk', null, null, 'root.pub', 'revoked.toml', '2026-12-13');
 
     const bad = new StudioStore(makeBackend({ verify: vi.fn(async () => { throw { message: 'bad archive' }; }) }));
     bad.verifyPath = 'broken.pnk';
@@ -993,13 +1031,13 @@ describe('Kit Studio next steps', () => {
     s.exportKeyId = 'key-1';
     await s.exportKit(true);
     expect(s.pendingConfirm).toBeNull();
-    expect(api.exportSignedProject).toHaveBeenCalledWith('peanuts', 'proj', 'out.pnk', 'key-1', true);
+    expect(api.exportSignedProject).toHaveBeenCalledWith('peanuts', 'proj', 'out.pnk', 'key-1', true, null);
 
     await s.exportKit(false);
     expect(s.pendingConfirm).toBe('sign');
     expect(api.exportSignedProject).toHaveBeenCalledTimes(1);
     await s.answerConfirm(true);
-    expect(api.exportSignedProject).toHaveBeenLastCalledWith('peanuts', 'proj', 'out.pnk', 'key-1', false);
+    expect(api.exportSignedProject).toHaveBeenLastCalledWith('peanuts', 'proj', 'out.pnk', 'key-1', false, null);
     await s.exportKit(false);
     expect(s.pendingConfirm).toBeNull();
     expect(api.exportSignedProject).toHaveBeenCalledTimes(3);
@@ -1142,5 +1180,56 @@ describe('Kit Studio next steps', () => {
       versionLabel: '1.0.4',
       dryRun: false,
     });
+  });
+
+  it('inspects export certificates, passes certPath to signed export, compiles profile.bin preview, and clears stale state on project switch', async () => {
+    const api = makeBackend();
+    const s = new StudioStore(api);
+
+    // Requires project for compileProfilePreview
+    expect(await s.compileProfilePreview()).toBeNull();
+    expect(s.profileCompileError).toContain('kit project');
+
+    await s.openProject('proj-a');
+    const compiled = await s.compileProfilePreview();
+    expect(compiled?.ok).toBe(true);
+    expect(compiled?.byteLen).toBe(128);
+    expect(api.compileProfile).toHaveBeenCalledWith('proj-a', null);
+
+    // Empty cert path yields validation error
+    expect(await s.inspectExportCert()).toBeNull();
+    expect(s.exportCertError).toContain('kit.cert');
+
+    s.exportCertPath = 'certs/kit.cert';
+    const cert = await s.inspectExportCert();
+    expect(cert?.role).toBe('official_catalog');
+    expect(api.inspectCert).toHaveBeenCalledWith('certs/kit.cert', null, null, null);
+
+    s.exportTarget = 'peanuts';
+    s.exportKeyId = 'key-1';
+    s.exportOutput = 'dist/official.pnk';
+    const signed = await s.exportSignedProject(true);
+    expect(signed?.verifyReport.trustTier).toBe('official');
+    expect(api.exportSignedProject).toHaveBeenLastCalledWith(
+      'peanuts',
+      'proj-a',
+      'dist/official.pnk',
+      'key-1',
+      true,
+      'certs/kit.cert',
+    );
+
+    // Switching projects clears stale compile preview and cert state
+    await s.openProject('proj-b');
+    expect(s.profileCompileReport).toBeNull();
+    expect(s.exportCertInfo).toBeNull();
+    expect(s.exportCertPath).toBe('');
+
+    s.exportCertPath = 'certs/other.cert';
+    await s.inspectExportCert();
+    s.clearExportCert();
+    expect(s.exportCertPath).toBe('');
+    expect(s.exportCertInfo).toBeNull();
+    expect(s.exportCertError).toBeNull();
   });
 });

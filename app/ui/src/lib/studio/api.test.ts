@@ -19,8 +19,13 @@ describe('tauriStudio IPC bindings', () => {
   it('invokes all studio backend commands with camelCase keys', async () => {
     await tauriStudio.targets();
     await tauriStudio.verify('a.mnmf', 'dump', 'trusted.toml');
+    await tauriStudio.verify('a.pnk', null, null, 'root.pub', 'revoked.toml', '2026-12-13');
     await tauriStudio.exportProject('mnmf', 'proj', 'out.mnmf', true);
     await tauriStudio.exportSignedProject('peanuts', 'proj', 'out.pnk', 'key123', true);
+    await tauriStudio.exportSignedProject('peanuts', 'proj', 'out.pnk', 'key123', false, 'kit.cert');
+    await tauriStudio.inspectCert('kit.cert', 'root.pub', 'revoked.toml', '2026-12-13');
+    await tauriStudio.compileProfile('proj', 'out/profile.bin');
+    await tauriStudio.compileProfile('proj');
     await tauriStudio.openProject('proj');
     await tauriStudio.diff('old.pnk', 'new.pnk');
     await tauriStudio.contentList('Common.szs', 'Common.msbt');
@@ -53,14 +58,63 @@ describe('tauriStudio IPC bindings', () => {
 
     expect(invoked).toEqual([
       { cmd: 'studio_targets', args: {} },
-      { cmd: 'studio_verify', args: { path: 'a.mnmf', dump: 'dump', trust: 'trusted.toml' } },
+      {
+        cmd: 'studio_verify',
+        args: { path: 'a.mnmf', dump: 'dump', trust: 'trusted.toml', rootKey: null, revoked: null, atDate: null },
+      },
+      {
+        cmd: 'studio_verify',
+        args: {
+          path: 'a.pnk',
+          dump: null,
+          trust: null,
+          rootKey: 'root.pub',
+          revoked: 'revoked.toml',
+          atDate: '2026-12-13',
+        },
+      },
       {
         cmd: 'studio_export',
         args: { target: 'mnmf', projectDir: 'proj', outputPath: 'out.mnmf', dryRun: true },
       },
       {
         cmd: 'studio_export_signed',
-        args: { target: 'peanuts', projectDir: 'proj', outputPath: 'out.pnk', keyId: 'key123', dryRun: true },
+        args: {
+          target: 'peanuts',
+          projectDir: 'proj',
+          outputPath: 'out.pnk',
+          keyId: 'key123',
+          certPath: null,
+          dryRun: true,
+        },
+      },
+      {
+        cmd: 'studio_export_signed',
+        args: {
+          target: 'peanuts',
+          projectDir: 'proj',
+          outputPath: 'out.pnk',
+          keyId: 'key123',
+          certPath: 'kit.cert',
+          dryRun: false,
+        },
+      },
+      {
+        cmd: 'studio_inspect_cert',
+        args: {
+          certPath: 'kit.cert',
+          rootKey: 'root.pub',
+          revoked: 'revoked.toml',
+          atDate: '2026-12-13',
+        },
+      },
+      {
+        cmd: 'studio_compile_profile',
+        args: { projectDir: 'proj', outputPath: 'out/profile.bin' },
+      },
+      {
+        cmd: 'studio_compile_profile',
+        args: { projectDir: 'proj', outputPath: null },
       },
       { cmd: 'studio_project_open', args: { projectDir: 'proj' } },
       { cmd: 'studio_diff', args: { oldPath: 'old.pnk', newPath: 'new.pnk' } },

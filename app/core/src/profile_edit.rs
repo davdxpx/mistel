@@ -7,10 +7,10 @@ use std::path::Path;
 use mncf::module::{module_from_bytes, CodeModule};
 use mncf::write::{key as toml_key, string as toml_string};
 use pnk::patches::{parse_patches, PatchSite, TypedPatchOp};
-use pnk::{parse_runtime_config, RuntimeConfig};
+use pnk::{compile_profile_bin, parse_runtime_config, parse_runtime_toml, verify_profile_bin, RuntimeConfig};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{read, write_atomic, Error, Result};
+use crate::error::{io_error, read, write_atomic, Error, Result};
 use crate::project::{
     load_project, parse_legacy_kit_project_bytes, parse_mistel_project_bytes, EngineHoldSpec, ProjectSourceFormat,
 };
@@ -98,6 +98,25 @@ pub struct PatchesCheckReport {
     pub failed_count: usize,
     pub items: Vec<PatchCheckItem>,
     pub raw_toml: String,
+}
+
+/// Result of compiling and verifying `profile/runtime.toml` into a binary `profile.bin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompileProfileReport {
+    pub ok: bool,
+    pub runtime_path: String,
+    pub output_path: Option<String>,
+    pub written: bool,
+    pub byte_len: usize,
+    pub sha256: String,
+    pub magic: String,
+    pub format_version: u32,
+    pub engine_family: String,
+    pub mem_mode: String,
+    pub spin_budget_us: u32,
+    pub driver_override_count: usize,
+    pub legacy_env_count: usize,
 }
 
 fn default_engine_family(game_engine: &str) -> String {
@@ -241,7 +260,14 @@ pub fn format_runtime_toml(doc: &RuntimeConfigDoc) -> Result<String> {
             push_kv_table(&mut out, &format!("[driver_overrides.{}]", toml_key(trimmed)), map);
         }
     }
-    push_kv_table(&mut out, "[legacy_env]", &doc.legacy_env);
+    let legacy_items: Vec<(&String, &String)> =
+        doc.legacy_env.iter().filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty()).collect();
+    if !legacy_items.is_empty() {
+        out.push_str("\n[legacy_env]\n");
+        for (k, v) in legacy_items {
+            out.push_str(&format!("{} = {}\n", toml_key(k.trim()), toml_string(v.trim())));
+        }
+    }
 
     parse_runtime_config(out.as_bytes()).map_err(|e| Error::Value(e.to_string()))?;
     Ok(out)
@@ -733,6 +759,54 @@ pub fn save_patches_toml(project_dir: &Path, toml_text: &str, dump_dir: Option<&
     load_and_check_patches(project_dir, dump_dir)
 }
 
+/// Compiles `profile/runtime.toml` (`pnk-runtime/1`) into a CRC-verified `profile.bin` blob and optionally
+/// writes it atomically to `output_path`.
+pub fn compile_runtime_profile(project_dir: &Path, output_path: Option<&Path>) -> Result<CompileProfileReport> {
+    let project = load_project(project_dir)?;
+    let rt_path = project_dir.join("profile").join("runtime.toml");
+    let bytes = read(&rt_path)?;
+    let config = parse_runtime_config(&bytes)?;
+    let mut profile = parse_runtime_toml(&bytes)?;
+    if profile.metadata.title_id.is_empty() {
+        profile.metadata.title_id = project.title_id;
+    }
+    if profile.metadata.name.is_empty() {
+        profile.metadata.name = project.name;
+    }
+    let engine_baseline = project.peanuts.as_ref().and_then(|p| p.engine_baseline).unwrap_or(0);
+    let bin = compile_profile_bin(&profile, engine_baseline);
+    let hdr = verify_profile_bin(&bin).map_err(|e| Error::Value(e.to_string()))?;
+
+    let mut written = false;
+    if let Some(out) = output_path {
+        if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| io_error(parent, &e))?;
+        }
+        write_atomic(out, &bin)?;
+        written = true;
+    }
+
+    let magic = format!("{}\\x{:02X}", String::from_utf8_lossy(&bin[..7]), bin[7]);
+    let mem_mode = config.memory.mem_mode.unwrap_or_else(|| "standard".to_string());
+    let spin_budget_us = config.spin_budget_us.unwrap_or_else(|| u32::from(profile.policies.host.spin_budget_us));
+
+    Ok(CompileProfileReport {
+        ok: true,
+        runtime_path: rt_path.display().to_string(),
+        output_path: output_path.map(|p| p.display().to_string()),
+        written,
+        byte_len: bin.len(),
+        sha256: mncf::signature::sha256_hex(&bin),
+        magic,
+        format_version: hdr.version,
+        engine_family: config.engine_family,
+        mem_mode,
+        spin_budget_us,
+        driver_override_count: config.driver_overrides.len(),
+        legacy_env_count: config.legacy_env.len(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -875,6 +949,71 @@ expect = "00 00 00 00"
         let before = std::fs::read_to_string(proj.join("profile").join("patches.toml")).unwrap();
         assert!(save_patches_toml(&proj, "not valid toml [\n", Some(&dump)).is_err());
         assert_eq!(std::fs::read_to_string(proj.join("profile").join("patches.toml")).unwrap(), before);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn compile_runtime_profile_previews_and_writes_verified_profile_bin() {
+        let root = temp_dir("compile-profile");
+        let dump = root.join("dump").join("0100000000ABC000");
+        std::fs::create_dir_all(dump.join("exefs")).unwrap();
+        std::fs::create_dir_all(dump.join("romfs")).unwrap();
+        std::fs::write(dump.join("exefs").join("main"), synthetic_nso_with_code(&[0; 0x40])).unwrap();
+
+        let proj = root.join("proj");
+        init_from_dump(&dump, &proj, &ProjectInitOptions::default()).unwrap();
+
+        let mut turnip = BTreeMap::new();
+        turnip.insert("pso_prewarm".to_string(), "true".to_string());
+        let mut driver_overrides = BTreeMap::new();
+        driver_overrides.insert("turnip".to_string(), turnip);
+        let mut legacy_env = BTreeMap::new();
+        legacy_env.insert("DM_OLD_FLAG".to_string(), "1".to_string());
+
+        let doc = RuntimeConfigDoc {
+            present: true,
+            engine_family: "ue4".to_string(),
+            engine_preset: Some("ue4_lean_v1".to_string()),
+            mem_mode: Some("large_pool".to_string()),
+            app_pool_bytes: Some(2_147_483_648),
+            heap_size_bytes: None,
+            stack_size_kb: Some(256),
+            spin_budget_us: Some(45),
+            policies_gpu: BTreeMap::new(),
+            policies_nvn: BTreeMap::new(),
+            policies_host: BTreeMap::new(),
+            policies_power: BTreeMap::new(),
+            driver_overrides,
+            legacy_env,
+            engine_baseline: Some(14),
+            engine_holds: Vec::new(),
+        };
+        save_runtime_profile(&proj, &doc).unwrap();
+
+        let preview = compile_runtime_profile(&proj, None).unwrap();
+        assert!(preview.ok);
+        assert!(!preview.written);
+        assert!(preview.output_path.is_none());
+        assert_eq!(preview.magic, "PNKPROF\\x01");
+        assert_eq!(preview.format_version, 1);
+        assert_eq!(preview.engine_family, "ue4");
+        assert_eq!(preview.mem_mode, "large_pool");
+        assert_eq!(preview.spin_budget_us, 45);
+        assert_eq!(preview.driver_override_count, 1);
+        assert_eq!(preview.legacy_env_count, 1);
+        assert!(preview.byte_len >= 94);
+
+        let bin_out = root.join("out").join("profile.bin");
+        let written = compile_runtime_profile(&proj, Some(&bin_out)).unwrap();
+        assert!(written.ok && written.written);
+        assert_eq!(written.sha256, preview.sha256);
+        let raw_bin = std::fs::read(&bin_out).unwrap();
+        let hdr = verify_profile_bin(&raw_bin).unwrap();
+        assert_eq!(hdr.version, 1);
+        assert_eq!(hdr.engine_baseline, 14);
+        assert_eq!(hdr.title_id, "0100000000ABC000");
+        assert_eq!(hdr.engine_preset, "ue4_lean_v1");
 
         std::fs::remove_dir_all(&root).unwrap();
     }

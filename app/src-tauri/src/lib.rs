@@ -836,6 +836,8 @@ pub fn run() {
             port::port_write,
             studio::studio_targets,
             studio::studio_verify,
+            studio::studio_inspect_cert,
+            studio::studio_compile_profile,
             studio::studio_export,
             studio::studio_export_signed,
             studio::studio_project_open,

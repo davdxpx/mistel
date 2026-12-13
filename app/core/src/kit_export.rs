@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::content_patch::recipe_layers;
 use crate::error::{io_error, write_atomic, Error, Result};
+use crate::kit_cert::inspect_kit_cert_bytes;
 use crate::kit_verify::{verify_kit_bytes, KitVerifyReport};
 use crate::project::{ensure_output_outside_project, validate_project_tree, write_deterministic_zip};
 use crate::text::lines;
@@ -289,19 +290,24 @@ fn emit_canonical_kit_toml(
 /// Writes a deterministic `.pnk` ZIP archive:
 /// - `kit.toml` first, stored uncompressed (`method 0`) at offset 0
 /// - `kit.sig` second when signed, stored uncompressed (`method 0`)
+/// - `kit.cert` third when delegated cert is attached, stored uncompressed (`method 0`)
 /// - `compat.toml` next when present, stored uncompressed (`method 0`)
 /// - remaining entries in deterministic lexicographical order, using Deflate (`method 8`) when it
 ///   shrinks the entry and Store (`method 0`) otherwise.
 fn write_pnk_zip(
     kit_toml: &[u8],
     kit_sig: Option<&[u8]>,
+    kit_cert: Option<&[u8]>,
     compat_toml: Option<&[u8]>,
     module_files: &[(&str, &[u8])],
 ) -> Result<Vec<u8>> {
-    let mut ordered: Vec<(&str, &[u8], bool)> = Vec::with_capacity(module_files.len() + 3);
+    let mut ordered: Vec<(&str, &[u8], bool)> = Vec::with_capacity(module_files.len() + 4);
     ordered.push(("kit.toml", kit_toml, false));
     if let Some(sig) = kit_sig {
         ordered.push(("kit.sig", sig, false));
+    }
+    if let Some(cert) = kit_cert {
+        ordered.push(("kit.cert", cert, false));
     }
     if let Some(compat) = compat_toml {
         ordered.push(("compat.toml", compat, false));
@@ -317,11 +323,39 @@ fn ensure_known_recipe_layers(rel: &str, bytes: &[u8]) -> Result<()> {
     recipe_layers(rel, bytes).map(|_| ())
 }
 
+fn validate_cert_for_signers(cert_bytes: &[u8], title_id: &str, signer_pubkeys: &[[u8; 32]]) -> Result<()> {
+    let cert_info = inspect_kit_cert_bytes(cert_bytes, None, None, None);
+    if !cert_info.errors.is_empty() {
+        return Err(Error::Value(format!("invalid kit.cert: {}", cert_info.errors.join("; "))));
+    }
+    if !cert_info.scope_title_ids.is_empty()
+        && !cert_info.scope_title_ids.iter().any(|scoped| scoped.eq_ignore_ascii_case(title_id))
+    {
+        return Err(Error::Value(format!("kit.cert scope_title_ids does not authorize project title_id {title_id:?}")));
+    }
+    let pk_hex = cert_info
+        .delegated_pubkey_hex
+        .as_deref()
+        .ok_or_else(|| Error::Value("kit.cert is missing delegated_pubkey".into()))?;
+    let cert_pk = pnk::delegation::parse_ed25519_pubkey(pk_hex, "cert.delegated_pubkey")?;
+    if !signer_pubkeys.contains(&cert_pk) {
+        return Err(Error::Value(format!(
+            "kit.cert delegated key {} does not match any signing key",
+            cert_info.delegated_key_id.as_deref().unwrap_or("")
+        )));
+    }
+    Ok(())
+}
+
 fn build_peanuts_kit_bytes_inner(
     project_dir: &Path,
     seeds: &[[u8; 32]],
     trust: Option<&TrustList>,
+    cert_bytes: Option<&[u8]>,
 ) -> Result<(Vec<u8>, BTreeMap<String, ExportedModuleDigest>, KitVerifyReport)> {
+    if cert_bytes.is_some() && seeds.is_empty() {
+        return Err(Error::Value("kit.cert requires at least one signing key seed".into()));
+    }
     let tree = validate_project_tree(project_dir)?;
     let raw_kit_toml = tree.project.to_peanuts_kit_toml_base();
 
@@ -345,6 +379,10 @@ fn build_peanuts_kit_bytes_inner(
     other_files.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
 
     let signer_pubkeys: Vec<[u8; 32]> = seeds.iter().map(public_key).collect();
+    if let Some(cert) = cert_bytes {
+        validate_cert_for_signers(cert, &tree.project.title_id, &signer_pubkeys)?;
+    }
+
     let (canonical_kit_toml, digests) = emit_canonical_kit_toml(&raw_kit_toml, &module_entries, &signer_pubkeys)?;
 
     let kit_sig_bytes: Option<Vec<u8>> = if seeds.is_empty() {
@@ -357,7 +395,8 @@ fn build_peanuts_kit_bytes_inner(
         Some(combined)
     };
 
-    let pnk_bytes = write_pnk_zip(&canonical_kit_toml, kit_sig_bytes.as_deref(), compat_toml, &other_files)?;
+    let pnk_bytes =
+        write_pnk_zip(&canonical_kit_toml, kit_sig_bytes.as_deref(), cert_bytes, compat_toml, &other_files)?;
 
     // Immediately re-read and validate through the `pnk` crate before trusting the output.
     let policy = TrustPolicy::new(TrustList::default(), trust.cloned().unwrap_or_default());
@@ -377,7 +416,7 @@ fn build_peanuts_kit_bytes_inner(
 pub fn build_peanuts_kit_bytes(
     project_dir: &Path,
 ) -> Result<(Vec<u8>, BTreeMap<String, ExportedModuleDigest>, KitVerifyReport)> {
-    build_peanuts_kit_bytes_inner(project_dir, &[], None)
+    build_peanuts_kit_bytes_inner(project_dir, &[], None, None)
 }
 
 /// Builds, signs with one or more Ed25519 private seeds, and self-verifies a `.pnk` archive in memory.
@@ -386,10 +425,20 @@ pub fn build_signed_peanuts_kit_bytes(
     seeds: &[[u8; 32]],
     trust: Option<&TrustList>,
 ) -> Result<(Vec<u8>, BTreeMap<String, ExportedModuleDigest>, KitVerifyReport)> {
+    build_signed_peanuts_kit_bytes_with_cert(project_dir, seeds, trust, None)
+}
+
+/// Builds, signs with one or more Ed25519 private seeds (with optional inline `kit.cert`), and self-verifies a `.pnk`.
+pub fn build_signed_peanuts_kit_bytes_with_cert(
+    project_dir: &Path,
+    seeds: &[[u8; 32]],
+    trust: Option<&TrustList>,
+    cert_bytes: Option<&[u8]>,
+) -> Result<(Vec<u8>, BTreeMap<String, ExportedModuleDigest>, KitVerifyReport)> {
     if seeds.is_empty() {
         return Err(Error::Value("at least one signing key seed is required for signed .pnk export".into()));
     }
-    build_peanuts_kit_bytes_inner(project_dir, seeds, trust)
+    build_peanuts_kit_bytes_inner(project_dir, seeds, trust, cert_bytes)
 }
 
 fn finish_export(
@@ -445,10 +494,23 @@ pub fn export_signed_peanuts_kit(
     seeds: &[[u8; 32]],
     trust: Option<&TrustList>,
 ) -> Result<KitExportReport> {
+    export_signed_peanuts_kit_with_cert(project_dir, output_path, opts, seeds, trust, None)
+}
+
+/// Exports and signs a Mistel kit project folder (with optional inline `kit.cert`) into a `.pnk` archive.
+pub fn export_signed_peanuts_kit_with_cert(
+    project_dir: &Path,
+    output_path: &Path,
+    opts: ExportOptions,
+    seeds: &[[u8; 32]],
+    trust: Option<&TrustList>,
+    cert_bytes: Option<&[u8]>,
+) -> Result<KitExportReport> {
     if !opts.dry_run {
         ensure_output_outside_project(project_dir, output_path)?;
     }
-    let (pnk_bytes, modules, verification) = build_signed_peanuts_kit_bytes(project_dir, seeds, trust)?;
+    let (pnk_bytes, modules, verification) =
+        build_signed_peanuts_kit_bytes_with_cert(project_dir, seeds, trust, cert_bytes)?;
     finish_export(project_dir, output_path, opts, pnk_bytes, modules, verification, true)
 }
 
@@ -813,6 +875,91 @@ mod tests {
         assert!(export_peanuts_kit(&project, &out, ExportOptions { dry_run: true }).is_ok());
         write_file(&project.join("content/extra.toml"), recipe("").as_bytes());
         assert!(export_peanuts_kit(&project, &out, ExportOptions { dry_run: true }).is_ok());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn signed_export_with_cert_packs_third_entry_and_enforces_signer_match() {
+        let root = temp_dir("signed-with-cert");
+        let project = root.join("project");
+        create_full_synthetic_project(&project, "1.0.0");
+
+        let root_seed = [0x12u8; 32];
+        let root_vk = public_key(&root_seed);
+        let root_kid = mncf::signature::key_id(&root_vk);
+
+        let del_seed = [0x34u8; 32];
+        let del_vk = public_key(&del_seed);
+        let other_seed = [0x56u8; 32];
+
+        let cert_bytes = crate::kit_cert::issue_kit_cert(
+            &root_seed,
+            del_vk,
+            crate::kit_cert::DelegationRole::TrustedCi,
+            vec!["0100000000ABC000".to_string()],
+            Some("2026-01-01"),
+            Some("2026-12-31"),
+        )
+        .unwrap();
+
+        // Empty seeds with cert fails cleanly.
+        assert!(build_peanuts_kit_bytes_inner(&project, &[], None, Some(&cert_bytes)).is_err());
+
+        // Mismatched signer seed fails cleanly.
+        let err_mismatch =
+            build_signed_peanuts_kit_bytes_with_cert(&project, &[other_seed], None, Some(&cert_bytes)).unwrap_err();
+        assert!(err_mismatch.to_string().contains("does not match any signing key"));
+
+        // Wrong title_id scope fails cleanly.
+        let wrong_scope_cert = crate::kit_cert::issue_kit_cert(
+            &root_seed,
+            del_vk,
+            crate::kit_cert::DelegationRole::TrustedCi,
+            vec!["0100000000FFFFFF".to_string()],
+            None,
+            None,
+        )
+        .unwrap();
+        let err_scope =
+            build_signed_peanuts_kit_bytes_with_cert(&project, &[del_seed], None, Some(&wrong_scope_cert)).unwrap_err();
+        assert!(err_scope.to_string().contains("scope_title_ids"));
+
+        // Valid export writes kit.cert as 3rd stored ZIP entry and verifies under root key.
+        let out_pnk = root.join("delegated.pnk");
+        let rep = export_signed_peanuts_kit_with_cert(
+            &project,
+            &out_pnk,
+            ExportOptions::default(),
+            &[del_seed],
+            None,
+            Some(&cert_bytes),
+        )
+        .unwrap();
+        assert!(rep.ok && rep.written && rep.signed);
+        assert!(rep.verification.signature.certificate.is_some());
+
+        let raw = std::fs::read(&out_pnk).unwrap();
+        let arch = mncf::zip::Archive::open(&raw).unwrap();
+        assert_eq!(arch.entries[0].name, "kit.toml");
+        assert_eq!(arch.entries[1].name, "kit.sig");
+        assert_eq!(arch.entries[2].name, "kit.cert");
+        assert_eq!(arch.entries[2].method, 0);
+
+        let root_map = std::collections::HashMap::from([(root_kid.clone(), root_vk)]);
+        let ver = crate::kit_verify::verify_kit_file_with_options(
+            &out_pnk,
+            &crate::kit_verify::VerifyOptions {
+                root_keys: Some(&root_map),
+                at_date: Some("2026-06-15"),
+                ..crate::kit_verify::VerifyOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(ver.ok, "errors: {:?}", ver.errors);
+        assert_eq!(ver.trust_tier, "official");
+        assert_eq!(ver.signature.delegated_by_root.as_deref(), Some(root_kid.as_str()));
+        assert_eq!(ver.signature.delegation_role.as_deref(), Some("trusted_ci"));
 
         std::fs::remove_dir_all(&root).unwrap();
     }

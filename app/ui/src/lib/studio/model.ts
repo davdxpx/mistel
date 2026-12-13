@@ -1,5 +1,6 @@
 import type {
   AbiHoldInfo,
+  CertificateInfo,
   ContentListReport,
   ContentMergeReport,
   DeviceReportDraft,
@@ -117,6 +118,22 @@ export function signatureBadge(status: string): BadgeInfo {
       return { label: 'Invalid signature', tone: 'bad' };
     default:
       return { label: status || 'Unknown', tone: 'mute' };
+  }
+}
+
+/** Maps a delegation certificate role into a calm badge label and semantic tone. */
+export function delegationRoleBadge(role: string | null): BadgeInfo {
+  switch (role) {
+    case 'official_catalog':
+      return { label: 'Official Catalog', tone: 'ok' };
+    case 'trusted_ci':
+      return { label: 'Trusted CI', tone: 'ok' };
+    case 'maintainer':
+      return { label: 'Maintainer', tone: 'ok' };
+    default: {
+      const clean = role?.trim() ?? '';
+      return clean ? { label: clean, tone: 'warn' } : { label: 'Unknown role', tone: 'mute' };
+    }
   }
 }
 
@@ -472,6 +489,27 @@ function asBool(value: unknown): boolean {
   return value === true;
 }
 
+function extractCertificateInfo(raw: unknown): CertificateInfo | null {
+  const c = asRecord(raw);
+  if (!c) return null;
+  return {
+    present: 'present' in c ? asBool(c.present) : true,
+    format: asStr(c.format),
+    delegatedKeyId: asStr(c.delegatedKeyId),
+    delegatedPubkeyHex: asStr(c.delegatedPubkeyHex),
+    role: asStr(c.role),
+    scopeTitleIds: asArray(c.scopeTitleIds).filter((v): v is string => typeof v === 'string'),
+    validFrom: asStr(c.validFrom),
+    expiresAt: asStr(c.expiresAt),
+    signedByRootKeyId: asStr(c.signedByRootKeyId),
+    rootTrusted: typeof c.rootTrusted === 'boolean' ? c.rootTrusted : null,
+    revoked: asBool(c.revoked),
+    dateValid: typeof c.dateValid === 'boolean' ? c.dateValid : null,
+    validAtDate: asStr(c.validAtDate),
+    errors: asArray(c.errors).filter((v): v is string => typeof v === 'string'),
+  };
+}
+
 /** Extracts structured target details from `UniversalVerifyReport.details` safely. */
 export function extractVerifyDetails(report: UniversalVerifyReport): {
   modules: VerifyModuleRow[];
@@ -577,6 +615,9 @@ export function extractVerifyDetails(report: UniversalVerifyReport): {
         status: asStr(sigRec.status) ?? asStr(sigRec.result) ?? 'unsigned',
         signers: asArray(sigRec.signers).filter((v): v is string => typeof v === 'string'),
         keyIds: asArray(sigRec.keyIds).filter((v): v is string => typeof v === 'string'),
+        delegatedByRoot: asStr(sigRec.delegatedByRoot),
+        delegationRole: asStr(sigRec.delegationRole),
+        certificate: extractCertificateInfo(sigRec.certificate),
       }
     : null;
 
@@ -622,6 +663,139 @@ export function extractVerifyDetails(report: UniversalVerifyReport): {
     gamePlatform: asStr(gameRec?.platform) ?? asStr(d.platform),
     gameProgramId: asStr(gameRec?.programId),
   };
+}
+
+/** Formats a verification report into a GitHub-ready Markdown summary, omitting local filesystem paths. */
+export function formatVerifyMarkdown(report: UniversalVerifyReport): string {
+  const det = extractVerifyDetails(report);
+  const tb = trustBadge(report.trustTier);
+  const esc = (v: string) => v.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
+  const title = esc(report.identity.name || report.identity.id || 'Artifact');
+  const version = report.identity.version ? ` v${esc(report.identity.version)}` : '';
+  const statusWord = report.ok ? 'Passed' : 'Failed';
+
+  const lines: string[] = [
+    `### Verification: ${title}${version} (\`.${esc(report.artifactKind)}\`) — ${statusWord}`,
+    '',
+    '| Field | Value |',
+    '| --- | --- |',
+    `| Identity | \`${esc(report.identity.id ?? 'unknown')}\` · Title ID \`${esc(report.identity.titleId ?? 'none')}\` · Target \`${esc(report.targetId)}\` |`,
+    `| Trust Tier | ${esc(tb.label)} (\`${esc(report.trustTier)}\`) |`,
+  ];
+
+  if (det.signature) {
+    const sb = signatureBadge(det.signature.status);
+    const sigParts: string[] = [sb.label];
+    if (det.signature.signers.length > 0 || det.signature.keyIds.length > 0) {
+      const signerText = det.signature.signers.join(', ') || 'unnamed';
+      const keyText = det.signature.keyIds.join(', ');
+      sigParts.push(keyText ? `${signerText} (\`${keyText}\`)` : signerText);
+    }
+    const cert = det.signature.certificate;
+    const role = det.signature.delegationRole ?? cert?.role ?? null;
+    const rootId = cert?.signedByRootKeyId ?? det.signature.delegatedByRoot ?? null;
+    if (cert?.present || rootId) {
+      const certParts: string[] = [];
+      if (role) certParts.push(`role: ${delegationRoleBadge(role).label}`);
+      if (rootId) certParts.push(`root: \`${rootId}\``);
+      if (cert?.delegatedKeyId) certParts.push(`key: \`${cert.delegatedKeyId}\``);
+      if (cert?.validFrom || cert?.expiresAt) {
+        certParts.push(`window: ${cert.validFrom ?? '..'} .. ${cert.expiresAt ?? '..'}`);
+      }
+      if (cert && cert.scopeTitleIds.length > 0) {
+        certParts.push(`scope: ${cert.scopeTitleIds.map((t) => `\`${t}\``).join(', ')}`);
+      }
+      if (cert?.revoked) certParts.push('REVOKED');
+      if (cert?.dateValid === false) certParts.push('expired/not yet valid');
+      sigParts.push(`cert (${certParts.join(', ')})`);
+    }
+    lines.push(`| Signature / Cert | ${esc(sigParts.join(' · '))} |`);
+  }
+
+  if (det.abi || det.runtime) {
+    const abiParts: string[] = [];
+    if (det.abi) {
+      abiParts.push(`baseline ${det.abi.engineBaseline ?? 'unset'}`);
+      if (det.abi.coreApi !== null) abiParts.push(`core_api ${det.abi.coreApi}`);
+      if (det.abi.profileSchema !== null) abiParts.push(`schema ${det.abi.profileSchema}`);
+      if (det.abi.shaderChain !== null) abiParts.push(`shader_chain ${det.abi.shaderChain}`);
+      if (det.abi.engineHolds.length > 0) {
+        abiParts.push(`holds: ${det.abi.engineHolds.map((h) => h.gate).join(', ')}`);
+      }
+    }
+    if (det.runtime) {
+      abiParts.push(
+        `runtime ${det.runtime.engineFamily ?? 'unset'}${det.runtime.preset ? ` (${det.runtime.preset})` : ''}`,
+      );
+      if (det.runtime.driverOverrideBackends.length > 0) {
+        abiParts.push(`overrides: ${det.runtime.driverOverrideBackends.join(', ')}`);
+      }
+      if (det.runtime.legacyEnvCount > 0) {
+        abiParts.push(`legacy env: ${det.runtime.legacyEnvCount}`);
+      }
+    }
+    lines.push(`| ABI / Runtime | ${esc(abiParts.join(' · '))} |`);
+  }
+
+  if (det.buildResolution || det.dumpMatch) {
+    const buildParts: string[] = [];
+    if (det.buildResolution) {
+      buildParts.push(
+        `build ${det.buildResolution.version ?? '?'} (${det.buildResolution.status}, ${det.buildResolution.matchKind})`,
+      );
+      if (det.buildResolution.shaderMode) {
+        buildParts.push(`shaders: ${det.buildResolution.shaderMode}`);
+      }
+    }
+    if (det.dumpMatch) {
+      if (det.dumpMatch.titleIdMatches === false) {
+        buildParts.push(`dump mismatch (\`${det.dumpMatch.dumpTitleId ?? 'unknown'}\`)`);
+      } else if (det.dumpMatch.matchedBuildVersion) {
+        buildParts.push(`dump matched ${det.dumpMatch.matchedBuildVersion}`);
+      } else if (det.dumpMatch.dumpMainBuildId) {
+        buildParts.push(`dump Build ID \`${det.dumpMatch.dumpMainBuildId}\``);
+      }
+    }
+    if (buildParts.length > 0) {
+      lines.push(`| Build Resolution | ${esc(buildParts.join(' · '))} |`);
+    }
+  }
+
+  if (det.compat?.present) {
+    const compatParts: string[] = [
+      `${det.compat.status ?? 'unknown'} (${det.compat.confidence ?? 'unrated'})`,
+      `reports: ${det.compat.deviceReportCount}`,
+      `issues: ${det.compat.knownIssueCount}`,
+    ];
+    if (det.compat.testedVersions.length > 0) {
+      compatParts.push(`tested: ${det.compat.testedVersions.join(', ')}`);
+    }
+    if (det.compat.tempCAvg !== null && det.compat.tempCAvg !== undefined) {
+      compatParts.push(`temp ${det.compat.tempCAvg}C${det.compat.tempCPeak != null ? ` / ${det.compat.tempCPeak}C peak` : ''}`);
+    }
+    if (det.compat.powerWAvg !== null && det.compat.powerWAvg !== undefined) {
+      compatParts.push(`power ${det.compat.powerWAvg}W`);
+    }
+    if (det.compat.cpuFrameMs != null || det.compat.gpuFrameMs != null) {
+      compatParts.push(`frame CPU ${det.compat.cpuFrameMs ?? '--'}ms / GPU ${det.compat.gpuFrameMs ?? '--'}ms`);
+    }
+    if (det.compat.ramPeakMb !== null && det.compat.ramPeakMb !== undefined) {
+      compatParts.push(`RAM ${det.compat.ramPeakMb}MB${det.compat.ramDriftMbPerMin != null ? ` (drift ${det.compat.ramDriftMbPerMin}MB/min)` : ''}`);
+    }
+    lines.push(`| Compat / Thermals | ${esc(compatParts.join(' · '))} |`);
+  }
+
+  if (det.modules.length > 0) {
+    lines.push('', '| Module | Impact | Files | Status | SHA-256 |', '| --- | --- | ---: | --- | --- |');
+    for (const mod of det.modules) {
+      const imp = impactLabel(mod.impact ?? '').label;
+      const hash = mod.computedSha256 ?? mod.declaredSha256 ?? 'none';
+      const short = hash === 'none' ? 'none' : `\`${hash.slice(0, 16)}\``;
+      lines.push(`| \`${esc(mod.name)}\` | ${esc(imp)} | ${mod.fileCount} | ${esc(mod.status)} | ${short} |`);
+    }
+  }
+
+  return lines.join('\n');
 }
 
 /** Extracts generated module digests from an export report (`details.modules`). */

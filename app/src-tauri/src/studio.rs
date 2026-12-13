@@ -18,14 +18,19 @@ use mistel_core::display_plan::{
 use mistel_core::dump::{inspect_dump, DumpReport};
 use mistel_core::dump_link::{check_dump_link, DumpLink, DumpLinkState};
 use mistel_core::keystore::Keys;
-use mistel_core::kit_verify::{diff_kits, load_trust_list_file, KitDiffReport};
+use mistel_core::kit_cert::{
+    inspect_kit_cert_bytes, inspect_kit_cert_file, parse_revoked_input, parse_root_keys_map,
+    CertificateInfo, MAX_CERT_FILE,
+};
+use mistel_core::kit_verify::{diff_kits, load_trust_list_file, KitDiffReport, VerifyOptions};
 use mistel_core::lab::{
     LabPullReport, LabPushReport, LabRegistry, LabTarget, SmokeOptions, SmokeReport,
     TargetValidation,
 };
 use mistel_core::profile_edit::{
-    load_and_check_patches, load_runtime_profile, save_patches_toml, save_runtime_profile,
-    PatchesCheckReport, RuntimeConfigDoc, RuntimeSaveReport,
+    compile_runtime_profile, load_and_check_patches, load_runtime_profile, save_patches_toml,
+    save_runtime_profile, CompileProfileReport, PatchesCheckReport, RuntimeConfigDoc,
+    RuntimeSaveReport,
 };
 use mistel_core::project::{
     append_device_report, init_from_dump, load_project, validate_project_tree, DeviceReportDraft,
@@ -42,8 +47,8 @@ use mistel_core::recomp::{
     RecompSurveyReport, SystemRecompRunner,
 };
 use mistel_core::targets::{
-    peanuts::PeanutsTarget, TargetInfo, TargetRegistry, UniversalExportReport,
-    UniversalVerifyReport,
+    peanuts::PeanutsTarget, verify_artifact_with_options, TargetInfo, TargetRegistry,
+    UniversalExportReport, UniversalVerifyReport,
 };
 use mistel_core::trust::{everyone, TrustFile};
 use mistel_core::{Error, Result as CoreResult};
@@ -360,6 +365,18 @@ pub fn open_studio_project_with_dump(
     })
 }
 
+fn read_checked_cert_bytes(path: &Path) -> CoreResult<Vec<u8>> {
+    let meta = std::fs::metadata(path).map_err(|e| mistel_core::error::io_error(path, &e))?;
+    if meta.len() > MAX_CERT_FILE {
+        return Err(Error::Value(format!(
+            "{} exceeds the {} byte maximum kit.cert size",
+            path.display(),
+            MAX_CERT_FILE
+        )));
+    }
+    mistel_core::error::read(path)
+}
+
 /// Exports and signs a kit project archive using a Mistel signing key (plus any active handover key).
 pub fn export_signed_project(
     target: &str,
@@ -369,6 +386,30 @@ pub fn export_signed_project(
     keys: &Keys,
     key_id: &str,
     trust: Option<&TrustList>,
+) -> CoreResult<UniversalExportReport> {
+    export_signed_project_with_cert(
+        target,
+        project_dir,
+        output_path,
+        dry_run,
+        keys,
+        key_id,
+        trust,
+        None,
+    )
+}
+
+/// Exports and signs a kit project archive with an optional inline `kit.cert` delegation certificate.
+#[allow(clippy::too_many_arguments)]
+pub fn export_signed_project_with_cert(
+    target: &str,
+    project_dir: &Path,
+    output_path: &Path,
+    dry_run: bool,
+    keys: &Keys,
+    key_id: &str,
+    trust: Option<&TrustList>,
+    cert_path: Option<&Path>,
 ) -> CoreResult<UniversalExportReport> {
     if !target.trim().eq_ignore_ascii_case("peanuts") {
         return Err(Error::Value(
@@ -382,19 +423,45 @@ pub fn export_signed_project(
             "choose a signing key before exporting a signed .pnk",
         ));
     }
+    let cert_bytes = cert_path.map(read_checked_cert_bytes).transpose()?;
+    if let Some(ref cb) = cert_bytes {
+        let info = inspect_kit_cert_bytes(cb, None, None, None);
+        if !info.errors.is_empty() {
+            return Err(Error::Value(format!(
+                "invalid kit.cert: {}",
+                info.errors.join("; ")
+            )));
+        }
+        if let Some(ref cert_kid) = info.delegated_key_id {
+            if !cert_kid.eq_ignore_ascii_case(clean_kid) {
+                return Err(Error::Value(format!(
+                    "kit.cert delegated_key_id ({cert_kid}) does not match selected signing key ({clean_kid})"
+                )));
+            }
+        }
+    }
     if dry_run {
         // A check never opens the private key: it builds and verifies the kit unsigned and says what signing adds.
         let mut report = export_project("peanuts", project_dir, output_path, true)?;
+        let mut adds = vec![
+            "kit.sig as the second entry, stored",
+            "signers = [...] in kit.toml",
+        ];
+        let mut cert_preview = serde_json::Value::Null;
+        if let Some(ref cb) = cert_bytes {
+            adds.push("kit.cert as the third entry, stored");
+            let info = inspect_kit_cert_bytes(cb, None, None, None);
+            cert_preview = serde_json::to_value(&info).unwrap_or(serde_json::Value::Null);
+        }
         report.details["signingPreview"] = serde_json::json!({
             "keyId": clean_kid,
-            "adds": ["kit.sig as the second entry, stored", "signers = [...] in kit.toml"],
+            "adds": adds,
             "keychainOpened": false,
+            "certificate": cert_preview,
         });
         return Ok(report);
     }
-    let effective_output = if dry_run && output_path.as_os_str().is_empty() {
-        PathBuf::from("dry-run.pnk")
-    } else if !dry_run && output_path.as_os_str().is_empty() {
+    let effective_output = if output_path.as_os_str().is_empty() {
         return Err(Error::Value(
             "outputPath is required when dryRun is false".into(),
         ));
@@ -408,7 +475,14 @@ pub fn export_signed_project(
     })?;
     let raw_seeds: Zeroizing<Vec<[u8; 32]>> =
         Zeroizing::new(key_chain.into_iter().map(|(_, seed)| *seed).collect());
-    PeanutsTarget::export_signed(project_dir, &effective_output, dry_run, &raw_seeds, trust)
+    PeanutsTarget::export_signed_with_cert(
+        project_dir,
+        &effective_output,
+        dry_run,
+        &raw_seeds,
+        trust,
+        cert_bytes.as_deref(),
+    )
 }
 
 /// Resolves ADB using Mistel's managed platform-tools directory and optional user override path.
@@ -513,8 +587,71 @@ pub fn verify_artifact_with_config(
     trust_path: Option<&Path>,
     app_config_dir: Option<&Path>,
 ) -> CoreResult<UniversalVerifyReport> {
+    verify_artifact_with_config_and_options(
+        path,
+        dump,
+        trust_path,
+        app_config_dir,
+        None,
+        None,
+        None,
+    )
+}
+
+pub fn verify_artifact_with_config_and_options(
+    path: &Path,
+    dump: Option<&Path>,
+    trust_path: Option<&Path>,
+    app_config_dir: Option<&Path>,
+    root_key: Option<&str>,
+    revoked_path: Option<&Path>,
+    at_date: Option<&str>,
+) -> CoreResult<UniversalVerifyReport> {
     let trust_list = resolve_trust_list(trust_path, app_config_dir)?;
-    TargetRegistry::with_defaults().verify_artifact(path, dump, trust_list.as_ref())
+    let root_keys = root_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_root_keys_map)
+        .transpose()?;
+    let revoked_ids = revoked_path
+        .map(|p| parse_revoked_input(p, root_keys.as_ref()))
+        .transpose()?;
+    let clean_date = at_date.map(str::trim).filter(|s| !s.is_empty());
+
+    if root_keys.is_none() && revoked_ids.is_none() && clean_date.is_none() {
+        return TargetRegistry::with_defaults().verify_artifact(path, dump, trust_list.as_ref());
+    }
+    let opts = VerifyOptions {
+        dump_dir: dump,
+        trust: trust_list.as_ref(),
+        root_keys: root_keys.as_ref(),
+        revoked_ids: revoked_ids.as_ref(),
+        at_date: clean_date,
+    };
+    verify_artifact_with_options(path, &opts)
+}
+
+pub fn inspect_cert_with_options(
+    cert_path: &Path,
+    root_key: Option<&str>,
+    revoked_path: Option<&Path>,
+    at_date: Option<&str>,
+) -> CoreResult<CertificateInfo> {
+    let root_keys = root_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_root_keys_map)
+        .transpose()?;
+    let revoked_ids = revoked_path
+        .map(|p| parse_revoked_input(p, root_keys.as_ref()))
+        .transpose()?;
+    let clean_date = at_date.map(str::trim).filter(|s| !s.is_empty());
+    inspect_kit_cert_file(
+        cert_path,
+        root_keys.as_ref(),
+        revoked_ids.as_ref(),
+        clean_date,
+    )
 }
 
 pub fn export_project(
@@ -613,14 +750,58 @@ pub async fn studio_verify(
     path: PathBuf,
     dump: Option<PathBuf>,
     trust: Option<PathBuf>,
+    root_key: Option<String>,
+    revoked: Option<PathBuf>,
+    at_date: Option<String>,
 ) -> CoreResult<UniversalVerifyReport> {
     let dir = config_dir(&app).ok();
     let dump = clean_opt_path(dump);
     let trust = clean_opt_path(trust);
+    let root_key = clean_opt_str(root_key);
+    let revoked = clean_opt_path(revoked);
+    let at_date = clean_opt_str(at_date);
     blocking_core(move || {
-        verify_artifact_with_config(&path, dump.as_deref(), trust.as_deref(), dir.as_deref())
+        verify_artifact_with_config_and_options(
+            &path,
+            dump.as_deref(),
+            trust.as_deref(),
+            dir.as_deref(),
+            root_key.as_deref(),
+            revoked.as_deref(),
+            at_date.as_deref(),
+        )
     })
     .await
+}
+
+#[tauri::command]
+pub async fn studio_inspect_cert(
+    cert_path: PathBuf,
+    root_key: Option<String>,
+    revoked: Option<PathBuf>,
+    at_date: Option<String>,
+) -> CoreResult<CertificateInfo> {
+    let root_key = clean_opt_str(root_key);
+    let revoked = clean_opt_path(revoked);
+    let at_date = clean_opt_str(at_date);
+    blocking_core(move || {
+        inspect_cert_with_options(
+            &cert_path,
+            root_key.as_deref(),
+            revoked.as_deref(),
+            at_date.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn studio_compile_profile(
+    project_dir: PathBuf,
+    output_path: Option<PathBuf>,
+) -> CoreResult<CompileProfileReport> {
+    let output_path = clean_opt_path(output_path);
+    blocking_core(move || compile_runtime_profile(&project_dir, output_path.as_deref())).await
 }
 
 #[tauri::command]
@@ -641,12 +822,14 @@ pub async fn studio_export_signed(
     output_path: PathBuf,
     key_id: String,
     dry_run: bool,
+    cert_path: Option<PathBuf>,
 ) -> CoreResult<UniversalExportReport> {
     let dir = config_dir(&app)?;
+    let cert_path = clean_opt_path(cert_path);
     blocking_core(move || {
         let keys = settings::app_keys(&dir);
         let trust = everyone(&keys, &TrustFile::new(&dir)).ok();
-        export_signed_project(
+        export_signed_project_with_cert(
             &target,
             &project_dir,
             &output_path,
@@ -654,6 +837,7 @@ pub async fn studio_export_signed(
             &keys,
             &key_id,
             trust.as_ref(),
+            cert_path.as_deref(),
         )
     })
     .await
@@ -1783,5 +1967,116 @@ expect_format = "json"
                 "unexpected release block: {msg3}"
             );
         }
+    }
+
+    #[test]
+    fn studio_cert_delegation_verify_and_compile_profile_work_end_to_end() {
+        let root = temp_dir("cert-and-compile");
+        let project = root.join("proj");
+        create_universal_project(&project);
+
+        // Save runtime.toml and compile profile.bin preview + file output.
+        let rt_doc = RuntimeConfigDoc {
+            present: true,
+            engine_family: "ue4".to_string(),
+            engine_preset: Some("ue4_v1".to_string()),
+            mem_mode: Some("standard".to_string()),
+            spin_budget_us: Some(30),
+            engine_baseline: Some(12),
+            ..RuntimeConfigDoc::default()
+        };
+        save_runtime_profile(&project, &rt_doc).unwrap();
+        let bin_path = root.join("profile.bin");
+        let compiled = compile_runtime_profile(&project, Some(&bin_path)).unwrap();
+        assert!(compiled.ok && compiled.written);
+        assert_eq!(compiled.format_version, 1);
+        assert!(bin_path.is_file());
+
+        // Create delegated key + cert signed by offline root key.
+        let key_dir = root.join("keys");
+        let keys = Keys::new(
+            &key_dir,
+            Box::new(mistel_core::keystore::MemoryStore::default()),
+        );
+        let key_info = keys.create("Studio Delegate").unwrap();
+        let pub_text = keys.export_public(&key_info.key_id).unwrap();
+        let pub_path = root.join("delegate.pub");
+        write_file(&pub_path, pub_text.as_bytes());
+        let delegate_pk =
+            mistel_core::kit_cert::parse_pubkey_input(pub_path.to_str().unwrap()).unwrap();
+
+        let root_seed = [0x77u8; 32];
+        let root_pk = mncf::signature::public_key(&root_seed);
+        let root_pk_hex: String = root_pk.iter().map(|b| format!("{b:02x}")).collect();
+        let cert_bytes = mistel_core::kit_cert::issue_kit_cert(
+            &root_seed,
+            delegate_pk,
+            mistel_core::kit_cert::DelegationRole::OfficialCatalog,
+            vec!["0100000000ABC000".to_string()],
+            Some("2026-01-01"),
+            Some("2026-12-31"),
+        )
+        .unwrap();
+        let cert_path = root.join("kit.cert");
+        write_file(&cert_path, &cert_bytes);
+
+        let inspected =
+            inspect_cert_with_options(&cert_path, Some(&root_pk_hex), None, Some("2026-06-15"))
+                .unwrap();
+        assert_eq!(inspected.root_trusted, Some(true));
+        assert_eq!(inspected.date_valid, Some(true));
+
+        // Dry-run signed export with cert_path updates signingPreview without opening keychain.
+        let dry = export_signed_project_with_cert(
+            "peanuts",
+            &project,
+            Path::new(""),
+            true,
+            &keys,
+            &key_info.key_id,
+            None,
+            Some(&cert_path),
+        )
+        .unwrap();
+        assert!(!dry.written && !dry.signed);
+        assert_eq!(dry.details["signingPreview"]["keychainOpened"], false);
+        assert_eq!(
+            dry.details["signingPreview"]["certificate"]["delegatedKeyId"],
+            key_info.key_id
+        );
+
+        // Real signed export with cert_path and root-key verification.
+        let out_pnk = root.join("delegated.pnk");
+        let exp = export_signed_project_with_cert(
+            "peanuts",
+            &project,
+            &out_pnk,
+            false,
+            &keys,
+            &key_info.key_id,
+            None,
+            Some(&cert_path),
+        )
+        .unwrap();
+        assert!(exp.ok && exp.written && exp.signed);
+
+        let verified = verify_artifact_with_config_and_options(
+            &out_pnk,
+            None,
+            None,
+            None,
+            Some(&root_pk_hex),
+            None,
+            Some("2026-06-15"),
+        )
+        .unwrap();
+        assert!(verified.ok, "errors: {:?}", verified.errors);
+        assert_eq!(verified.trust_tier, "official");
+        assert_eq!(
+            verified.details["signature"]["delegationRole"],
+            "official_catalog"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

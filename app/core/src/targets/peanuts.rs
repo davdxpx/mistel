@@ -6,8 +6,8 @@ use mncf::signature::TrustList;
 use serde_json::json;
 
 use crate::error::Result;
-use crate::kit_export::{export_peanuts_kit, export_signed_peanuts_kit, ExportOptions, KitExportReport};
-use crate::kit_verify::{verify_kit_bytes, KitVerifyReport};
+use crate::kit_export::{export_peanuts_kit, export_signed_peanuts_kit_with_cert, ExportOptions, KitExportReport};
+use crate::kit_verify::{verify_kit_bytes, verify_kit_bytes_with_policy, KitVerifyReport};
 use crate::project::validate_project_tree;
 use crate::targets::{
     ArtifactIdentity, TargetExporter, TargetInfo, TargetVerifier, UniversalExportReport, UniversalVerifyReport,
@@ -37,10 +37,39 @@ impl PeanutsTarget {
         seeds: &[[u8; 32]],
         trust: Option<&TrustList>,
     ) -> Result<UniversalExportReport> {
+        Self::export_signed_with_cert(project_dir, output_path, dry_run, seeds, trust, None)
+    }
+
+    /// Exports and signs a `.pnk` kit archive with an optional inline `kit.cert` delegation certificate.
+    pub fn export_signed_with_cert(
+        project_dir: &Path,
+        output_path: &Path,
+        dry_run: bool,
+        seeds: &[[u8; 32]],
+        trust: Option<&TrustList>,
+        cert_bytes: Option<&[u8]>,
+    ) -> Result<UniversalExportReport> {
         let tree = validate_project_tree(project_dir)?;
         let project_format = tree.project.source_format.as_str().to_string();
-        let rep = export_signed_peanuts_kit(project_dir, output_path, ExportOptions { dry_run }, seeds, trust)?;
+        let rep = export_signed_peanuts_kit_with_cert(
+            project_dir,
+            output_path,
+            ExportOptions { dry_run },
+            seeds,
+            trust,
+            cert_bytes,
+        )?;
         Ok(kit_export_to_universal(rep, project_format))
+    }
+
+    /// Verifies `.pnk` bytes using a full 3-tier [`pnk::TrustPolicy`] (including root keys, revocations, and date).
+    pub fn verify_with_policy(
+        bytes: &[u8],
+        dump_dir: Option<&Path>,
+        policy: &pnk::TrustPolicy,
+    ) -> Result<UniversalVerifyReport> {
+        let rep = verify_kit_bytes_with_policy(bytes, dump_dir, policy)?;
+        Ok(kit_report_to_universal(&rep))
     }
 }
 
@@ -131,5 +160,14 @@ impl TargetVerifier for PeanutsTarget {
     ) -> Result<UniversalVerifyReport> {
         let rep = verify_kit_bytes(bytes, dump_dir, trust)?;
         Ok(kit_report_to_universal(&rep))
+    }
+
+    fn verify_bytes_with_policy(
+        &self,
+        bytes: &[u8],
+        dump_dir: Option<&Path>,
+        policy: &pnk::TrustPolicy,
+    ) -> Result<UniversalVerifyReport> {
+        Self::verify_with_policy(bytes, dump_dir, policy)
     }
 }

@@ -1,4 +1,6 @@
 import type {
+  CertificateInfo,
+  CompileProfileReport,
   ContentApplyReport,
   ConnectEngineOptions,
   ConnectEngineReport,
@@ -100,16 +102,37 @@ export function studioError(e: unknown): string {
 /** Tauri-backed Studio commands (app/src-tauri/src/studio.rs). */
 export const tauriStudio: StudioBackend = {
   targets: () => invoke<TargetInfo[]>('studio_targets'),
-  verify: (path, dump, trust) => invoke<UniversalVerifyReport>('studio_verify', { path, dump, trust }),
+  verify: (path, dump, trust, rootKey = null, revoked = null, atDate = null) =>
+    invoke<UniversalVerifyReport>('studio_verify', {
+      path,
+      dump,
+      trust,
+      rootKey: rootKey ?? null,
+      revoked: revoked ?? null,
+      atDate: atDate ?? null,
+    }),
   exportProject: (target, projectDir, outputPath, dryRun) =>
     invoke<UniversalExportReport>('studio_export', { target, projectDir, outputPath, dryRun }),
-  exportSignedProject: (target, projectDir, outputPath, keyId, dryRun) =>
+  exportSignedProject: (target, projectDir, outputPath, keyId, dryRun, certPath = null) =>
     invoke<UniversalExportReport>('studio_export_signed', {
       target,
       projectDir,
       outputPath,
       keyId,
+      certPath: certPath ?? null,
       dryRun,
+    }),
+  inspectCert: (certPath, rootKey = null, revoked = null, atDate = null) =>
+    invoke<CertificateInfo>('studio_inspect_cert', {
+      certPath,
+      rootKey: rootKey ?? null,
+      revoked: revoked ?? null,
+      atDate: atDate ?? null,
+    }),
+  compileProfile: (projectDir, outputPath = null) =>
+    invoke<CompileProfileReport>('studio_compile_profile', {
+      projectDir,
+      outputPath: outputPath ?? null,
     }),
   openProject: (projectDir) => invoke<StudioProjectInfo>('studio_project_open', { projectDir }),
   diff: (oldPath, newPath) => invoke<KitDiffReport>('studio_diff', { oldPath, newPath }),

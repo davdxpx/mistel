@@ -13,6 +13,8 @@ import {
 } from './model';
 import { insetsToText } from './model';
 import type {
+  CertificateInfo,
+  CompileProfileReport,
   ContentApplyReport,
   ConnectEngineOptions,
   ConnectEngineReport,
@@ -82,6 +84,8 @@ export class StudioStore {
   #pushSeq = 0;
   #smokeSeq = 0;
   #profileSeq = 0;
+  #compileSeq = 0;
+  #certSeq = 0;
   #patchesSeq = 0;
   #recompSeq = 0;
   #pullSeq = 0;
@@ -167,6 +171,9 @@ export class StudioStore {
   verifyPath = $state('');
   verifyDump = $state('');
   verifyTrust = $state('');
+  verifyRootKey = $state('');
+  verifyRevoked = $state('');
+  verifyDate = $state('');
   verifying = $state(false);
   verifyReport = $state<UniversalVerifyReport | null>(null);
   verifyError = $state<string | null>(null);
@@ -175,6 +182,10 @@ export class StudioStore {
   projectDir = $state('');
   exportTarget = $state('');
   exportKeyId = $state('');
+  exportCertPath = $state('');
+  exportCertInfo = $state<CertificateInfo | null>(null);
+  exportCertBusy = $state(false);
+  exportCertError = $state<string | null>(null);
   exportOutput = $state('');
   exporting = $state(false);
   exportReport = $state<UniversalExportReport | null>(null);
@@ -232,6 +243,9 @@ export class StudioStore {
   runtimeBusy = $state(false);
   runtimeSaved = $state<RuntimeSaveReport | null>(null);
   runtimeError = $state<string | null>(null);
+  profileCompileReport = $state<CompileProfileReport | null>(null);
+  profileCompiling = $state(false);
+  profileCompileError = $state<string | null>(null);
 
   patchesToml = $state('format = "patch-ops/1"\n');
   patchesReport = $state<PatchesCheckReport | null>(null);
@@ -322,7 +336,14 @@ export class StudioStore {
     this.verifying = true;
     this.verifyError = null;
     try {
-      const report = await this.#api.verify(path, optText(this.verifyDump), optText(this.verifyTrust));
+      const report = await this.#api.verify(
+        path,
+        optText(this.verifyDump),
+        optText(this.verifyTrust),
+        optText(this.verifyRootKey),
+        optText(this.verifyRevoked),
+        optText(this.verifyDate),
+      );
       if (seq !== this.#verifySeq) return null;
       this.verifyReport = report;
       return report;
@@ -402,7 +423,14 @@ export class StudioStore {
     this.exporting = true;
     this.exportError = null;
     try {
-      const report = await this.#api.exportSignedProject(target, projectDir, outputPath, keyId, dryRun);
+      const report = await this.#api.exportSignedProject(
+        target,
+        projectDir,
+        outputPath,
+        keyId,
+        dryRun,
+        optText(this.exportCertPath),
+      );
       if (seq !== this.#exportSeq) return null;
       this.exportReport = report;
       if (report.written) {
@@ -420,6 +448,44 @@ export class StudioStore {
     } finally {
       if (seq === this.#exportSeq) this.exporting = false;
     }
+  }
+
+  async inspectExportCert(): Promise<CertificateInfo | null> {
+    const certPath = this.exportCertPath.trim();
+    if (!certPath) {
+      this.exportCertInfo = null;
+      this.exportCertError = 'Choose a kit.cert delegation certificate first.';
+      return null;
+    }
+    const seq = ++this.#certSeq;
+    this.exportCertBusy = true;
+    this.exportCertError = null;
+    try {
+      const info = await this.#api.inspectCert(
+        certPath,
+        optText(this.verifyRootKey),
+        optText(this.verifyRevoked),
+        optText(this.verifyDate),
+      );
+      if (seq !== this.#certSeq) return null;
+      this.exportCertInfo = info;
+      return info;
+    } catch (e) {
+      if (seq !== this.#certSeq) return null;
+      this.exportCertInfo = null;
+      this.exportCertError = studioError(e);
+      return null;
+    } finally {
+      if (seq === this.#certSeq) this.exportCertBusy = false;
+    }
+  }
+
+  clearExportCert(): void {
+    ++this.#certSeq;
+    this.exportCertPath = '';
+    this.exportCertInfo = null;
+    this.exportCertError = null;
+    this.exportCertBusy = false;
   }
 
   async diff(): Promise<KitDiffReport | null> {
@@ -748,6 +814,21 @@ export class StudioStore {
   }
 
   #applyProjectContext(info: StudioProjectInfo): void {
+    const switched = Boolean(this.activeProject && this.activeProject.projectDir !== info.projectDir);
+    ++this.#compileSeq;
+    this.profileCompileReport = null;
+    this.profileCompiling = false;
+    this.profileCompileError = null;
+    this.runtimeSaved = null;
+    ++this.#certSeq;
+    this.exportCertInfo = null;
+    this.exportCertError = null;
+    this.exportCertBusy = false;
+    if (switched) {
+      this.exportCertPath = '';
+      this.exportReport = null;
+      this.exportError = null;
+    }
     this.activeProject = info;
     this.projectDir = info.projectDir;
     this.initProjectDir = info.projectDir;
@@ -914,6 +995,8 @@ export class StudioStore {
       if (seq !== this.#profileSeq) return null;
       this.runtimeSaved = report;
       this.runtimeDoc = { ...doc, present: true };
+      this.profileCompileReport = null;
+      this.profileCompileError = null;
       this.clearProblem('profile');
       toasts.show(
         report.manifestUpdated ? 'Saved runtime profile and kit baseline' : 'Saved runtime profile',
@@ -927,6 +1010,38 @@ export class StudioStore {
       return null;
     } finally {
       if (seq === this.#profileSeq) this.runtimeBusy = false;
+    }
+  }
+
+  async compileProfilePreview(): Promise<CompileProfileReport | null> {
+    const projectDir = (this.activeProject?.projectDir ?? this.projectDir).trim();
+    if (!projectDir) {
+      this.profileCompileError = 'Open or create a kit project first.';
+      return null;
+    }
+    const seq = ++this.#compileSeq;
+    this.profileCompiling = true;
+    this.profileCompileError = null;
+    try {
+      const report = await this.#api.compileProfile(projectDir, null);
+      if (seq !== this.#compileSeq) return null;
+      this.profileCompileReport = report;
+      this.clearProblem('profile');
+      toasts.show(
+        report.ok
+          ? `Compiled profile.bin preview (${report.byteLen} bytes)`
+          : 'profile.bin compilation reported issues',
+        report.ok ? 'ok' : 'warn',
+      );
+      return report;
+    } catch (e) {
+      if (seq !== this.#compileSeq) return null;
+      this.profileCompileReport = null;
+      this.profileCompileError = studioError(e);
+      this.#noteProblem(e, 'profile');
+      return null;
+    } finally {
+      if (seq === this.#compileSeq) this.profileCompiling = false;
     }
   }
 

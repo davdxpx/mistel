@@ -1,11 +1,21 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import Button from '../../components/Button.svelte';
   import Field from '../../components/Field.svelte';
   import InspectorSection from '../../components/InspectorSection.svelte';
   import State from '../../components/State.svelte';
   import TableHead from '../../components/TableHead.svelte';
   import type { Fit } from '../../components/FitCell.svelte';
-  import { extractVerifyDetails, impactLabel, signatureBadge, trustBadge } from '$lib/studio/model';
+  import { inTauri } from '$lib/status.svelte';
+  import { toasts } from '$lib/toasts.svelte';
+  import {
+    delegationRoleBadge,
+    extractVerifyDetails,
+    formatVerifyMarkdown,
+    impactLabel,
+    signatureBadge,
+    trustBadge,
+  } from '$lib/studio/model';
   import { studio } from '$lib/studio/store.svelte';
   import { pickFile, pickFolder } from './pick';
 
@@ -106,6 +116,102 @@
     }
   }
 
+  let showTrustOptions = $state(false);
+  let dragOver = $state(false);
+
+  const ARCHIVE_RE = /\.(pnk|mnmf|mncf)$/i;
+
+  function handleDroppedPaths(paths: string[]) {
+    const match = paths.find((p) => ARCHIVE_RE.test(p.trim()));
+    if (match) {
+      studio.verifyPath = match.trim();
+      void studio.verify();
+    } else if (paths.length > 0) {
+      toasts.show('Drop a .pnk, .mnmf, or .mncf archive to verify', 'warn');
+    }
+  }
+
+  function decodeFileUri(uri: string): string | null {
+    const clean = uri.trim();
+    if (!clean.toLowerCase().startsWith('file://')) return null;
+    try {
+      const u = new URL(clean);
+      let path = decodeURIComponent(u.pathname);
+      if (/^\/[A-Za-z]:/.test(path)) path = path.slice(1);
+      return path;
+    } catch {
+      return null;
+    }
+  }
+
+  function onDragOver(e: DragEvent) {
+    e.preventDefault();
+    dragOver = true;
+  }
+
+  function onDragLeave(e: DragEvent) {
+    if (e.currentTarget === e.target) dragOver = false;
+  }
+
+  function onDrop(e: DragEvent) {
+    e.preventDefault();
+    dragOver = false;
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    const paths: string[] = [];
+    for (const f of Array.from(dt.files ?? [])) {
+      const nativePath = (f as File & { path?: string }).path;
+      if (nativePath) paths.push(nativePath);
+    }
+    if (paths.length === 0) {
+      const uriList = dt.getData('text/uri-list') || dt.getData('text/plain');
+      for (const line of uriList.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const decoded = decodeFileUri(trimmed) ?? trimmed;
+        if (ARCHIVE_RE.test(decoded)) paths.push(decoded);
+      }
+    }
+    if (paths.length > 0) {
+      handleDroppedPaths(paths);
+      return;
+    }
+    const first = dt.files?.[0];
+    if (first) {
+      if (ARCHIVE_RE.test(first.name)) {
+        toasts.show(`Use Choose file to open ${first.name} (local path unavailable in browser)`, 'info');
+      } else {
+        toasts.show('Drop a .pnk, .mnmf, or .mncf archive to verify', 'warn');
+      }
+    }
+  }
+
+  onMount(() => {
+    if (!inTauri) return;
+    let stop: (() => void) | undefined;
+    let gone = false;
+    import('@tauri-apps/api/webview')
+      .then(({ getCurrentWebview }) =>
+        getCurrentWebview().onDragDropEvent((e) => {
+          const p = e.payload;
+          if (p.type === 'enter' || p.type === 'over') dragOver = true;
+          else if (p.type === 'leave') dragOver = false;
+          else {
+            dragOver = false;
+            if (p.paths.length) handleDroppedPaths(p.paths);
+          }
+        }),
+      )
+      .then((un) => (gone ? un() : (stop = un)))
+      .catch(() => {
+        // Native webview drag-drop unavailable; HTML5 drop handlers remain active.
+      });
+    return () => {
+      gone = true;
+      stop?.();
+    };
+  });
+
   async function browseTrust() {
     const p = await pickFile('Optional trusted.toml key list', [{ name: 'TOML trust list', extensions: ['toml'] }]);
     if (p) {
@@ -113,6 +219,42 @@
       if (studio.verifyPath.trim()) await studio.verify();
     }
   }
+
+  async function browseRootKey() {
+    const p = await pickFile('Optional root public key or root config', [
+      { name: 'Public key / TOML', extensions: ['pub', 'toml', 'txt'] },
+    ]);
+    if (p) {
+      studio.verifyRootKey = p;
+      if (studio.verifyPath.trim()) await studio.verify();
+    }
+  }
+
+  async function browseRevoked() {
+    const p = await pickFile('Optional revocations file', [
+      { name: 'Revocations list', extensions: ['toml', 'json', 'txt'] },
+    ]);
+    if (p) {
+      studio.verifyRevoked = p;
+      if (studio.verifyPath.trim()) await studio.verify();
+    }
+  }
+
+  async function copyMarkdown() {
+    if (!rep) return;
+    const md = formatVerifyMarkdown(rep);
+    try {
+      await navigator.clipboard.writeText(md);
+      toasts.show('Copied verification Markdown', 'ok');
+    } catch {
+      toasts.show('Clipboard write failed in this context', 'warn');
+    }
+  }
+
+  const trustOptionsVisible = $derived(
+    showTrustOptions ||
+      Boolean(studio.verifyRootKey.trim() || studio.verifyRevoked.trim() || studio.verifyDate.trim()),
+  );
 
   const rep = $derived(studio.verifyReport);
   const det = $derived(rep ? extractVerifyDetails(rep) : null);
@@ -127,11 +269,21 @@
 </script>
 
 <div class="ks-work">
-  <section class="ks-left">
+  <section
+    class="ks-left"
+    class:dragging={dragOver}
+    aria-label="Verify archive workspace and drop zone"
+    ondragover={onDragOver}
+    ondragleave={onDragLeave}
+    ondrop={onDrop}
+  >
     <div class="ks-bar">
       <span class="h3">{studio.verifyPath ? studio.verifyPath.split(/[\\/]/).pop() : 'Verify kit or mod'}</span>
       <span class="meta">Standalone package, signature, and dump compatibility check</span>
       <span class="push"></span>
+      {#if rep}
+        <Button class="sm" onclick={() => void copyMarkdown()}>Copy Markdown</Button>
+      {/if}
       <Button class="sm" onclick={browseArtifact}>Choose file</Button>
       <Button class="sm" onclick={browseDump}>{studio.verifyDump ? 'Change dump' : 'Add dump'}</Button>
       <Button class="sm" onclick={browseTrust}>{studio.verifyTrust ? 'Change trust' : 'Add trust'}</Button>
@@ -148,11 +300,53 @@
     <div class="ks-pad">
       <div class="ks-box">
         <div class="ks-pad">
-          <Field label="Archive path (.pnk, .mnmf, .mncf)" bind:value={studio.verifyPath} mono placeholder="path/to/kit.pnk" />
+          <Field label="Archive path (.pnk, .mnmf, .mncf)" bind:value={studio.verifyPath} mono placeholder="path/to/kit.pnk (or drop file here)" />
           <div class="grid2">
             <Field label="Game dump folder (optional)" bind:value={studio.verifyDump} mono placeholder="exefs + romfs" />
             <Field label="Trusted keys file (optional)" bind:value={studio.verifyTrust} mono placeholder="trusted.toml" />
           </div>
+          <div class="ks-line">
+            <button
+              type="button"
+              class="linkbtn meta"
+              aria-expanded={trustOptionsVisible}
+              onclick={() => (showTrustOptions = !showTrustOptions)}
+            >
+              {trustOptionsVisible
+                ? 'Hide delegation & revocation options'
+                : 'Delegation & revocation options (root key, revoked, date)'}
+            </button>
+          </div>
+          {#if trustOptionsVisible}
+            <div class="grid2">
+              <div class="ks-pick">
+                <Field
+                  label="Root public key (hex/base64 or .pub/.toml)"
+                  bind:value={studio.verifyRootKey}
+                  mono
+                  placeholder="hex/base64 or path/to/root.pub"
+                />
+                <Button class="sm" onclick={browseRootKey}>Browse</Button>
+              </div>
+              <div class="ks-pick">
+                <Field
+                  label="Revocations file (optional)"
+                  bind:value={studio.verifyRevoked}
+                  mono
+                  placeholder="revoked.toml"
+                />
+                <Button class="sm" onclick={browseRevoked}>Browse</Button>
+              </div>
+            </div>
+            <div class="grid2">
+              <Field
+                label="Check date (optional, YYYY-MM-DD)"
+                bind:value={studio.verifyDate}
+                mono
+                placeholder="YYYY-MM-DD"
+              />
+            </div>
+          {/if}
         </div>
       </div>
 
@@ -196,6 +390,76 @@
             {/if}
           </div>
         </div>
+
+        {#if det.signature && (det.signature.certificate?.present || det.signature.delegatedByRoot)}
+          {@const cert = det.signature.certificate}
+          {@const role = det.signature.delegationRole ?? cert?.role ?? null}
+          {@const rb = delegationRoleBadge(role)}
+          {@const chainBad = Boolean(cert?.revoked || cert?.dateValid === false || (cert?.errors?.length ?? 0) > 0)}
+          {@const chainFit: Fit = chainBad ? 'bad' : cert?.rootTrusted === false ? 'warn' : 'ok'}
+          <div class="ks-box">
+            <div class="ks-bh">
+              <span class="h3">Delegated Certificate (kit.cert)</span>
+              <span class="push"></span>
+              <State fit={badgeFit(rb.tone)}>{rb.label}</State>
+              <State fit={chainFit}>
+                {cert?.revoked
+                  ? 'Revoked'
+                  : cert?.errors?.length
+                    ? 'Invalid chain'
+                    : cert?.dateValid === false
+                      ? 'Expired or not yet valid'
+                      : cert?.rootTrusted === true
+                        ? 'Root-trusted'
+                        : cert?.rootTrusted === false
+                          ? 'Untrusted root'
+                          : 'Root-delegated'}
+              </State>
+            </div>
+            <div class="ks-pad">
+              <div class="idgrid">
+                <div>
+                  <span class="meta">Delegated key ID</span>
+                  <div class="mono">{cert?.delegatedKeyId ?? (det.signature.keyIds.join(', ') || 'none')}</div>
+                </div>
+                <div>
+                  <span class="meta">Root key ID</span>
+                  <div class="mono">{cert?.signedByRootKeyId ?? det.signature.delegatedByRoot ?? 'none'}</div>
+                </div>
+                <div>
+                  <span class="meta">Validity window</span>
+                  <div class="mono">
+                    {#if cert?.validFrom || cert?.expiresAt}
+                      {cert?.validFrom ?? '..'} to {cert?.expiresAt ?? '..'}
+                    {:else}
+                      unbounded
+                    {/if}
+                  </div>
+                </div>
+                <div>
+                  <span class="meta">Title ID scope</span>
+                  <div class="mono">{cert?.scopeTitleIds.length ? cert.scopeTitleIds.join(', ') : 'All titles'}</div>
+                </div>
+              </div>
+              <div class="ks-line meta mono">
+                <span>Revoked: <strong class={cert?.revoked ? 'bad' : 'ok'}>{cert?.revoked ? 'yes' : 'no'}</strong></span>
+                {#if cert && cert.dateValid !== null}
+                  <span>
+                    | Date check: <strong class={cert.dateValid ? 'ok' : 'bad'}>{cert.dateValid ? 'valid' : 'invalid'}</strong>{cert.validAtDate ? ` (${cert.validAtDate})` : ''}
+                  </span>
+                {/if}
+                {#if cert?.format}
+                  <span>| Format: {cert.format}</span>
+                {/if}
+              </div>
+              {#if cert?.errors.length}
+                {#each cert.errors as err, idx (`cert-err-${idx}`)}
+                  <div class="errline">{err}</div>
+                {/each}
+              {/if}
+            </div>
+          </div>
+        {/if}
 
         {#if det.abi || det.runtime}
           <div class="ks-box">
@@ -365,4 +629,6 @@
   .caprow:last-child { border-bottom: 0; }
   .errline { padding: 8px 10px; border: 1px solid var(--bad); border-radius: var(--radius); color: var(--bad); font-size: 12px; }
   .warnline { padding: 8px 10px; border: 1px solid var(--warn); border-radius: var(--radius); color: var(--warn); font-size: 12px; }
+  .linkbtn { border: 0; background: none; padding: 0; cursor: pointer; text-decoration: underline; }
+  .ks-left.dragging { background: var(--sel); outline: 2px dashed var(--ink); outline-offset: -4px; }
 </style>
