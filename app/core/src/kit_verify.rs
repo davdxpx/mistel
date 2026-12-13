@@ -1051,7 +1051,7 @@ mod tests {
     }
 
     #[test]
-    fn core_v2_abi_runtime_and_compat_telemetry_are_reported() {
+    fn abi_baseline_runtime_and_compat_telemetry_are_reported() {
         let runtime_toml = br#"format = "pnk-runtime/1"
 
 [engine]

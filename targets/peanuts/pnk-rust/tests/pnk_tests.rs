@@ -824,7 +824,7 @@ native_screen_fill = false
 }
 
 #[test]
-fn core_v2_baseline_runtime_and_telemetry_validate_cleanly() {
+fn baseline_runtime_and_telemetry_validate_cleanly() {
     let runtime_toml = br#"format = "pnk-runtime/1"
 
 [engine]
