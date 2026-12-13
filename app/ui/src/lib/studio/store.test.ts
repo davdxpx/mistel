@@ -520,6 +520,39 @@ function makeBackend(over: Partial<StudioBackend> = {}): StudioBackend {
       plannedCommands: opts.localPath ? [] : ['git clone --branch dev --depth 1 ...'],
       logTail: [],
     })),
+    toolchainStatus: vi.fn(async () => ({
+      ready: true,
+      micromambaInstalled: true,
+      envInstalled: true,
+      gitPath: 'toolchain/env/git',
+      pythonPath: 'toolchain/env/python',
+      cmakePath: 'toolchain/env/cmake',
+      gccPath: 'toolchain/env/gcc',
+      importerPath: 'toolchain/bin/nximport_cli',
+      engineConnected: true,
+      keysConfigured: true,
+      toolchainDir: 'toolchain',
+      workRoot: 'work/demo',
+    })),
+    toolchainInstall: vi.fn(async () => ({
+      ok: true,
+      status: {
+        ready: true,
+        micromambaInstalled: true,
+        envInstalled: true,
+        gitPath: 'toolchain/env/git',
+        pythonPath: 'toolchain/env/python',
+        cmakePath: 'toolchain/env/cmake',
+        gccPath: 'toolchain/env/gcc',
+        importerPath: 'toolchain/bin/nximport_cli',
+        engineConnected: true,
+        keysConfigured: true,
+        toolchainDir: 'toolchain',
+        workRoot: 'work/demo',
+      },
+      warnings: [],
+    })),
+    toolchainCancel: vi.fn(async () => false),
     recompDoctor: vi.fn(async () => ({
       readyForIngest: true,
       readyForSurvey: true,
@@ -1069,6 +1102,13 @@ describe('Kit Studio next steps', () => {
     const conn = await s.connectEngine({ engineId: 'peanuts', setActive: true, dryRun: false });
     expect(conn?.action).toBe('cloned_repo');
     expect(api.recompConnectEngine).toHaveBeenCalled();
+
+    await s.installToolchain('peanuts');
+    expect(s.setupComplete).toBe(true);
+    expect(api.toolchainInstall).toHaveBeenCalledWith('peanuts');
+
+    await s.pickAndSaveProdKeys('keys/prod.keys');
+    expect(s.recompEnv.prodKeys).toBe('keys/prod.keys');
   });
 
   it('builds nximport_cli and ports patches across ExeFS updates', async () => {

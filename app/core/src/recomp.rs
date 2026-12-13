@@ -43,6 +43,8 @@ pub struct RecompEnvConfig {
     #[serde(default)]
     pub work_root: Option<String>,
     #[serde(default)]
+    pub toolchain_dir: Option<String>,
+    #[serde(default)]
     pub engines: BTreeMap<String, String>,
 }
 
@@ -467,6 +469,7 @@ fn normalize_env(cfg: &RecompEnvConfig) -> RecompEnvConfig {
         python: opt_clean(&cfg.python),
         nximport_cli: opt_clean(&cfg.nximport_cli),
         work_root: opt_clean(&cfg.work_root),
+        toolchain_dir: opt_clean(&cfg.toolchain_dir),
         engines,
     }
 }
@@ -483,6 +486,7 @@ fn format_recomp_env_toml(cfg: &RecompEnvConfig) -> String {
         ("python", &norm.python),
         ("nximport_cli", &norm.nximport_cli),
         ("work_root", &norm.work_root),
+        ("toolchain_dir", &norm.toolchain_dir),
     ] {
         if let Some(val) = opt_clean(v) {
             out.push_str(&format!("{} = {}\n", toml_key(k), toml_string(&val)));
@@ -523,6 +527,7 @@ pub fn load_recomp_env(config_dir: &Path) -> Result<RecompEnvConfig> {
         python: pick("python"),
         nximport_cli: pick("nximport_cli"),
         work_root: pick("work_root"),
+        toolchain_dir: pick("toolchain_dir"),
         engines,
     }))
 }
@@ -561,6 +566,7 @@ pub fn merge_env(base: &RecompEnvConfig, over: Option<&RecompEnvConfig>) -> Reco
         python: opt_clean(&o.python).or_else(|| opt_clean(&base.python)),
         nximport_cli: opt_clean(&o.nximport_cli).or_else(|| opt_clean(&base.nximport_cli)),
         work_root: opt_clean(&o.work_root).or_else(|| opt_clean(&base.work_root)),
+        toolchain_dir: opt_clean(&o.toolchain_dir).or_else(|| opt_clean(&base.toolchain_dir)),
         engines,
     })
 }
@@ -759,13 +765,14 @@ pub fn recomp_connect_engine(
         )
     };
 
-    let git_bin = find_in_path(if cfg!(windows) { &["git.exe", "git"] } else { &["git"] });
+    let git_bin = find_git_bin(&cfg);
     let resolved_git = match git_bin {
         Some(p) => p,
         None if opts.dry_run => PathBuf::from("git"),
         None => {
-            return Err(Error::Value(
-                "git executable not found on PATH; install Git or link a local engine folder.".into(),
+            return Err(Error::coded(
+                "recomp.toolchain_missing",
+                "git executable was not found; install Mistel's managed build tools or Git.",
             ))
         }
     };
@@ -872,14 +879,82 @@ fn resolve_firmware(cfg: &RecompEnvConfig) -> Option<PathBuf> {
     }
 }
 
-fn resolve_python(cfg: &RecompEnvConfig) -> Option<PathBuf> {
-    if let Some(p) = opt_clean(&cfg.python) {
+fn resolve_toolchain_root(cfg: &RecompEnvConfig) -> Option<PathBuf> {
+    if let Some(p) = opt_clean(&cfg.toolchain_dir) {
         let pb = PathBuf::from(p);
-        if pb.is_file() {
+        if pb.is_dir() {
             return Some(pb);
         }
     }
-    find_in_path(if cfg!(windows) { &["python.exe", "python3.exe"] } else { &["python3", "python"] })
+    if let Ok(env_p) = std::env::var("MISTEL_TOOLCHAIN_DIR") {
+        let pb = PathBuf::from(env_p.trim());
+        if pb.is_dir() {
+            return Some(pb);
+        }
+    }
+    None
+}
+
+/// Ordered search directories inside Mistel's managed zero-install toolchain root.
+pub fn managed_toolchain_bin_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut out = vec![root.join("bin"), root.join("env")];
+    if cfg!(windows) {
+        out.push(root.join("env").join("Scripts"));
+        out.push(root.join("env").join("Library").join("bin"));
+        out.push(root.join("env").join("Library").join("cmd"));
+        out.push(root.join("env").join("Library").join("mingw-w64").join("bin"));
+    } else {
+        out.push(root.join("env").join("bin"));
+    }
+    out
+}
+
+fn find_in_dirs(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
+    for dir in dirs {
+        for &name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn is_windows_store_python_stub(path: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let lower = path.display().to_string().to_ascii_lowercase();
+    lower.contains("\\windowsapps\\") || lower.contains("/windowsapps/")
+}
+
+/// Locates a usable Python interpreter (managed environment first, skipping Windows Store stubs).
+pub fn resolve_python(cfg: &RecompEnvConfig) -> Option<PathBuf> {
+    if let Some(p) = opt_clean(&cfg.python) {
+        let pb = PathBuf::from(p);
+        if pb.is_file() && !is_windows_store_python_stub(&pb) {
+            return Some(pb);
+        }
+    }
+    if let Some(root) = resolve_toolchain_root(cfg) {
+        let dirs = managed_toolchain_bin_dirs(&root);
+        let names = if cfg!(windows) { &["python.exe"][..] } else { &["python3", "python"][..] };
+        if let Some(p) = find_in_dirs(&dirs, names) {
+            return Some(p);
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    let names = if cfg!(windows) { &["python.exe", "python3.exe"][..] } else { &["python3", "python"][..] };
+    for dir in std::env::split_paths(&path_var) {
+        for &name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() && !is_windows_store_python_stub(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn resolve_nximport_cli(cfg: &RecompEnvConfig, repo: Option<&Path>) -> Option<PathBuf> {
@@ -895,8 +970,13 @@ fn resolve_nximport_cli(cfg: &RecompEnvConfig, repo: Option<&Path>) -> Option<Pa
             return Some(pb);
         }
     }
+    let exe = if cfg!(windows) { "nximport_cli.exe" } else { "nximport_cli" };
+    if let Some(root) = resolve_toolchain_root(cfg) {
+        if let Some(p) = find_in_dirs(&managed_toolchain_bin_dirs(&root), &[exe]) {
+            return Some(p);
+        }
+    }
     if let Some(r) = repo {
-        let exe = if cfg!(windows) { "nximport_cli.exe" } else { "nximport_cli" };
         for rel in [
             r.join("peanuts").join(".build").join("nximport").join("Release").join(exe),
             r.join("peanuts").join(".build").join("nximport").join(exe),
@@ -906,7 +986,7 @@ fn resolve_nximport_cli(cfg: &RecompEnvConfig, repo: Option<&Path>) -> Option<Pa
             }
         }
     }
-    find_in_path(if cfg!(windows) { &["nximport_cli.exe"] } else { &["nximport_cli"] })
+    find_in_path(&[exe])
 }
 
 fn quote_arg(s: &str) -> String {
@@ -1135,7 +1215,10 @@ fn group_probed_titles(entries: Vec<ProbedTitle>) -> Vec<ProbedAppGroup> {
 fn require_nximport_and_keys(cfg: &RecompEnvConfig) -> Result<(PathBuf, Option<PathBuf>)> {
     let repo = resolve_repo(cfg);
     let nximport = resolve_nximport_cli(cfg, repo.as_deref()).ok_or_else(|| {
-        Error::Value("nximport_cli not found; build dm/peanuts/import or configure nximport_cli in Recomp Env.".into())
+        Error::coded(
+            "recomp.importer_missing",
+            "nximport_cli is not installed yet; install Mistel's managed build tools automatically.",
+        )
     })?;
     let keys = resolve_prod_keys(cfg);
     Ok((nximport, keys))
@@ -1161,7 +1244,10 @@ pub fn recomp_probe(cfg: &RecompEnvConfig, inputs: &[PathBuf], runner: &dyn Reco
     }
     let (nximport, keys) = require_nximport_and_keys(cfg)?;
     if keys.is_none() {
-        return Err(Error::Value("Local prod.keys not found; configure prod_keys to probe .nsp/.xci files.".into()));
+        return Err(Error::coded(
+            "recomp.keys_missing",
+            "Local prod.keys file was not found; select prod.keys to decrypt .nsp/.xci files.",
+        ));
     }
     let mut rest = Vec::with_capacity(inputs.len());
     for p in inputs {
@@ -1233,7 +1319,10 @@ pub fn recomp_ingest(
         && opts.inputs[0].extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("nup"));
 
     if !is_single_nup && keys.is_none() {
-        return Err(Error::Value("Local prod.keys not found; configure prod_keys to ingest .nsp/.xci files.".into()));
+        return Err(Error::coded(
+            "recomp.keys_missing",
+            "Local prod.keys file was not found; select prod.keys to ingest .nsp/.xci files.",
+        ));
     }
     for inp in &opts.inputs {
         if !inp.exists() {
@@ -1402,10 +1491,10 @@ pub fn recomp_survey(
     opts: &RecompSurveyOptions,
     runner: &dyn RecompRunner,
 ) -> Result<RecompSurveyReport> {
-    let repo =
-        resolve_repo(cfg).ok_or_else(|| Error::Value("Set peanuts_repo to run Peanuts Native survey tools.".into()))?;
+    let repo = resolve_repo(cfg)
+        .ok_or_else(|| Error::coded("recomp.engine_missing", "Target engine repository is not connected yet."))?;
     let python = resolve_python(cfg)
-        .ok_or_else(|| Error::Value("Python interpreter not found; configure python in Recomp Env.".into()))?;
+        .ok_or_else(|| Error::coded("recomp.python_missing", "Python runtime is not installed yet."))?;
     let (work_dir, exefs_dir) = resolve_exefs_dir(&opts.work_or_exefs_dir)?;
     let main_nso = exefs_dir.join("main");
     if !opts.dry_run && !main_nso.is_file() {
@@ -1575,8 +1664,26 @@ pub fn recomp_survey(
     Ok(report)
 }
 
-fn find_cmake_bin() -> Option<PathBuf> {
-    if let Some(p) = find_in_path(if cfg!(windows) { &["cmake.exe"] } else { &["cmake"] }) {
+/// Locates `git` inside Mistel's managed toolchain root first, then PATH.
+pub fn find_git_bin(cfg: &RecompEnvConfig) -> Option<PathBuf> {
+    let names = if cfg!(windows) { &["git.exe", "git"][..] } else { &["git"][..] };
+    if let Some(root) = resolve_toolchain_root(cfg) {
+        if let Some(p) = find_in_dirs(&managed_toolchain_bin_dirs(&root), names) {
+            return Some(p);
+        }
+    }
+    find_in_path(names)
+}
+
+/// Locates `cmake` inside Mistel's managed toolchain root first, then PATH or standard locations.
+pub fn find_cmake_bin(cfg: &RecompEnvConfig) -> Option<PathBuf> {
+    let names = if cfg!(windows) { &["cmake.exe"][..] } else { &["cmake"][..] };
+    if let Some(root) = resolve_toolchain_root(cfg) {
+        if let Some(p) = find_in_dirs(&managed_toolchain_bin_dirs(&root), names) {
+            return Some(p);
+        }
+    }
+    if let Some(p) = find_in_path(names) {
         return Some(p);
     }
     if cfg!(windows) {
@@ -1600,7 +1707,15 @@ fn find_cmake_bin() -> Option<PathBuf> {
     None
 }
 
-fn find_gcc_bin() -> Option<PathBuf> {
+/// Locates GCC (`x86_64-w64-mingw32-gcc.exe` / `gcc.exe` on Windows) inside Mistel's managed toolchain root first.
+pub fn find_gcc_bin(cfg: &RecompEnvConfig) -> Option<PathBuf> {
+    if let Some(root) = resolve_toolchain_root(cfg) {
+        let names =
+            if cfg!(windows) { &["x86_64-w64-mingw32-gcc.exe", "gcc.exe"][..] } else { &["gcc", "cc", "clang"][..] };
+        if let Some(p) = find_in_dirs(&managed_toolchain_bin_dirs(&root), names) {
+            return Some(p);
+        }
+    }
     if cfg!(windows) {
         if let Ok(prefix) = std::env::var("MINGW_PREFIX") {
             let p = PathBuf::from(prefix.trim()).join("bin").join("gcc.exe");
@@ -1620,9 +1735,31 @@ fn find_gcc_bin() -> Option<PathBuf> {
                 return Some(p);
             }
         }
-        find_in_path(&["gcc.exe"])
+        find_in_path(&["x86_64-w64-mingw32-gcc.exe", "gcc.exe"])
     } else {
         find_in_path(&["gcc", "cc", "clang"])
+    }
+}
+
+/// Locates `ninja` inside Mistel's managed toolchain root first, then PATH.
+pub fn find_ninja_bin(cfg: &RecompEnvConfig) -> Option<PathBuf> {
+    let names = if cfg!(windows) { &["ninja.exe"][..] } else { &["ninja"][..] };
+    if let Some(root) = resolve_toolchain_root(cfg) {
+        if let Some(p) = find_in_dirs(&managed_toolchain_bin_dirs(&root), names) {
+            return Some(p);
+        }
+    }
+    find_in_path(names)
+}
+
+fn find_managed_static_zlib(cfg: &RecompEnvConfig) -> Option<(PathBuf, PathBuf)> {
+    let root = resolve_toolchain_root(cfg)?;
+    let lib = root.join("zlib").join("lib").join("libzlibstatic.a");
+    let inc = root.join("zlib").join("include");
+    if lib.is_file() && inc.join("zlib.h").is_file() {
+        Some((lib, inc))
+    } else {
+        None
     }
 }
 
@@ -1648,44 +1785,50 @@ fn build_importer_with_tools(
     runner: &dyn RecompRunner,
     cmake: Option<PathBuf>,
     gcc: Option<PathBuf>,
+    ninja: Option<PathBuf>,
 ) -> Result<RecompBuildImporterReport> {
     let repo = resolve_repo(cfg)
-        .ok_or_else(|| Error::Value("Set peanuts_repo to build nximport_cli from dm/peanuts/import.".into()))?;
+        .ok_or_else(|| Error::coded("recomp.engine_missing", "Target engine repository is not connected yet."))?;
     let src_dir = repo.join("dm").join("peanuts").join("import");
     if !src_dir.join("CMakeLists.txt").is_file() {
         return Err(Error::Value(format!("Missing importer CMakeLists.txt at {}", src_dir.display())));
     }
 
     let build_dir = opts.build_dir.clone().unwrap_or_else(|| repo.join("peanuts").join(".build").join("nximport"));
-    let generator = if cfg!(windows) { Some("MinGW Makefiles".to_string()) } else { None };
+    let generator = if ninja.is_some() {
+        Some("Ninja".to_string())
+    } else if cfg!(windows) {
+        Some("MinGW Makefiles".to_string())
+    } else {
+        None
+    };
     let mut warnings = Vec::new();
     let mut notes = Vec::new();
 
     if !opts.dry_run {
         if cmake.is_none() {
-            return Err(Error::Value(
-                "cmake was not found on PATH or standard install folders; install CMake 3.22+ to build nximport_cli."
-                    .into(),
+            return Err(Error::coded(
+                "recomp.toolchain_missing",
+                "cmake was not found; install Mistel's managed build tools or CMake 3.22+.",
             ));
         }
         if gcc.is_none() {
-            return Err(Error::Value(if cfg!(windows) {
-                "MinGW-w64 gcc was not found in MSYS2 UCRT64 or PATH; MSVC is not supported by dm/peanuts/import/CMakeLists.txt."
-                    .into()
-            } else {
-                "No C compiler (gcc/cc/clang) was found on PATH to build nximport_cli.".into()
-            }));
+            return Err(Error::coded(
+                "recomp.toolchain_missing",
+                if cfg!(windows) {
+                    "MinGW-w64 gcc was not found; install Mistel's managed build tools automatically."
+                } else {
+                    "No C compiler (gcc/cc/clang) was found; install Mistel's managed build tools."
+                },
+            ));
         }
     } else {
         if cmake.is_none() {
-            warnings.push("cmake not found; install CMake 3.22+ before running live build.".into());
+            warnings.push("cmake not found; install Mistel's managed build tools before running live build.".into());
         }
         if gcc.is_none() {
-            warnings.push(if cfg!(windows) {
-                "MinGW-w64 gcc not found in MSYS2 UCRT64 or PATH; MSVC is not supported.".into()
-            } else {
-                "No C compiler (gcc/cc/clang) found on PATH.".into()
-            });
+            warnings
+                .push("C compiler not found; install Mistel's managed build tools before running live build.".into());
         }
     }
 
@@ -1697,11 +1840,19 @@ fn build_importer_with_tools(
     }
     if let Some(ref g) = gcc {
         cfg_args.push(format!("-DCMAKE_C_COMPILER={}", cmake_path_arg(g)));
-        if cfg!(windows) {
+        if generator.as_deref() == Some("Ninja") {
+            if let Some(ref n) = ninja {
+                cfg_args.push(format!("-DCMAKE_MAKE_PROGRAM={}", cmake_path_arg(n)));
+            }
+        } else if cfg!(windows) {
             if let Some(make_bin) = g.parent().map(|d| d.join("mingw32-make.exe")).filter(|m| m.is_file()) {
                 cfg_args.push(format!("-DCMAKE_MAKE_PROGRAM={}", cmake_path_arg(&make_bin)));
             }
         }
+    }
+    if let Some((ref zlib_lib, ref zlib_inc)) = find_managed_static_zlib(cfg) {
+        cfg_args.push(format!("-DZLIB_LIBRARY={}", cmake_path_arg(zlib_lib)));
+        cfg_args.push(format!("-DZLIB_INCLUDE_DIR={}", cmake_path_arg(zlib_inc)));
     }
     cfg_args.push("-DCMAKE_BUILD_TYPE=Release".into());
     cfg_args.push("-S".into());
@@ -1740,6 +1891,11 @@ fn build_importer_with_tools(
     let mut extra_dirs = Vec::new();
     if let Some(p) = gcc.as_ref().and_then(|g| g.parent()) {
         extra_dirs.push(p);
+    }
+    if let Some(p) = ninja.as_ref().and_then(|n| n.parent()) {
+        if !extra_dirs.contains(&p) {
+            extra_dirs.push(p);
+        }
     }
     if let Some(p) = cmake_prog.parent().filter(|p| !p.as_os_str().is_empty()) {
         if !extra_dirs.contains(&p) {
@@ -1794,7 +1950,7 @@ pub fn recomp_build_importer(
     opts: &RecompBuildImporterOptions,
     runner: &dyn RecompRunner,
 ) -> Result<RecompBuildImporterReport> {
-    build_importer_with_tools(cfg, opts, runner, find_cmake_bin(), find_gcc_bin())
+    build_importer_with_tools(cfg, opts, runner, find_cmake_bin(cfg), find_gcc_bin(cfg), find_ninja_bin(cfg))
 }
 
 struct TempDirGuard(PathBuf, Option<PathBuf>);
@@ -2009,9 +2165,9 @@ pub fn recomp_port_update(
 
     if !main_offsets.is_empty() {
         let repo = resolve_repo(cfg)
-            .ok_or_else(|| Error::Value("Set peanuts_repo to run dm/tools/nso.py and nso_fnmap.py.".into()))?;
+            .ok_or_else(|| Error::coded("recomp.engine_missing", "Target engine repository is not connected yet."))?;
         let python = resolve_python(cfg)
-            .ok_or_else(|| Error::Value("Python interpreter not found; configure python in Recomp Env.".into()))?;
+            .ok_or_else(|| Error::coded("recomp.python_missing", "Python runtime is not installed yet."))?;
         let nso_py = repo.join("dm/tools/nso.py");
         let fnmap_py = repo.join("dm/tools/nso_fnmap.py");
         for tool in [&nso_py, &fnmap_py] {
@@ -2172,9 +2328,10 @@ pub fn recomp_pack(
     if opts.inputs.is_empty() {
         return Err(Error::Value("Provide game .nsp/.xci files, a .nup file, or a dump directory.".into()));
     }
-    let repo = resolve_repo(cfg).ok_or_else(|| Error::Value("Set peanuts_repo to run peanuts_build.py.".into()))?;
+    let repo = resolve_repo(cfg)
+        .ok_or_else(|| Error::coded("recomp.engine_missing", "Target engine repository is not connected yet."))?;
     let python = resolve_python(cfg)
-        .ok_or_else(|| Error::Value("Python interpreter not found; configure python in Recomp Env.".into()))?;
+        .ok_or_else(|| Error::coded("recomp.python_missing", "Python runtime is not installed yet."))?;
     let build_py = repo.join("peanuts/scripts/peanuts_build.py");
     if !build_py.is_file() {
         return Err(Error::Value(format!("Missing build script at {}", build_py.display())));
@@ -2273,10 +2430,10 @@ pub fn recomp_diagnose(
     if !opts.log_path.exists() {
         return Err(Error::Value(format!("Log path does not exist: {}", opts.log_path.display())));
     }
-    let repo =
-        resolve_repo(cfg).ok_or_else(|| Error::Value("Set peanuts_repo to run dm/tools/log_digest.py.".into()))?;
+    let repo = resolve_repo(cfg)
+        .ok_or_else(|| Error::coded("recomp.engine_missing", "Target engine repository is not connected yet."))?;
     let python = resolve_python(cfg)
-        .ok_or_else(|| Error::Value("Python interpreter not found; configure python in Recomp Env.".into()))?;
+        .ok_or_else(|| Error::coded("recomp.python_missing", "Python runtime is not installed yet."))?;
     let digest_py = repo.join("dm/tools/log_digest.py");
     if !digest_py.is_file() {
         return Err(Error::Value(format!("Missing log_digest tool at {}", digest_py.display())));
@@ -2650,6 +2807,7 @@ mod tests {
             python: Some(py.display().to_string()),
             nximport_cli: Some(nx.display().to_string()),
             work_root: Some(root.join("work").display().to_string()),
+            toolchain_dir: None,
             engines: BTreeMap::from([("peanuts".into(), repo.display().to_string())]),
         }
     }
@@ -2832,6 +2990,7 @@ D:\\games\\Update_v1.0.4.nsp  (2 titles, 0.15s)
             &noop_runner,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(dry.ok && dry.dry_run);
@@ -2843,15 +3002,17 @@ D:\\games\\Update_v1.0.4.nsp  (2 titles, 0.15s)
             assert!(dry.planned_commands[0].contains("MinGW Makefiles"));
         }
 
-        // Non-dry-run gives clear errors when cmake or gcc is missing (no MSVC fallback).
+        // Non-dry-run gives coded errors when cmake or gcc is missing.
         let no_cmake = build_importer_with_tools(
             &cfg,
             &RecompBuildImporterOptions { build_dir: None, dry_run: false },
             &noop_runner,
             None,
             Some(fake_gcc.clone()),
+            None,
         )
         .unwrap_err();
+        assert_eq!(no_cmake.code(), Some("recomp.toolchain_missing"));
         assert!(no_cmake.to_string().contains("cmake"));
 
         let no_gcc = build_importer_with_tools(
@@ -2860,8 +3021,10 @@ D:\\games\\Update_v1.0.4.nsp  (2 titles, 0.15s)
             &noop_runner,
             Some(fake_cmake.clone()),
             None,
+            None,
         )
         .unwrap_err();
+        assert_eq!(no_gcc.code(), Some("recomp.toolchain_missing"));
         assert!(no_gcc.to_string().to_ascii_lowercase().contains("gcc"));
 
         // Live build with fake runner creates nximport_cli binary.
@@ -2883,6 +3046,7 @@ D:\\games\\Update_v1.0.4.nsp  (2 titles, 0.15s)
             &build_runner,
             Some(fake_cmake),
             Some(fake_gcc),
+            None,
         )
         .unwrap();
         assert!(built.ok && !built.dry_run);
@@ -3176,6 +3340,65 @@ reason = "synthetic cut"
         .unwrap();
         assert_eq!(pulled.action, "updated_repo");
         assert_eq!(clone_runner.calls.borrow().len(), 2);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn coded_recomp_errors_and_managed_toolchain_discovery_work() {
+        let root = temp_dir("coded");
+        let tc = root.join("toolchain");
+        let bin = tc.join("bin");
+        let env_lib_bin = tc.join("env").join("Library").join("bin");
+        let env_root = tc.join("env");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&env_lib_bin).unwrap();
+        std::fs::create_dir_all(&env_root).unwrap();
+
+        let py_exe = env_root.join(if cfg!(windows) { "python.exe" } else { "bin/python3" });
+        if let Some(p) = py_exe.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(&py_exe, b"py").unwrap();
+
+        let nx_exe = bin.join(if cfg!(windows) { "nximport_cli.exe" } else { "nximport_cli" });
+        std::fs::write(&nx_exe, b"nx").unwrap();
+
+        let cmake_exe = env_lib_bin.join(if cfg!(windows) { "cmake.exe" } else { "cmake" });
+        if !cfg!(windows) {
+            std::fs::write(tc.join("env").join("bin").join("cmake"), b"cm").unwrap();
+        } else {
+            std::fs::write(&cmake_exe, b"cm").unwrap();
+        }
+
+        let empty = RecompEnvConfig::default();
+        let runner = FakeRunner {
+            calls: RefCell::new(Vec::new()),
+            responder: Box::new(|_, _| CmdOutput { status: 0, stdout: String::new(), stderr: String::new() }),
+        };
+
+        let sample_input = root.join("Game.nsp");
+        std::fs::write(&sample_input, b"PFS0").unwrap();
+        let err_imp = recomp_probe(&empty, std::slice::from_ref(&sample_input), &runner).unwrap_err();
+        assert_eq!(err_imp.code(), Some("recomp.importer_missing"));
+
+        let work_empty = root.join("w");
+        std::fs::create_dir_all(work_empty.join("exefs")).unwrap();
+        std::fs::write(work_empty.join("exefs").join("main"), b"NSO0").unwrap();
+        let err_eng = recomp_survey(
+            &empty,
+            &RecompSurveyOptions { work_or_exefs_dir: work_empty, reference_exefs_dir: None, dry_run: true },
+            &runner,
+        )
+        .unwrap_err();
+        assert_eq!(err_eng.code(), Some("recomp.engine_missing"));
+
+        let cfg = RecompEnvConfig { toolchain_dir: Some(tc.display().to_string()), ..Default::default() };
+        assert_eq!(resolve_python(&cfg), Some(py_exe));
+        assert_eq!(resolve_nximport_cli(&cfg, None), Some(nx_exe));
+        if cfg!(windows) {
+            assert_eq!(find_cmake_bin(&cfg), Some(cmake_exe));
+        }
 
         std::fs::remove_dir_all(&root).unwrap();
     }

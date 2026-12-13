@@ -148,6 +148,46 @@ const CATALOGUE: &[Entry] = &[
         fix: "The report was not added. Check the values, then add it again.",
         actions: &[],
     },
+    Entry {
+        code: "recomp.engine_missing",
+        step: Some("recomp"),
+        severity: Severity::Blocker,
+        title: "Target engine is not connected yet",
+        fix: "Connect the official Peanuts Native repository or link a local folder so Mistel can prepare and build games.",
+        actions: &[("install_toolchain", "Set up automatically"), ("open_engines", "Open Engines settings")],
+    },
+    Entry {
+        code: "recomp.toolchain_missing",
+        step: Some("recomp"),
+        severity: Severity::Blocker,
+        title: "Build tools are not installed yet",
+        fix: "Mistel installs its own isolated Python, Git, CMake, compiler, and game importer automatically without changing your system.",
+        actions: &[("install_toolchain", "Install build tools"), ("open_engines", "Open Engines settings")],
+    },
+    Entry {
+        code: "recomp.importer_missing",
+        step: Some("recomp"),
+        severity: Severity::Blocker,
+        title: "Game importer is not ready yet",
+        fix: "Install or repair the managed build tools so Mistel can read .nsp and .xci files.",
+        actions: &[("install_toolchain", "Set up build tools"), ("open_engines", "Open Engines settings")],
+    },
+    Entry {
+        code: "recomp.keys_missing",
+        step: Some("recomp"),
+        severity: Severity::Blocker,
+        title: "Your prod.keys file is needed",
+        fix: "Choose your own prod.keys once. It stays only on this PC and is never exported or shared.",
+        actions: &[("pick_keys", "Choose prod.keys"), ("open_engines", "Open Engines settings")],
+    },
+    Entry {
+        code: "recomp.python_missing",
+        step: Some("recomp"),
+        severity: Severity::Blocker,
+        title: "Python runtime is not installed yet",
+        fix: "Install Mistel's managed build tools to get a ready-to-use Python environment automatically.",
+        actions: &[("install_toolchain", "Install build tools"), ("open_engines", "Open Engines settings")],
+    },
 ];
 
 /// The problem for an error: the catalogue entry of its code, or a plain one by kind.

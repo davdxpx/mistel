@@ -20,42 +20,52 @@
   import ProfileStep from './studio/ProfileStep.svelte';
   import RecompStep from './studio/RecompStep.svelte';
   import VerifyStep from './studio/VerifyStep.svelte';
-  import { pickFolder, pickSave } from './studio/pick';
+  import { pickFile, pickFolder, pickSave } from './studio/pick';
   import './studio/studio.css';
 
-  /**
-   * Kit Studio: build kits only (domain kit). One header per step with its two actions and their shortcuts, the steps
-   * as one segment with a state square each, Rehearse or Live for every device step, the step's problem in place,
-   * and a confirmation before going live and before the first signed export of a session.
-   */
+  type PrimaryArea = 'build' | 'editor' | 'lab' | 'release';
+  type EditorSubView = 'init' | 'profile' | 'content' | 'display';
+  type ReleaseSubView = 'export' | 'verify';
+
   const TITLES: Record<StudioSubView, string> = {
-    recomp: 'Source and Build',
+    recomp: 'Game and Build',
     init: 'Kit Project',
-    profile: 'Profile and Patches',
-    content: 'Content',
+    profile: 'Runtime and Patches',
+    content: 'Text and Content',
     display: 'Screen Fill',
     lab: 'Device Lab',
     export: 'Export and Sign',
-    verify: 'Verify',
+    verify: 'Verify Archive',
   };
-  const TAB_LABELS: Record<StudioSubView, string> = {
-    recomp: 'Source & Build',
-    init: 'Project',
-    profile: 'Profile & Patches',
-    content: 'Content',
-    display: 'Screen Fill',
-    lab: 'Device Lab',
-    export: 'Export',
-    verify: 'Verify',
-  };
-  const ORDER: StudioSubView[] = ['recomp', 'init', 'profile', 'content', 'display', 'lab', 'export', 'verify'];
+
+  let lastEditorTab = $state<EditorSubView>('init');
+  let lastReleaseTab = $state<ReleaseSubView>('export');
 
   const project = $derived(studio.activeProject);
   const step = $derived(studio.subView);
   const problem = $derived(studio.problems[step] ?? null);
   const live = $derived(!studio.rehearseMode);
+
+  const area = $derived<PrimaryArea>(
+    step === 'recomp'
+      ? 'build'
+      : step === 'lab'
+        ? 'lab'
+        : step === 'export' || step === 'verify'
+          ? 'release'
+          : 'editor',
+  );
+
+  $effect(() => {
+    if (step === 'init' || step === 'profile' || step === 'content' || step === 'display') {
+      lastEditorTab = step;
+    } else if (step === 'export' || step === 'verify') {
+      lastReleaseTab = step;
+    }
+  });
+
   const projectLine = $derived.by(() => {
-    if (!project) return 'no kit project open';
+    if (!project) return 'No kit project open';
     const link = project.dump;
     const build = link?.matchedVersion
       ? `build ${link.matchedVersion} (${(link.mainBuild ?? '').slice(0, 8)})`
@@ -69,8 +79,10 @@
     switch (s) {
       case 'recomp':
         return studio.recompDiagnoseReport
-          ? (studio.recompDiagnoseReport.ok ? 'ok' : 'bad')
-          : studio.recompDoctorReport?.readyForIngest
+          ? studio.recompDiagnoseReport.ok
+            ? 'ok'
+            : 'bad'
+          : studio.setupComplete
             ? 'ok'
             : 'off';
       case 'profile':
@@ -100,22 +112,50 @@
     }
   }
 
-  const stepOptions = $derived(ORDER.map((s) => ({ value: s, label: TAB_LABELS[s], fit: tone(s) })));
-  const activeEngineId = $derived(studio.recompEnv.activeEngine ?? 'peanuts');
-
-  async function onEngineChange(e: Event & { currentTarget: HTMLSelectElement }) {
-    const id = e.currentTarget.value;
-    const desc = studio.recompEngines.find((x) => x.id === id);
-    await studio.setActiveEngine(id);
-    if (desc && !desc.connected) {
-      openSettings('engines');
-      workspace.go('settings');
-    }
+  function worstTone(list: StudioSubView[]): 'ok' | 'warn' | 'bad' | 'off' {
+    const fits = list.map(tone);
+    if (fits.includes('bad')) return 'bad';
+    if (fits.includes('warn')) return 'warn';
+    if (fits.includes('ok')) return 'ok';
+    return 'off';
   }
+
+  const areaOptions = $derived([
+    { value: 'build' as PrimaryArea, label: 'Game & Build', fit: tone('recomp') },
+    { value: 'editor' as PrimaryArea, label: 'Kit Editor', fit: worstTone(['init', 'profile', 'content', 'display']) },
+    { value: 'lab' as PrimaryArea, label: 'Device Lab', fit: tone('lab') },
+    { value: 'release' as PrimaryArea, label: 'Export & Verify', fit: worstTone(['export', 'verify']) },
+  ]);
+
+  const editorOptions = $derived([
+    { value: 'init' as EditorSubView, label: 'Overview', fit: tone('init') },
+    { value: 'profile' as EditorSubView, label: 'Runtime & Patches', fit: tone('profile') },
+    { value: 'content' as EditorSubView, label: 'Text & Content', fit: tone('content') },
+    { value: 'display' as EditorSubView, label: 'Screen Fill', fit: tone('display') },
+  ]);
+
+  const releaseOptions = $derived([
+    { value: 'export' as ReleaseSubView, label: 'Export & Sign', fit: tone('export') },
+    { value: 'verify' as ReleaseSubView, label: 'Verify Archive', fit: tone('verify') },
+  ]);
+
   const modeOptions = [
-    { value: 'rehearse' as const, label: 'Rehearse' },
-    { value: 'live' as const, label: 'Live' },
+    { value: 'rehearse' as const, label: 'Preview only' },
+    { value: 'live' as const, label: 'Run live' },
   ];
+
+  const activeEngineDesc = $derived(
+    studio.recompEngines.find((e) => e.active) ??
+      studio.recompEngines.find((e) => e.id === (studio.recompEnv.activeEngine ?? 'peanuts')) ??
+      null,
+  );
+
+  function selectArea(next: PrimaryArea) {
+    if (next === 'build') studio.subView = 'recomp';
+    else if (next === 'editor') studio.subView = lastEditorTab;
+    else if (next === 'lab') studio.subView = 'lab';
+    else studio.subView = lastReleaseTab;
+  }
 
   async function openProject() {
     const p = await pickFolder('Open a kit project (mistel.toml)');
@@ -138,6 +178,16 @@
   /** The buttons of a problem, by the ids the core gives them. */
   async function act(id: string) {
     switch (id) {
+      case 'install_toolchain':
+        return studio.installToolchain();
+      case 'open_engines':
+        openSettings('engines');
+        return workspace.go('settings');
+      case 'pick_keys': {
+        const p = await pickFile('Select your local prod.keys file', [{ name: 'Switch keys', extensions: ['keys'] }]);
+        if (p) return studio.pickAndSaveProdKeys(p);
+        return;
+      }
       case 'browse_dump':
       case 'find_dump':
         return findDump();
@@ -180,19 +230,20 @@
   onMount(() => {
     void studio.loadTargets();
     void studio.loadRecompEnv();
+    void studio.loadToolchainStatus();
     return commands.add(
-      { id: 'kit.recomp.doctor', label: 'Kit Studio: Check recomp toolchain', when: () => here() && step === 'recomp', run: () => void studio.runRecompDoctor() },
-      { id: 'kit.recomp.probe', label: 'Kit Studio: Probe Switch .nsp/.xci files', when: () => here() && step === 'recomp', run: () => void studio.probeSwitchFiles() },
-      { id: 'kit.open', label: 'Kit Studio: Open project', keys: 'Ctrl O', when: () => here() && step === 'init', run: () => void openProject() },
-      { id: 'kit.create', label: 'Kit Studio: Create kit project', keys: 'Ctrl Enter', when: () => here() && step === 'init', run: () => void studio.initProject() },
-      { id: 'kit.profile.check', label: 'Kit Studio: Check patches against dump', when: () => here() && step === 'profile', run: () => void studio.checkPatches() },
-      { id: 'kit.profile.save', label: 'Kit Studio: Save typed patches', keys: 'Ctrl S', when: () => here() && step === 'profile', run: () => void studio.savePatches() },
-      { id: 'kit.verify.run', label: 'Kit Studio: Verify package archive', keys: 'Ctrl Enter', when: () => here() && step === 'verify', run: () => void studio.verify() },
-      { id: 'kit.save', label: 'Kit Studio: Save recipe', keys: 'Ctrl S', when: () => here() && step === 'content', run: () => void studio.saveRecipeToProject() },
-      { id: 'kit.run', label: 'Kit Studio: Run on every shape', keys: 'F5', when: () => here() && (step === 'lab' || step === 'display'), run: () => (step === 'display' ? (studio.subView = 'lab') : void studio.runLabSmoke(device.adb)) },
-      { id: 'kit.seeds', label: 'Kit Studio: Pull seeds', keys: 'Ctrl P', when: () => here() && step === 'lab', run: () => void studio.pullLabSeeds(device.adb) },
-      { id: 'kit.check', label: 'Kit Studio: Check the kit', keys: 'Ctrl Shift C', when: () => here() && step === 'export', run: () => void studio.exportKit(true) },
-      { id: 'kit.export', label: 'Kit Studio: Export the kit', keys: 'Ctrl Enter', when: () => here() && step === 'export', run: () => void studio.exportKit(false) },
+      { id: 'kit.recomp.doctor', label: 'Studio: Check build environment', when: () => here() && step === 'recomp', run: () => void studio.runRecompDoctor() },
+      { id: 'kit.recomp.probe', label: 'Studio: Probe game files', when: () => here() && step === 'recomp', run: () => void studio.probeSwitchFiles() },
+      { id: 'kit.open', label: 'Studio: Open kit project', keys: 'Ctrl O', when: () => here(), run: () => void openProject() },
+      { id: 'kit.create', label: 'Studio: Create kit project', keys: 'Ctrl Enter', when: () => here() && step === 'init', run: () => void studio.initProject() },
+      { id: 'kit.profile.check', label: 'Studio: Check patches against dump', when: () => here() && step === 'profile', run: () => void studio.checkPatches() },
+      { id: 'kit.profile.save', label: 'Studio: Save typed patches', keys: 'Ctrl S', when: () => here() && step === 'profile', run: () => void studio.savePatches() },
+      { id: 'kit.verify.run', label: 'Studio: Verify package archive', keys: 'Ctrl Enter', when: () => here() && step === 'verify', run: () => void studio.verify() },
+      { id: 'kit.save', label: 'Studio: Save recipe', keys: 'Ctrl S', when: () => here() && step === 'content', run: () => void studio.saveRecipeToProject() },
+      { id: 'kit.run', label: 'Studio: Run on device', keys: 'F5', when: () => here() && (step === 'lab' || step === 'display'), run: () => (step === 'display' ? (studio.subView = 'lab') : void studio.runLabSmoke(device.adb)) },
+      { id: 'kit.seeds', label: 'Studio: Pull seeds', keys: 'Ctrl P', when: () => here() && step === 'lab', run: () => void studio.pullLabSeeds(device.adb) },
+      { id: 'kit.check', label: 'Studio: Check export', keys: 'Ctrl Shift C', when: () => here() && step === 'export', run: () => void studio.exportKit(true) },
+      { id: 'kit.export', label: 'Studio: Export kit', keys: 'Ctrl Enter', when: () => here() && step === 'export', run: () => void studio.exportKit(false) },
     );
   });
 </script>
@@ -200,10 +251,18 @@
 <div class="studio">
   <PageHeader title={TITLES[step]} sub={projectLine} mono>
     {#if step === 'recomp'}
-      <Button disabled={studio.recompBusy} onclick={() => void studio.probeSwitchFiles()}>Probe</Button>
-      <Button variant="pri" disabled={studio.recompBusy} onclick={() => void studio.runRecompIngest()}>
-        {live ? 'Ingest (.nup)' : 'Plan ingest'}
-      </Button>
+      {#if studio.setupComplete || studio.setupDismissed}
+        <Button disabled={studio.recompBusy || studio.recompInputs.length === 0} onclick={() => void studio.runRecompIngest(false)}>
+          Prepare game
+        </Button>
+        <Button variant="pri" disabled={studio.recompBusy || studio.recompInputs.length === 0} onclick={() => void studio.runRecompPack(false)}>
+          Build pack
+        </Button>
+      {:else}
+        <Button variant="pri" disabled={studio.toolchainInstalling} onclick={() => void studio.installToolchain()}>
+          {studio.toolchainInstalling ? 'Installing tools...' : 'Set up automatically'}
+        </Button>
+      {/if}
     {:else if step === 'init'}
       <Button keys="Ctrl O" disabled={studio.openProjectBusy} onclick={openProject}>Open project</Button>
       <Button variant="pri" keys="Ctrl Enter" disabled={studio.initBusy || !studio.dumpReport} onclick={() => void studio.initProject()}>
@@ -218,7 +277,7 @@
       <Button disabled={!studio.recipePreview.changedCount} onclick={() => studio.resetAllEdits()}>Reset</Button>
       <Button variant="pri" keys="Ctrl S" disabled={studio.saveBusy || !studio.recipePreview.draft} onclick={() => void studio.saveRecipeToProject()}>Save recipe</Button>
     {:else if step === 'display'}
-      <Button keys="F5" onclick={() => (studio.subView = 'lab')}>Try on the device</Button>
+      <Button keys="F5" onclick={() => (studio.subView = 'lab')}>Try on device</Button>
       <Button variant="pri" disabled={studio.displayBusy} onclick={() => void studio.planDisplay()}>{studio.displayBusy ? 'Planning' : 'Plan again'}</Button>
     {:else if step === 'lab'}
       <Button keys="Ctrl P" disabled={studio.labPulling || !studio.labSelectedTargetId} onclick={() => void studio.pullLabSeeds(device.adb)}>
@@ -245,29 +304,36 @@
   </PageHeader>
 
   <div class="stepbar">
-    <Segment options={stepOptions} bind:value={studio.subView} label="Studio workbench tools" />
+    <Segment options={areaOptions} bind:value={() => area, selectArea} label="Studio areas" />
     <span class="push"></span>
-    <label class="engpick">
-      <span class="meta">Engine</span>
-      <select class="engsel" value={activeEngineId} onchange={(e) => void onEngineChange(e)} aria-label="Target engine">
-        {#each studio.recompEngines as eng (eng.id)}
-          <option value={eng.id}>
-            {eng.name}{eng.connected ? '' : eng.status === 'planned' ? ' (planned)' : ' (setup needed)'}
-          </option>
-        {:else}
-          <option value="peanuts">Peanuts Native</option>
-        {/each}
-      </select>
-    </label>
+    <Button
+      class="sm"
+      onclick={() => {
+        openSettings('engines');
+        workspace.go('settings');
+      }}
+    >
+      Engine: {activeEngineDesc?.name ?? 'Peanuts Native'}
+    </Button>
     <Button class="sm" disabled={studio.openProjectBusy} onclick={openProject}>Open project</Button>
-    <Segment options={modeOptions} bind:value={() => (live ? 'live' : 'rehearse'), (v) => studio.setLive(v === 'live')} label="Device mode" />
+    <Segment options={modeOptions} bind:value={() => (live ? 'live' : 'rehearse'), (v) => studio.setLive(v === 'live')} label="Execution mode" />
   </div>
+
+  {#if area === 'editor'}
+    <div class="subbar">
+      <Segment options={editorOptions} bind:value={() => (step as EditorSubView), (v) => (studio.subView = v)} label="Kit Editor views" />
+    </div>
+  {:else if area === 'release'}
+    <div class="subbar">
+      <Segment options={releaseOptions} bind:value={() => (step as ReleaseSubView), (v) => (studio.subView = v)} label="Export and Verify views" />
+    </div>
+  {/if}
 
   {#if problem}
     <div class="probwrap"><ProblemBox {problem} onaction={(id) => void act(id)} ondismiss={() => studio.clearProblem(step)} /></div>
   {/if}
 
-  {#if step === 'recomp'}<RecompStep />
+  {#if step === 'recomp'}<RecompStep onopenProject={openProject} />
   {:else if step === 'init'}<InitStep />
   {:else if step === 'profile'}<ProfileStep />
   {:else if step === 'content'}<ContentStep />
@@ -279,14 +345,14 @@
   {#if studio.pendingConfirm === 'live'}
     <ConfirmDialog
       title="Run on the device?"
-      note="From now on push, smoke runs and seed pulls touch the device. Asked once per session."
+      note="From now on device pushes, smoke runs and seed pulls talk to the selected test build. Asked once per session."
       rows={[
         { label: 'App', value: studio.labTargets.find((t) => t.id === studio.labSelectedTargetId)?.target ?? 'the selected test build', mono: true },
         { label: 'Save', value: 'a DM_SAVE copy; your own save is never written' },
         { label: 'Kit', value: studio.labArtifactPath || 'the last export, SHA-256 checked after copy', mono: true },
       ]}
-      confirmLabel="Go live"
-      cancelLabel="Stay in Rehearse"
+      confirmLabel="Run live"
+      cancelLabel="Keep preview only"
       onanswer={(yes) => void studio.answerConfirm(yes)}
     />
   {:else if studio.pendingConfirm === 'sign'}
@@ -307,8 +373,7 @@
 
 <style>
   .studio { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
-  .stepbar { display: flex; align-items: center; gap: 10px; padding: 12px 24px; border-bottom: 1px solid var(--rule); flex-wrap: wrap; }
-  .engpick { display: flex; align-items: center; gap: 6px; }
-  .engsel { height: 28px; padding: 0 8px; border: 1px solid var(--rule2); border-radius: var(--radius); background: var(--paper); color: var(--ink); font: 13px var(--sans); }
+  .stepbar { display: flex; align-items: center; gap: 10px; padding: 10px 24px; border-bottom: 1px solid var(--rule); flex-wrap: wrap; }
+  .subbar { display: flex; align-items: center; gap: 10px; padding: 8px 24px; border-bottom: 1px solid var(--rule); background: var(--wash); flex-wrap: wrap; }
   .probwrap { padding: 12px 24px 0; }
 </style>

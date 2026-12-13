@@ -1,4 +1,4 @@
-import { status } from '$lib/status.svelte';
+import { inTauri, status } from '$lib/status.svelte';
 import { toasts } from '$lib/toasts.svelte';
 import { studioError, studioProblem, tauriStudio } from './api';
 import {
@@ -53,6 +53,8 @@ import type {
   StudioSubView,
   TargetInfo,
   TargetValidation,
+  ToolchainProgress,
+  ToolchainStatus,
   UniversalExportReport,
   UniversalVerifyReport,
 } from './types';
@@ -245,11 +247,18 @@ export class StudioStore {
     python: null,
     nximportCli: null,
     workRoot: null,
+    toolchainDir: null,
     engines: {},
   });
   recompEngines = $state<EngineDescriptor[]>([]);
   recompConnectReport = $state<ConnectEngineReport | null>(null);
   recompConnecting = $state(false);
+  toolchainStatus = $state<ToolchainStatus | null>(null);
+  toolchainInstalling = $state(false);
+  toolchainProgress = $state<ToolchainProgress | null>(null);
+  toolchainLog = $state<string[]>([]);
+  toolchainError = $state<string | null>(null);
+  setupDismissed = $state(false);
   recompDoctorReport = $state<RecompDoctorReport | null>(null);
   recompInputs = $state<string[]>([]);
   recompWorkDir = $state('');
@@ -960,6 +969,11 @@ export class StudioStore {
     }
   }
 
+  get setupComplete(): boolean {
+    if (this.toolchainStatus?.ready) return true;
+    return Boolean(this.recompDoctorReport?.readyForIngest && this.recompDoctorReport?.readyForPack);
+  }
+
   get effectiveWorkDir(): string {
     const manual = this.recompWorkDir.trim();
     if (manual) return manual;
@@ -1052,6 +1066,74 @@ export class StudioStore {
     await this.saveRecompEnv({ ...this.recompEnv, activeEngine: clean });
   }
 
+  async loadToolchainStatus(): Promise<ToolchainStatus | null> {
+    try {
+      const st = await this.#api.toolchainStatus();
+      this.toolchainStatus = st;
+      return st;
+    } catch {
+      return this.toolchainStatus;
+    }
+  }
+
+  async installToolchain(engineId?: string): Promise<void> {
+    if (this.toolchainInstalling) return;
+    this.toolchainInstalling = true;
+    this.toolchainError = null;
+    this.toolchainLog = [];
+    this.toolchainProgress = {
+      stage: 'starting',
+      step: 1,
+      totalSteps: 5,
+      message: 'Starting isolated toolchain setup',
+      doneBytes: 0,
+      totalBytes: null,
+      logLine: null,
+    };
+
+    let unlisten: (() => void) | null = null;
+    try {
+      if (inTauri) {
+        const { listen } = await import('@tauri-apps/api/event');
+        unlisten = await listen<ToolchainProgress>('toolchain-progress', (ev) => {
+          this.toolchainProgress = ev.payload;
+          if (ev.payload.logLine) {
+            this.toolchainLog = [...this.toolchainLog.slice(-39), ev.payload.logLine];
+          }
+        });
+      }
+      const res = await this.#api.toolchainInstall(engineId ?? this.recompEnv.activeEngine ?? 'peanuts');
+      this.toolchainStatus = res.status;
+      this.clearProblem('recomp');
+      await this.loadRecompEnv();
+      toasts.show(res.ok ? 'Build tools and target engine are ready' : 'Setup finished with warnings', res.ok ? 'ok' : 'warn');
+    } catch (e) {
+      const msg = studioError(e);
+      this.toolchainError = msg;
+      this.recompError = msg;
+      this.#noteProblem(e, 'recomp');
+    } finally {
+      unlisten?.();
+      this.toolchainInstalling = false;
+    }
+  }
+
+  async cancelToolchainInstall(): Promise<void> {
+    try {
+      await this.#api.toolchainCancel();
+      toasts.show('Cancelling build tools setup', 'info');
+    } catch {
+      // ignore if already stopped
+    }
+  }
+
+  async pickAndSaveProdKeys(path: string): Promise<void> {
+    const clean = path.trim();
+    if (!clean) return;
+    await this.saveRecompEnv({ ...this.recompEnv, prodKeys: clean });
+    await this.loadToolchainStatus();
+  }
+
   async runRecompDoctor(): Promise<RecompDoctorReport | null> {
     try {
       const rep = await this.#api.recompDoctor();
@@ -1106,11 +1188,18 @@ export class StudioStore {
 
   addRecompInputs(paths: string[]): void {
     const next = [...this.recompInputs];
+    let added = false;
     for (const raw of paths) {
       const p = raw.trim();
-      if (p && !next.includes(p)) next.push(p);
+      if (p && !next.includes(p)) {
+        next.push(p);
+        added = true;
+      }
     }
     this.recompInputs = next;
+    if (added && this.recompDoctorReport?.readyForIngest && this.recompDoctorReport?.readyForPack) {
+      void this.probeSwitchFiles();
+    }
   }
 
   removeRecompInput(path: string): void {

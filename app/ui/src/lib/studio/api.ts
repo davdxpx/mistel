@@ -40,6 +40,8 @@ import type {
   StudioProjectInfo,
   TargetInfo,
   TargetValidation,
+  ToolchainInstallResult,
+  ToolchainStatus,
   UniversalExportReport,
   UniversalVerifyReport,
 } from './types';
@@ -88,10 +90,11 @@ export function studioProblem(e: unknown, fallbackStep: StudioSubView | null = n
 }
 
 export function studioError(e: unknown): string {
-  if (e && typeof e === 'object' && 'message' in e && typeof (e as { message: unknown }).message === 'string') {
-    return (e as { message: string }).message;
-  }
-  return String(e);
+  const raw =
+    e && typeof e === 'object' && 'message' in e && typeof (e as { message: unknown }).message === 'string'
+      ? (e as { message: string }).message
+      : String(e);
+  return raw.replace(/^(value|io|key|port|module|release|keychain)\.error:\s*/i, '').trim();
 }
 
 /** Tauri-backed Studio commands (app/src-tauri/src/studio.rs). */
@@ -176,6 +179,9 @@ export const tauriStudio: StudioBackend = {
   recompEngines: () => invoke<EngineDescriptor[]>('studio_recomp_engines'),
   recompConnectEngine: (opts: ConnectEngineOptions) =>
     invoke<ConnectEngineReport>('studio_recomp_connect_engine', { opts }),
+  toolchainStatus: () => invoke<ToolchainStatus>('studio_toolchain_status'),
+  toolchainInstall: (engineId) => invoke<ToolchainInstallResult>('studio_toolchain_install', { engineId }),
+  toolchainCancel: () => invoke<boolean>('studio_toolchain_cancel'),
   recompDoctor: () => invoke<RecompDoctorReport>('studio_recomp_doctor'),
   recompBuildImporter: (opts: RecompBuildImporterOptions) =>
     invoke<RecompBuildImporterReport>('studio_recomp_build_importer', { opts }),

@@ -692,6 +692,7 @@ fn recomp_env_from_args(args: &Value) -> std::result::Result<RecompEnvConfig, To
         python: optional_string(args, "python")?.map(str::to_string),
         nximport_cli: optional_string(args, "nximport_cli")?.map(str::to_string),
         work_root: None,
+        toolchain_dir: None,
         engines: BTreeMap::new(),
     };
     Ok(recomp::merge_env(&base, Some(&over)))

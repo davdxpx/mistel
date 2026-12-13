@@ -8,7 +8,39 @@ export interface RecompEnvConfig {
   python: string | null;
   nximportCli: string | null;
   workRoot: string | null;
+  toolchainDir?: string | null;
   engines?: Record<string, string>;
+}
+
+export interface ToolchainProgress {
+  stage: string;
+  step: number;
+  totalSteps: number;
+  message: string;
+  doneBytes: number;
+  totalBytes: number | null;
+  logLine: string | null;
+}
+
+export interface ToolchainStatus {
+  ready: boolean;
+  micromambaInstalled: boolean;
+  envInstalled: boolean;
+  gitPath: string | null;
+  pythonPath: string | null;
+  cmakePath: string | null;
+  gccPath: string | null;
+  importerPath: string | null;
+  engineConnected: boolean;
+  keysConfigured: boolean;
+  toolchainDir: string;
+  workRoot: string;
+}
+
+export interface ToolchainInstallResult {
+  ok: boolean;
+  status: ToolchainStatus;
+  warnings: string[];
 }
 
 export interface EngineDescriptor {
@@ -782,6 +814,9 @@ export interface StudioBackend {
   recompEnvSet(env: RecompEnvConfig): Promise<RecompEnvConfig>;
   recompEngines(): Promise<EngineDescriptor[]>;
   recompConnectEngine(opts: ConnectEngineOptions): Promise<ConnectEngineReport>;
+  toolchainStatus(): Promise<ToolchainStatus>;
+  toolchainInstall(engineId: string | null): Promise<ToolchainInstallResult>;
+  toolchainCancel(): Promise<boolean>;
   recompDoctor(): Promise<RecompDoctorReport>;
   recompBuildImporter(opts: RecompBuildImporterOptions): Promise<RecompBuildImporterReport>;
   recompProbe(inputs: string[]): Promise<RecompProbeReport>;

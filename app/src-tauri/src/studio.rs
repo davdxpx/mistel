@@ -52,7 +52,7 @@ use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 use zeroize::Zeroizing;
 
-use crate::{blocking_core, config_dir, data_dir, settings};
+use crate::{blocking_core, config_dir, data_dir, settings, toolchain};
 
 fn engines_dir(app: &AppHandle) -> CoreResult<PathBuf> {
     data_dir(app)
@@ -993,6 +993,40 @@ pub async fn studio_recomp_connect_engine(
     let eng_dir = engines_dir(&app)?;
     blocking_core(move || recomp_connect_engine(&cfg_dir, &eng_dir, &opts, &SystemRecompRunner))
         .await
+}
+
+#[tauri::command]
+pub async fn studio_toolchain_status(app: AppHandle) -> Result<toolchain::ToolchainStatus, String> {
+    let cfg_dir = config_dir(&app).map_err(|e| e.to_string())?;
+    let dat_dir = data_dir(&app).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || toolchain::inspect_status(&cfg_dir, &dat_dir))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn studio_toolchain_install(
+    app: AppHandle,
+    control: tauri::State<'_, std::sync::Arc<toolchain::ToolchainInstallControl>>,
+    engine_id: Option<String>,
+) -> Result<toolchain::ToolchainInstallResult, String> {
+    use tauri::Emitter;
+    let (_guard, cancel) = control.begin()?;
+    let cfg_dir = config_dir(&app).map_err(|e| e.to_string())?;
+    let dat_dir = data_dir(&app).map_err(|e| e.to_string())?;
+    let emit_app = app.clone();
+    let cb: std::sync::Arc<dyn Fn(toolchain::ToolchainProgress) + Send + Sync> =
+        std::sync::Arc::new(move |progress| {
+            let _ = emit_app.emit("toolchain-progress", progress);
+        });
+    toolchain::install_toolchain(cfg_dir, dat_dir, engine_id, cancel, cb).await
+}
+
+#[tauri::command]
+pub fn studio_toolchain_cancel(
+    control: tauri::State<'_, std::sync::Arc<toolchain::ToolchainInstallControl>>,
+) -> bool {
+    control.request_cancel()
 }
 
 #[tauri::command]

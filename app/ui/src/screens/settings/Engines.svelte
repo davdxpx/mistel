@@ -15,6 +15,7 @@
 
   onMount(() => {
     void studio.loadRecompEnv();
+    void studio.loadToolchainStatus();
   });
 
   $effect(() => {
@@ -81,6 +82,8 @@
     if (p) nxPath = p;
   }
 
+  const tc = $derived(studio.toolchainStatus);
+  const prog = $derived(studio.toolchainProgress);
   const doc = $derived(studio.recompDoctorReport);
   const importerBuild = $derived(studio.recompBuildImporterReport);
   const connectRep = $derived(studio.recompConnectReport);
@@ -94,12 +97,50 @@
 
 <Head
   title="Engines and keys"
-  note="Configure target recomp engines and one-time global keys once for this PC. Nothing here is exported into .pnk kits, mods, or git repos; this also prepares the future first-run setup flow."
+  note="Configure target recomp engines, Mistel's managed build tools, and one-time global keys once for this PC. Nothing here is exported into .pnk kits, mods, or git repos."
 />
 
-{#if studio.recompError}
-  <p class="st bad">{studio.recompError}</p>
+{#if studio.toolchainError || studio.recompError}
+  <p class="st bad">{studio.toolchainError ?? studio.recompError}</p>
 {/if}
+
+<div class="sec-box">
+  <div class="sec-hd">
+    <span class="h3">Managed build tools (zero-install)</span>
+    <State fit={tc?.ready ? 'ok' : tc?.envInstalled ? 'warn' : 'off'}>
+      {tc?.ready ? 'Ready' : tc?.envInstalled ? 'Partial' : 'Not installed'}
+    </State>
+    <span class="meta push">Isolated Python 3.14, Git, CMake, MinGW GCC, and nximport_cli</span>
+  </div>
+  <div class="sec-pad">
+    {#if tc}
+      <div class="meta mono pathline">Folder: {tc.toolchainDir}</div>
+      <div class="docgrid">
+        <div class="docpill"><State fit={tc.pythonPath ? 'ok' : 'off'}>Python</State><span class="meta mono pathline">{tc.pythonPath ?? 'Not installed'}</span></div>
+        <div class="docpill"><State fit={tc.gitPath ? 'ok' : 'off'}>Git</State><span class="meta mono pathline">{tc.gitPath ?? 'Not installed'}</span></div>
+        <div class="docpill"><State fit={tc.cmakePath ? 'ok' : 'off'}>CMake</State><span class="meta mono pathline">{tc.cmakePath ?? 'Not installed'}</span></div>
+        <div class="docpill"><State fit={tc.gccPath ? 'ok' : 'off'}>Compiler</State><span class="meta mono pathline">{tc.gccPath ?? 'Not installed'}</span></div>
+        <div class="docpill"><State fit={tc.importerPath ? 'ok' : 'off'}>nximport_cli</State><span class="meta mono pathline">{tc.importerPath ?? 'Not built yet'}</span></div>
+      </div>
+    {/if}
+    {#if studio.toolchainInstalling}
+      <div class="row-actions">
+        <State fit="warn">Step {prog?.step ?? 1} / {prog?.totalSteps ?? 5}</State>
+        <span class="meta">{prog?.message ?? 'Installing...'}</span>
+        <Button class="sm" onclick={() => void studio.cancelToolchainInstall()}>Cancel</Button>
+      </div>
+      {#if studio.toolchainLog.length > 0}
+        <pre class="logbox">{studio.toolchainLog.slice(-6).join('\n')}</pre>
+      {/if}
+    {:else}
+      <div class="row-actions">
+        <Button variant="pri" disabled={studio.recompBusy} onclick={() => void studio.installToolchain()}>
+          {tc?.ready ? 'Update / Repair Build Tools' : 'Install Engine & Build Tools automatically'}
+        </Button>
+      </div>
+    {/if}
+  </div>
+</div>
 
 <div class="sec-box">
   <div class="sec-hd">
@@ -240,4 +281,5 @@
   .adv-grid { display: flex; flex-direction: column; gap: 10px; padding-top: 10px; }
   .docgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; padding-top: 4px; }
   .docpill { padding: 8px 10px; border: 1px solid var(--rule); border-radius: var(--radius); display: flex; flex-direction: column; gap: 4px; }
+  .logbox { font: 11px/1.5 var(--monof); background: var(--wash); border: 1px solid var(--rule); border-radius: var(--radius); padding: 8px 10px; margin: 0; white-space: pre-wrap; max-height: 120px; overflow: auto; color: var(--ink2); }
 </style>

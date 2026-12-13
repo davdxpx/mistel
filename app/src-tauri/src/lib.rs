@@ -10,6 +10,7 @@ pub mod port;
 pub mod release;
 pub mod settings;
 pub mod studio;
+pub mod toolchain;
 pub mod update;
 
 use std::path::PathBuf;
@@ -756,6 +757,7 @@ pub fn run() {
         .manage(device::log::Stream::default())
         .manage(device::Seen::default())
         .manage(Arc::new(device::install::InstallControl::default()))
+        .manage(Arc::new(toolchain::ToolchainInstallControl::default()))
         .manage(launch::Opened::new(started_with))
         .manage(Arc::new(convert::ConvertState::default()))
         .manage(release::Shared::default())
@@ -863,6 +865,9 @@ pub fn run() {
             studio::studio_recomp_env_set,
             studio::studio_recomp_engines,
             studio::studio_recomp_connect_engine,
+            studio::studio_toolchain_status,
+            studio::studio_toolchain_install,
+            studio::studio_toolchain_cancel,
             studio::studio_recomp_doctor,
             studio::studio_recomp_build_importer,
             studio::studio_recomp_probe,
