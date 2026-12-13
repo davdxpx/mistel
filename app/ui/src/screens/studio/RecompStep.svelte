@@ -6,60 +6,24 @@
   import InspectorSection from '../../components/InspectorSection.svelte';
   import State from '../../components/State.svelte';
   import type { Fit } from '../../components/FitCell.svelte';
+  import { openSettings } from '$lib/settings/store.svelte';
   import { studio } from '$lib/studio/store.svelte';
+  import { workspace } from '$lib/workspace.svelte';
   import { pickFile, pickFiles, pickFolder } from './pick';
 
-  let repoPath = $state('');
-  let keysPath = $state('');
-  let fwPath = $state('');
-  let pyPath = $state('');
-  let nxPath = $state('');
-
   onMount(() => {
-    void studio.loadRecompEnv();
+    if (!studio.recompDoctorReport) {
+      void studio.loadRecompEnv();
+    }
   });
 
-  $effect(() => {
-    repoPath = studio.recompEnv.peanutsRepo ?? '';
-    keysPath = studio.recompEnv.prodKeys ?? '';
-    fwPath = studio.recompEnv.firmware ?? '';
-    pyPath = studio.recompEnv.python ?? '';
-    nxPath = studio.recompEnv.nximportCli ?? '';
-  });
-
-  function opt(s: string): string | null {
-    const t = s.trim();
-    return t.length ? t : null;
-  }
-
-  async function saveEnv() {
-    await studio.saveRecompEnv({
-      peanutsRepo: opt(repoPath),
-      prodKeys: opt(keysPath),
-      firmware: opt(fwPath),
-      python: opt(pyPath),
-      nximportCli: opt(nxPath),
-      workRoot: opt(studio.recompWorkDir),
-    });
-  }
-
-  async function pickRepo() {
-    const p = await pickFolder('peanuts-native repository checkout');
-    if (p) repoPath = p;
-  }
-
-  async function pickKeys() {
-    const p = await pickFile('Local prod.keys (stays on this PC only)', [{ name: 'Switch keys', extensions: ['keys'] }]);
-    if (p) keysPath = p;
-  }
-
-  async function pickFirmware() {
-    const p = await pickFolder('Local Switch firmware folder');
-    if (p) fwPath = p;
+  function goEnginesSettings() {
+    openSettings('engines');
+    workspace.go('settings');
   }
 
   async function pickWorkDir() {
-    const p = await pickFolder('Local recomp work folder (for .nup and ExeFS)');
+    const p = await pickFolder('Override local recomp work folder (for .nup and ExeFS)');
     if (p) {
       studio.recompWorkDir = p;
       await studio.refreshRecompGuide();
@@ -111,23 +75,33 @@
   const diag = $derived(studio.recompDiagnoseReport);
   const guide = $derived(studio.recompGuide);
   const live = $derived(!studio.rehearseMode);
+  const activeEngine = $derived(
+    studio.recompEngines.find((e) => e.active) ??
+      studio.recompEngines.find((e) => e.id === (studio.recompEnv.activeEngine ?? 'peanuts')) ??
+      null,
+  );
+  const keysOk = $derived(Boolean(doc?.items.some((i) => i.id === 'prod_keys' && i.ok)));
   const nximportMissing = $derived(
     Boolean(doc && doc.items.some((item) => item.id === 'nximport_cli' && !item.ok)),
   );
+  const envReady = $derived(Boolean(doc?.readyForIngest && doc?.readyForPack));
   const activeProjectDir = $derived((studio.activeProject?.projectDir ?? studio.projectDir).trim());
 </script>
 
 <div class="ks-work">
   <section class="ks-left">
     <div class="ks-bar">
-      <span class="h3">Recomp Workbench</span>
-      <span class="meta">Local keys, firmware, .nsp/.xci + updates -> .nup, survey, pack, log diagnosis</span>
+      <span class="h3">Source & Build</span>
+      <span class="meta">
+        {activeEngine?.name ?? 'Peanuts Native'}
+        {studio.effectiveWorkDir ? ` | work: ${studio.effectiveWorkDir}` : ''}
+      </span>
       <span class="push"></span>
       <Button class="sm" disabled={studio.recompBusy} onclick={() => void studio.runRecompDoctor()}>
-        Check doctor
+        Recheck env
       </Button>
-      <Button variant="pri" class="sm" disabled={studio.recompBusy} onclick={() => void saveEnv()}>
-        Save toolchain
+      <Button class="sm" onclick={goEnginesSettings}>
+        Engines & Keys Settings
       </Button>
     </div>
 
@@ -136,73 +110,69 @@
         <div class="errline">{studio.recompError}</div>
       {/if}
 
-      <div class="ks-box">
-        <div class="ks-bh">
-          <span class="h3">1. Local toolchain and keys</span>
-          <span class="meta push">Stored in local app config only; never exported to .pnk or git</span>
-        </div>
-        <div class="ks-pad">
-          <div class="ks-pick">
-            <Field label="peanuts-native repository" bind:value={repoPath} mono placeholder="path/to/peanuts-native" />
-            <Button onclick={pickRepo}>Browse</Button>
+      {#if !envReady}
+        <div class="setup-banner">
+          <div class="ks-line">
+            <State fit="warn">Setup needed</State>
+            <span class="h3">Global engine and keys live in Settings</span>
           </div>
-          <div class="grid2">
-            <div class="ks-pick">
-              <Field label="prod.keys (local only)" bind:value={keysPath} mono placeholder="~/.switch/prod.keys" />
-              <Button onclick={pickKeys}>Browse</Button>
-            </div>
-            <div class="ks-pick">
-              <Field label="Switch firmware folder or .zip (optional)" bind:value={fwPath} mono placeholder="firmware dir or zip" />
-              <Button onclick={pickFirmware}>Browse</Button>
-            </div>
-          </div>
-          <div class="grid2">
-            <Field label="nximport_cli override (optional)" bind:value={nxPath} mono placeholder="auto from repo/.build" />
-            <Field label="Python override (optional)" bind:value={pyPath} mono placeholder="auto from PATH" />
-          </div>
-          {#if doc}
-            <div class="docgrid">
-              {#each doc.items as item (item.id)}
-                <div class="docpill">
-                  <State fit={item.ok ? 'ok' : item.required ? 'bad' : 'off'}>{item.id}</State>
-                  <span class="meta">{item.detail}</span>
-                </div>
-              {/each}
-            </div>
-            {#if doc.hasTitleKeysBeside}
-              <div class="meta">Detected title.keys beside prod.keys.</div>
+          <span class="note">
+            {#if !activeEngine?.connected}
+              Connect the official {activeEngine?.name ?? 'Peanuts Native'} repository or link a local checkout.
             {/if}
-            {#if nximportMissing}
-              <div class="ks-line">
-                <span class="meta">nximport_cli binary is missing.</span>
-                <Button
-                  variant="pri"
-                  class="sm"
-                  disabled={studio.recompBusy}
-                  onclick={() => void studio.buildRecompImporter()}
-                >
-                  {live ? 'Build nximport_cli' : 'Plan nximport_cli build'}
-                </Button>
-              </div>
+            {#if !keysOk}
+              Configure your local prod.keys once in Settings -> Engines and keys.
             {/if}
-          {/if}
+            {#if activeEngine?.connected && nximportMissing}
+              Build nximport_cli once for Switch container probing and .nup creation.
+            {/if}
+          </span>
+          <div class="ks-line">
+            {#if activeEngine && !activeEngine.connected && activeEngine.officialRepo}
+              <Button
+                variant="pri"
+                class="sm"
+                disabled={studio.recompConnecting || studio.recompBusy}
+                onclick={() => void studio.connectEngine({ engineId: activeEngine.id, setActive: true, dryRun: false })}
+              >
+                Connect official {activeEngine.name}
+              </Button>
+            {/if}
+            {#if activeEngine?.connected && nximportMissing}
+              <Button
+                variant="pri"
+                class="sm"
+                disabled={studio.recompBusy}
+                onclick={() => void studio.buildRecompImporter()}
+              >
+                {live ? 'Build nximport_cli' : 'Plan nximport_cli build'}
+              </Button>
+            {/if}
+            <Button class="sm" onclick={goEnginesSettings}>Open Engines & Keys Settings</Button>
+          </div>
           {#if importerBuild}
-            <div class="meta mono">
-              Build dir: {importerBuild.buildDir}
-              {#if importerBuild.generator} | generator: {importerBuild.generator}{/if}
-              {#if importerBuild.binaryPath} | binary: {importerBuild.binaryPath}{/if}
-            </div>
             <pre class="ks-code">{importerBuild.plannedCommands.join('\n')}</pre>
-            {#each importerBuild.warnings as w, idx (`imp-w-${idx}`)}
-              <div class="meta">{w}</div>
-            {/each}
           {/if}
         </div>
-      </div>
+      {:else if doc}
+        <div class="envstrip">
+          <State fit="ok">{activeEngine?.name ?? 'Engine ready'}</State>
+          {#each doc.items as item (item.id)}
+            <span class="pill meta" title={item.detail}>
+              <i class="sq {item.ok ? 'ok' : item.required ? 'bad' : 'off'}"></i>
+              {item.id}
+            </span>
+          {/each}
+          {#if doc.hasTitleKeysBeside}
+            <span class="meta">title.keys</span>
+          {/if}
+        </div>
+      {/if}
 
       <div class="ks-box">
         <div class="ks-bh">
-          <span class="h3">2. Switch game files (.nsp, .xci, update .nsp, .nup)</span>
+          <span class="h3">Game Containers</span>
+          <span class="meta">.nsp, .xci, update .nsp, DLC, .nup</span>
           <span class="push"></span>
           <Button class="sm" onclick={addGameFiles}>Add files</Button>
           <Button
@@ -245,22 +215,35 @@
 
       <div class="ks-box">
         <div class="ks-bh">
-          <span class="h3">3. Ingest, Survey, and Pack</span>
+          <span class="h3">Ingest, Survey, and Pack</span>
           <span class="meta push">{live ? 'Live execution' : 'Rehearse plans commands cleanly'}</span>
         </div>
         <div class="ks-pad">
-          <div class="ks-pick">
-            <Field label="Local work directory (.nup and ExeFS)" bind:value={studio.recompWorkDir} mono placeholder="work/0100..." />
-            <Button onclick={pickWorkDir}>Browse</Button>
+          <div class="work-readout">
+            <span class="meta">Workspace folder:</span>
+            <span class="mono ks-hash">
+              {studio.effectiveWorkDir || 'Not set yet (configure Default work folder in Settings -> Engines and keys)'}
+            </span>
           </div>
-          <div class="grid2">
-            <Field label="Base Title ID (optional auto-detect)" bind:value={studio.recompBaseTitleId} mono placeholder="0100..." />
-            <div class="checks">
-              <Checkbox bind:checked={studio.recompExtractFonts}>Extract firmware fonts</Checkbox>
-              <Checkbox bind:checked={studio.recompAnyVersion}>Pack any update version</Checkbox>
-              <Checkbox bind:checked={studio.recompCodeOnly}>Code-only pack</Checkbox>
+
+          <details class="advfold">
+            <summary class="meta">Override work folder, Title ID, and pack flags</summary>
+            <div class="advinner">
+              <div class="ks-pick">
+                <Field label="Custom work directory override" bind:value={studio.recompWorkDir} mono placeholder={studio.effectiveWorkDir || 'work/0100...'} />
+                <Button onclick={pickWorkDir}>Browse</Button>
+              </div>
+              <div class="grid2">
+                <Field label="Base Title ID (auto-detected on probe)" bind:value={studio.recompBaseTitleId} mono placeholder="0100..." />
+                <div class="checks">
+                  <Checkbox bind:checked={studio.recompExtractFonts}>Extract firmware fonts</Checkbox>
+                  <Checkbox bind:checked={studio.recompAnyVersion}>Pack any update version</Checkbox>
+                  <Checkbox bind:checked={studio.recompCodeOnly}>Code-only pack</Checkbox>
+                </div>
+              </div>
             </div>
-          </div>
+          </details>
+
           <div class="ks-line">
             <Button variant="pri" disabled={studio.recompBusy} onclick={() => void studio.runRecompIngest()}>
               {live ? 'Ingest (.nup + ExeFS)' : 'Plan ingest'}
@@ -269,10 +252,10 @@
               {live ? 'Run survey' : 'Plan survey'}
             </Button>
             <Button disabled={studio.recompBusy} onclick={() => void studio.runRecompPack()}>
-              {live ? 'Pack for Android' : 'Plan pack'}
+              {live ? 'Pack for target' : 'Plan pack'}
             </Button>
             {#if ingest && !ingest.dryRun && ingest.extractedModules.length > 0}
-              <Button onclick={() => (studio.subView = 'init')}>Next: Init Kit Project</Button>
+              <Button onclick={() => (studio.subView = 'init')}>Open in Project</Button>
             {/if}
           </div>
 
@@ -313,7 +296,7 @@
 
       <div class="ks-box">
         <div class="ks-bh">
-          <span class="h3">4. Run log diagnosis (log_digest.py)</span>
+          <span class="h3">Run Log Diagnosis</span>
           <span class="push"></span>
           <Button class="sm" onclick={pickRunLog}>Choose log</Button>
           <Button
@@ -352,21 +335,13 @@
         </div>
       </div>
 
-      <div class="ks-box">
-        <div class="ks-bh">
-          <span class="h3">5. Update Porting (old ExeFS to new ExeFS)</span>
+      <details class="ks-box" open={Boolean(portReport)}>
+        <summary class="ks-bh foldhead">
+          <span class="h3">Update Porting (old ExeFS to new ExeFS)</span>
           <span class="meta push">
-            {activeProjectDir ? `Project: ${activeProjectDir}` : 'Open or init a kit project first'}
+            {activeProjectDir ? `Project: ${activeProjectDir}` : 'Open a kit project when porting updates'}
           </span>
-          <Button
-            variant="pri"
-            class="sm"
-            disabled={studio.recompBusy || !studio.recompOldExefsDir.trim() || !studio.recompNewExefsDir.trim() || !activeProjectDir}
-            onclick={() => void studio.runRecompPortUpdate()}
-          >
-            {live ? 'Port Update' : 'Plan Port Update'}
-          </Button>
-        </div>
+        </summary>
         <div class="ks-pad">
           <div class="grid2">
             <div class="ks-pick">
@@ -378,7 +353,16 @@
               <Button onclick={pickNewExefs}>Browse</Button>
             </div>
           </div>
-          <Field label="Target version label (optional)" bind:value={studio.recompPortVersion} mono placeholder="1.0.4" />
+          <div class="ks-pick">
+            <Field label="Target version label (optional)" bind:value={studio.recompPortVersion} mono placeholder="1.0.4" />
+            <Button
+              variant="pri"
+              disabled={studio.recompBusy || !studio.recompOldExefsDir.trim() || !studio.recompNewExefsDir.trim() || !activeProjectDir}
+              onclick={() => void studio.runRecompPortUpdate()}
+            >
+              {live ? 'Port Update' : 'Plan Port Update'}
+            </Button>
+          </div>
           {#if portReport}
             <div class="meta mono">
               Build IDs: {portReport.oldBuildId16 ?? 'unknown'} -> {portReport.newBuildId16 ?? 'unknown'}
@@ -404,19 +388,19 @@
             {/each}
           {/if}
         </div>
-      </div>
+      </details>
     </div>
   </section>
 
   <aside class="ks-insp">
     <InspectorSection
-      title="Agent Recomp Rope"
-      meta={guide ? guide.currentStage : 'Loading'}
+      title="Workspace Checklist"
+      meta={guide ? guide.currentStage : 'Ready'}
     >
       {#if !guide}
-        <span class="meta">Save or check local toolchain settings to compute the 7-stage recomp path.</span>
+        <span class="meta">Configure engine and keys in Settings to track build readiness and next CLI commands.</span>
       {:else}
-        <div class="meta">Current step: <span class="mono">{guide.currentStage}</span> ({guide.nextMcpTool})</div>
+        <div class="meta">Focus: <span class="mono">{guide.currentStage}</span> ({guide.nextMcpTool})</div>
         <pre class="ks-code">{guide.nextCommand}</pre>
         <div class="ks-box">
           {#each guide.stages as st (st.id)}
@@ -437,12 +421,18 @@
 <style>
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   .checks { display: flex; flex-direction: column; gap: 6px; justify-content: center; }
-  .docgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .docpill { padding: 8px 10px; border: 1px solid var(--rule); border-radius: var(--radius); display: flex; flex-direction: column; gap: 4px; }
   .inputrow { grid-template-columns: minmax(0, 1fr) auto; }
   .checkrow { grid-template-columns: 120px minmax(0, 1fr); }
   .probebox { display: flex; flex-direction: column; gap: 6px; padding-top: 4px; }
   .errline { padding: 8px 10px; border: 1px solid var(--bad); border-radius: var(--radius); color: var(--bad); font-size: 12px; }
   .stageitem { padding: 9px 12px; border-bottom: 1px solid var(--rule); display: flex; flex-direction: column; gap: 3px; }
   .stageitem:last-child { border-bottom: 0; }
+  .setup-banner { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 1px solid var(--warnline); background: var(--warnbg); border-radius: var(--radius); }
+  .envstrip { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 12px; border: 1px solid var(--rule); border-radius: var(--radius); background: var(--wash); }
+  .pill { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-family: var(--monof); }
+  .work-readout { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .advfold { border-top: 1px solid var(--rule); padding-top: 8px; }
+  .advfold summary { cursor: pointer; user-select: none; }
+  .advinner { display: flex; flex-direction: column; gap: 10px; padding-top: 10px; }
+  .foldhead { cursor: pointer; list-style: none; }
 </style>

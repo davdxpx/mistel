@@ -32,8 +32,9 @@ use mistel_core::project::{
     ProjectInitOptions, ProjectInitReport,
 };
 use mistel_core::recomp::{
-    load_recomp_env, recomp_build_importer, recomp_diagnose, recomp_doctor, recomp_ingest,
-    recomp_next, recomp_pack, recomp_port_update, recomp_probe, recomp_survey, save_recomp_env,
+    list_engines, load_recomp_env, recomp_build_importer, recomp_connect_engine, recomp_diagnose,
+    recomp_doctor, recomp_ingest, recomp_next, recomp_pack, recomp_port_update, recomp_probe,
+    recomp_survey, save_recomp_env, ConnectEngineOptions, ConnectEngineReport, EngineDescriptor,
     RecompBuildImporterOptions, RecompBuildImporterReport, RecompDiagnoseOptions,
     RecompDiagnoseReport, RecompDoctorReport, RecompEnvConfig, RecompGuideReport,
     RecompIngestOptions, RecompIngestReport, RecompPackOptions, RecompPackReport,
@@ -51,7 +52,13 @@ use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 use zeroize::Zeroizing;
 
-use crate::{blocking_core, config_dir, settings};
+use crate::{blocking_core, config_dir, data_dir, settings};
+
+fn engines_dir(app: &AppHandle) -> CoreResult<PathBuf> {
+    data_dir(app)
+        .or_else(|_| config_dir(app))
+        .map(|d| d.join("engines"))
+}
 
 /// Summary of an opened Kit Studio project used to share context across Studio steps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -968,6 +975,24 @@ pub async fn studio_recomp_env_set(
 ) -> CoreResult<RecompEnvConfig> {
     let dir = config_dir(&app)?;
     blocking_core(move || save_recomp_env(&dir, &env)).await
+}
+
+#[tauri::command]
+pub async fn studio_recomp_engines(app: AppHandle) -> CoreResult<Vec<EngineDescriptor>> {
+    let cfg_dir = config_dir(&app)?;
+    let eng_dir = engines_dir(&app)?;
+    blocking_core(move || Ok(list_engines(&load_recomp_env(&cfg_dir)?, &eng_dir))).await
+}
+
+#[tauri::command]
+pub async fn studio_recomp_connect_engine(
+    app: AppHandle,
+    opts: ConnectEngineOptions,
+) -> CoreResult<ConnectEngineReport> {
+    let cfg_dir = config_dir(&app)?;
+    let eng_dir = engines_dir(&app)?;
+    blocking_core(move || recomp_connect_engine(&cfg_dir, &eng_dir, &opts, &SystemRecompRunner))
+        .await
 }
 
 #[tauri::command]

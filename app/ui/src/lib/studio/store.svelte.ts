@@ -14,8 +14,11 @@ import {
 import { insetsToText } from './model';
 import type {
   ContentApplyReport,
+  ConnectEngineOptions,
+  ConnectEngineReport,
   DeviceReportDraft,
   DumpLink,
+  EngineDescriptor,
   Problem,
   SafeInsets,
   ContentListReport,
@@ -235,13 +238,18 @@ export class StudioStore {
 
   // Recomp sub-view: Local toolchain, Switch container ingest, survey, pack, log diagnosis & guide
   recompEnv = $state<RecompEnvConfig>({
+    activeEngine: 'peanuts',
     peanutsRepo: null,
     prodKeys: null,
     firmware: null,
     python: null,
     nximportCli: null,
     workRoot: null,
+    engines: {},
   });
+  recompEngines = $state<EngineDescriptor[]>([]);
+  recompConnectReport = $state<ConnectEngineReport | null>(null);
+  recompConnecting = $state(false);
   recompDoctorReport = $state<RecompDoctorReport | null>(null);
   recompInputs = $state<string[]>([]);
   recompWorkDir = $state('');
@@ -952,13 +960,33 @@ export class StudioStore {
     }
   }
 
+  get effectiveWorkDir(): string {
+    const manual = this.recompWorkDir.trim();
+    if (manual) return manual;
+    const root = this.recompEnv.workRoot?.trim() ?? '';
+    if (!root) return '';
+    const sub = this.recompBaseTitleId.trim() || this.activeProject?.titleId || 'workspace';
+    return joinPath(root, sub);
+  }
+
+  async loadRecompEngines(): Promise<EngineDescriptor[]> {
+    try {
+      const list = await this.#api.recompEngines();
+      this.recompEngines = list;
+      const active = list.find((e) => e.active)?.id ?? this.recompEnv.activeEngine ?? 'peanuts';
+      status.activeEngine = active;
+      return list;
+    } catch {
+      return this.recompEngines;
+    }
+  }
+
   async loadRecompEnv(): Promise<void> {
     try {
       const cfg = await this.#api.recompEnvGet();
       this.recompEnv = cfg;
-      if (cfg.workRoot && !this.recompWorkDir.trim()) {
-        this.recompWorkDir = cfg.workRoot;
-      }
+      status.activeEngine = cfg.activeEngine?.trim() || 'peanuts';
+      await this.loadRecompEngines();
       await this.runRecompDoctor();
       await this.refreshRecompGuide();
     } catch (e) {
@@ -972,10 +1000,12 @@ export class StudioStore {
     try {
       const saved = await this.#api.recompEnvSet(cfg ?? this.recompEnv);
       this.recompEnv = saved;
+      status.activeEngine = saved.activeEngine?.trim() || 'peanuts';
       this.clearProblem('recomp');
+      await this.loadRecompEngines();
       await this.runRecompDoctor();
       await this.refreshRecompGuide();
-      toasts.show('Saved local recomp toolchain settings', 'ok');
+      toasts.show('Saved local engine and key settings', 'ok');
       return saved;
     } catch (e) {
       this.recompError = studioError(e);
@@ -984,6 +1014,42 @@ export class StudioStore {
     } finally {
       this.recompBusy = false;
     }
+  }
+
+  async connectEngine(opts: ConnectEngineOptions): Promise<ConnectEngineReport | null> {
+    this.recompConnecting = true;
+    this.recompError = null;
+    try {
+      const rep = await this.#api.recompConnectEngine(opts);
+      this.recompConnectReport = rep;
+      const cfg = await this.#api.recompEnvGet();
+      this.recompEnv = cfg;
+      status.activeEngine = cfg.activeEngine?.trim() || 'peanuts';
+      await this.loadRecompEngines();
+      await this.runRecompDoctor();
+      await this.refreshRecompGuide();
+      toasts.show(
+        rep.dryRun
+          ? `Engine setup planned (${rep.action})`
+          : rep.action === 'updated_repo'
+            ? `Updated ${rep.engineId}`
+            : `Connected ${rep.engineId}`,
+        'ok',
+      );
+      return rep;
+    } catch (e) {
+      this.recompError = studioError(e);
+      this.#noteProblem(e, 'recomp');
+      return null;
+    } finally {
+      this.recompConnecting = false;
+    }
+  }
+
+  async setActiveEngine(engineId: string): Promise<void> {
+    const clean = engineId.trim();
+    if (!clean) return;
+    await this.saveRecompEnv({ ...this.recompEnv, activeEngine: clean });
   }
 
   async runRecompDoctor(): Promise<RecompDoctorReport | null> {
@@ -1029,7 +1095,7 @@ export class StudioStore {
     try {
       const rep = await this.#api.recompNext(
         optText(this.activeProject?.projectDir ?? this.projectDir),
-        optText(this.recompWorkDir),
+        optText(this.effectiveWorkDir),
       );
       this.recompGuide = rep;
       return rep;
@@ -1084,9 +1150,9 @@ export class StudioStore {
       this.recompError = 'Add at least one .nsp, .xci, or .nup file first.';
       return null;
     }
-    const outDir = this.recompWorkDir.trim() || this.recompEnv.workRoot?.trim() || '';
+    const outDir = this.effectiveWorkDir;
     if (!outDir) {
-      this.recompError = 'Choose a local work folder for the .nup and ExeFS extraction.';
+      this.recompError = 'Set a default work folder in Settings -> Engines and keys (or override work dir).';
       return null;
     }
     const seq = ++this.#recompSeq;
@@ -1122,9 +1188,9 @@ export class StudioStore {
   }
 
   async runRecompSurvey(dryRun = this.rehearseMode): Promise<RecompSurveyReport | null> {
-    const workDir = this.recompWorkDir.trim();
+    const workDir = this.effectiveWorkDir;
     if (!workDir) {
-      this.recompError = 'Choose a work folder with extracted exefs/ first.';
+      this.recompError = 'Set a work folder with extracted exefs/ first.';
       return null;
     }
     const seq = ++this.#recompSeq;

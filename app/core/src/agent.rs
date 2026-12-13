@@ -6,10 +6,11 @@
 //!   (`dump.inspect`, `lab.targets`, `lab.push_artifact`, `lab.pull_seeds`, `lab.run_smoke`, `check.file`,
 //!   `kit.verify`, `kit.export`, `kit.diff`, `targets.list`, `project.init`, `project.export`,
 //!   `artifact.verify`, `display.plan`, `content.list`, `content.preview`, `profile.check_patches`,
-//!   `recomp.doctor`, `recomp.build_importer`, `recomp.probe`, `recomp.ingest`, `recomp.survey`,
-//!   `recomp.pack`, `recomp.port_update`, `recomp.diagnose`, `recomp.next`).
+//!   `recomp.engines`, `recomp.connect_engine`, `recomp.doctor`, `recomp.build_importer`, `recomp.probe`,
+//!   `recomp.ingest`, `recomp.survey`, `recomp.pack`, `recomp.port_update`, `recomp.diagnose`, `recomp.next`).
 //! - No signing tools, no private-key or OS keychain access, no dump mutation, and no release-package push.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -25,8 +26,8 @@ use crate::lab::{LabRegistry, SmokeOptions};
 use crate::profile_edit;
 use crate::project::{self, ProjectInitOptions};
 use crate::recomp::{
-    self, RecompBuildImporterOptions, RecompDiagnoseOptions, RecompEnvConfig, RecompIngestOptions, RecompPackOptions,
-    RecompPortUpdateOptions, RecompSurveyOptions, SystemRecompRunner,
+    self, ConnectEngineOptions, RecompBuildImporterOptions, RecompDiagnoseOptions, RecompEnvConfig,
+    RecompIngestOptions, RecompPackOptions, RecompPortUpdateOptions, RecompSurveyOptions, SystemRecompRunner,
 };
 use crate::targets::TargetRegistry;
 
@@ -502,6 +503,29 @@ pub fn list_tools() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "recomp.engines".to_string(),
+            description: "List registered target recompilation engines (including Peanuts Native), official repositories, and local checkout status.".to_string(),
+            input_schema: recomp_env_schema(vec![], vec![]),
+        },
+        ToolDefinition {
+            name: "recomp.connect_engine".to_string(),
+            description: "Connect an official target engine repository (clone/pull via git) or link a local engine checkout folder.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "engine_id": { "type": "string", "description": "Target engine id (e.g. peanuts)." },
+                    "local_path": { "type": "string", "description": "Optional existing local checkout directory to link instead of cloning." },
+                    "repo_url": { "type": "string", "description": "Optional git repository URL override." },
+                    "branch": { "type": "string", "description": "Optional git branch override." },
+                    "target_dir": { "type": "string", "description": "Optional local clone destination folder." },
+                    "set_active": { "type": "boolean", "description": "Whether to set this engine active after connecting (default true)." },
+                    "dry_run": { "type": "boolean", "description": "When true, plan git commands without modifying disk." }
+                },
+                "required": ["engine_id"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
             name: "recomp.doctor".to_string(),
             description: "Check local peanuts-native repo, prod.keys, firmware, Python, nximport_cli, survey scripts, and log_digest readiness.".to_string(),
             input_schema: recomp_env_schema(vec![], vec![]),
@@ -618,6 +642,7 @@ fn recomp_env_schema(extra: Vec<(&str, Value)>, required: Vec<&str>) -> Value {
         props.insert(name.to_string(), val);
     }
     for (k, desc) in [
+        ("engine", "Optional active engine id override (e.g. peanuts)."),
         ("peanuts_repo", "Optional local peanuts-native checkout path."),
         ("prod_keys", "Optional local prod.keys file path (never exported or logged)."),
         ("firmware", "Optional local Switch firmware folder or .zip."),
@@ -634,19 +659,40 @@ fn recomp_env_schema(extra: Vec<(&str, Value)>, required: Vec<&str>) -> Value {
     })
 }
 
+fn resolve_agent_config_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("MISTEL_CONFIG_DIR").filter(|s| !s.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(p) = std::env::var_os("APPDATA").filter(|s| !s.is_empty()) {
+        return PathBuf::from(p).join("mistel");
+    }
+    if let Some(p) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        return PathBuf::from(p).join("mistel");
+    }
+    if let Some(p) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|s| !s.is_empty()) {
+        return PathBuf::from(p).join(".config").join("mistel");
+    }
+    std::env::temp_dir().join("mistel")
+}
+
+fn resolve_agent_engines_dir(config_dir: &Path) -> PathBuf {
+    if let Some(p) = std::env::var_os("MISTEL_ENGINES_DIR").filter(|s| !s.is_empty()) {
+        return PathBuf::from(p);
+    }
+    config_dir.join("engines")
+}
+
 fn recomp_env_from_args(args: &Value) -> std::result::Result<RecompEnvConfig, ToolError> {
-    let base = std::env::var_os("MISTEL_CONFIG_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .and_then(|dir| recomp::load_recomp_env(&dir).ok())
-        .unwrap_or_default();
+    let base = recomp::load_recomp_env(&resolve_agent_config_dir()).unwrap_or_default();
     let over = RecompEnvConfig {
+        active_engine: optional_string(args, "engine")?.map(str::to_string),
         peanuts_repo: optional_string(args, "peanuts_repo")?.map(str::to_string),
         prod_keys: optional_string(args, "prod_keys")?.map(str::to_string),
         firmware: optional_string(args, "firmware")?.map(str::to_string),
         python: optional_string(args, "python")?.map(str::to_string),
         nximport_cli: optional_string(args, "nximport_cli")?.map(str::to_string),
         work_root: None,
+        engines: BTreeMap::new(),
     };
     Ok(recomp::merge_env(&base, Some(&over)))
 }
@@ -968,6 +1014,32 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
                 .map_err(|e| ToolError::Execution(e.to_string()))?;
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
         }
+        "recomp.engines" => {
+            let cfg = recomp_env_from_args(&args)?;
+            let cfg_dir = resolve_agent_config_dir();
+            let engines_dir = resolve_agent_engines_dir(&cfg_dir);
+            let report = recomp::list_engines(&cfg, &engines_dir);
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "recomp.connect_engine" => {
+            let cfg_dir = resolve_agent_config_dir();
+            let engines_dir = resolve_agent_engines_dir(&cfg_dir);
+            let engine_id = required_string(&args, "engine_id")?.to_string();
+            let local_path = optional_string(&args, "local_path")?.map(PathBuf::from);
+            let repo_url = optional_string(&args, "repo_url")?.map(str::to_string);
+            let branch = optional_string(&args, "branch")?.map(str::to_string);
+            let target_dir = optional_string(&args, "target_dir")?.map(PathBuf::from);
+            let set_active = optional_bool(&args, "set_active", true)?;
+            let dry_run = optional_bool(&args, "dry_run", false)?;
+            let report = recomp::recomp_connect_engine(
+                &cfg_dir,
+                &engines_dir,
+                &ConnectEngineOptions { engine_id, local_path, repo_url, branch, target_dir, set_active, dry_run },
+                &SystemRecompRunner,
+            )
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
         "recomp.doctor" => {
             let cfg = recomp_env_from_args(&args)?;
             let report = recomp::recomp_doctor(&cfg);
@@ -1112,6 +1184,8 @@ mod tests {
                 "content.list",
                 "content.preview",
                 "profile.check_patches",
+                "recomp.engines",
+                "recomp.connect_engine",
                 "recomp.doctor",
                 "recomp.build_importer",
                 "recomp.probe",

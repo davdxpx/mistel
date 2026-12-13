@@ -861,6 +861,8 @@ pub fn run() {
             studio::studio_patches_save,
             studio::studio_recomp_env_get,
             studio::studio_recomp_env_set,
+            studio::studio_recomp_engines,
+            studio::studio_recomp_connect_engine,
             studio::studio_recomp_doctor,
             studio::studio_recomp_build_importer,
             studio::studio_recomp_probe,

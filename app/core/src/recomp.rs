@@ -29,6 +29,8 @@ const ENV_FILE: &str = "recomp-env.toml";
 #[serde(rename_all = "camelCase")]
 pub struct RecompEnvConfig {
     #[serde(default)]
+    pub active_engine: Option<String>,
+    #[serde(default)]
     pub peanuts_repo: Option<String>,
     #[serde(default)]
     pub prod_keys: Option<String>,
@@ -40,6 +42,68 @@ pub struct RecompEnvConfig {
     pub nximport_cli: Option<String>,
     #[serde(default)]
     pub work_root: Option<String>,
+    #[serde(default)]
+    pub engines: BTreeMap<String, String>,
+}
+
+pub const DEFAULT_ENGINE_ID: &str = "peanuts";
+pub const PEANUTS_OFFICIAL_REPO: &str = "https://github.com/igawa6/peanuts-native.git";
+pub const PEANUTS_DEFAULT_BRANCH: &str = "dev";
+
+fn default_true() -> bool {
+    true
+}
+
+/// Catalog metadata and local connection status for one recompilation target engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineDescriptor {
+    pub id: String,
+    pub name: String,
+    pub format: String,
+    pub status: String,
+    pub summary: String,
+    pub official_repo: Option<String>,
+    pub default_branch: Option<String>,
+    pub connected: bool,
+    pub active: bool,
+    pub local_path: Option<String>,
+    pub managed_default_path: String,
+}
+
+/// Parameters for connecting an official or local target engine checkout.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectEngineOptions {
+    pub engine_id: String,
+    #[serde(default)]
+    pub local_path: Option<PathBuf>,
+    #[serde(default)]
+    pub repo_url: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub target_dir: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub set_active: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of connecting or updating a target engine checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectEngineReport {
+    pub ok: bool,
+    pub engine_id: String,
+    pub action: String,
+    pub repo_path: String,
+    pub repo_url: Option<String>,
+    pub branch: Option<String>,
+    pub active: bool,
+    pub dry_run: bool,
+    pub planned_commands: Vec<String>,
+    pub log_tail: Vec<String>,
 }
 
 /// Output captured from one external tool invocation.
@@ -379,19 +443,55 @@ fn opt_clean(s: &Option<String>) -> Option<String> {
     s.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string)
 }
 
+fn normalize_env(cfg: &RecompEnvConfig) -> RecompEnvConfig {
+    let mut engines = BTreeMap::new();
+    for (k, v) in &cfg.engines {
+        let kk = k.trim();
+        let vv = v.trim();
+        if !kk.is_empty() && !vv.is_empty() {
+            engines.insert(kk.to_string(), vv.to_string());
+        }
+    }
+    let mut peanuts_repo = opt_clean(&cfg.peanuts_repo);
+    if let Some(p) = engines.get(DEFAULT_ENGINE_ID).cloned() {
+        peanuts_repo = Some(p);
+    } else if let Some(ref p) = peanuts_repo {
+        engines.insert(DEFAULT_ENGINE_ID.to_string(), p.clone());
+    }
+    let active_engine = opt_clean(&cfg.active_engine).or_else(|| Some(DEFAULT_ENGINE_ID.to_string()));
+    RecompEnvConfig {
+        active_engine,
+        peanuts_repo,
+        prod_keys: opt_clean(&cfg.prod_keys),
+        firmware: opt_clean(&cfg.firmware),
+        python: opt_clean(&cfg.python),
+        nximport_cli: opt_clean(&cfg.nximport_cli),
+        work_root: opt_clean(&cfg.work_root),
+        engines,
+    }
+}
+
 fn format_recomp_env_toml(cfg: &RecompEnvConfig) -> String {
+    let norm = normalize_env(cfg);
     let mut out =
         String::from("# Local Mistel recompilation toolchain paths (this PC only)\nformat = \"mistel-recomp-env/1\"\n");
     for (k, v) in [
-        ("peanuts_repo", &cfg.peanuts_repo),
-        ("prod_keys", &cfg.prod_keys),
-        ("firmware", &cfg.firmware),
-        ("python", &cfg.python),
-        ("nximport_cli", &cfg.nximport_cli),
-        ("work_root", &cfg.work_root),
+        ("active_engine", &norm.active_engine),
+        ("peanuts_repo", &norm.peanuts_repo),
+        ("prod_keys", &norm.prod_keys),
+        ("firmware", &norm.firmware),
+        ("python", &norm.python),
+        ("nximport_cli", &norm.nximport_cli),
+        ("work_root", &norm.work_root),
     ] {
         if let Some(val) = opt_clean(v) {
             out.push_str(&format!("{} = {}\n", toml_key(k), toml_string(&val)));
+        }
+    }
+    if !norm.engines.is_empty() {
+        out.push_str("\n[engines]\n");
+        for (k, v) in &norm.engines {
+            out.push_str(&format!("{} = {}\n", toml_key(k), toml_string(v)));
         }
     }
     out
@@ -401,32 +501,35 @@ fn format_recomp_env_toml(cfg: &RecompEnvConfig) -> String {
 pub fn load_recomp_env(config_dir: &Path) -> Result<RecompEnvConfig> {
     let path = config_dir.join(ENV_FILE);
     if !path.is_file() {
-        return Ok(RecompEnvConfig::default());
+        return Ok(normalize_env(&RecompEnvConfig::default()));
     }
     let bytes = read(&path)?;
     let text = String::from_utf8(bytes).map_err(|_| Error::Value(format!("{} is not valid UTF-8", path.display())))?;
     let parsed = mncf::parse_toml(&text)?;
     let pick = |k: &str| parsed.get(k).and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    Ok(RecompEnvConfig {
+    let mut engines = BTreeMap::new();
+    if let Some(tbl) = parsed.get("engines").and_then(|v| v.as_table()) {
+        for (k, v) in tbl.iter() {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                engines.insert(k.to_string(), s.to_string());
+            }
+        }
+    }
+    Ok(normalize_env(&RecompEnvConfig {
+        active_engine: pick("active_engine"),
         peanuts_repo: pick("peanuts_repo"),
         prod_keys: pick("prod_keys"),
         firmware: pick("firmware"),
         python: pick("python"),
         nximport_cli: pick("nximport_cli"),
         work_root: pick("work_root"),
-    })
+        engines,
+    }))
 }
 
 /// Validates and atomically writes `recomp-env.toml` (with LF line endings).
 pub fn save_recomp_env(config_dir: &Path, cfg: &RecompEnvConfig) -> Result<RecompEnvConfig> {
-    let normalized = RecompEnvConfig {
-        peanuts_repo: opt_clean(&cfg.peanuts_repo),
-        prod_keys: opt_clean(&cfg.prod_keys),
-        firmware: opt_clean(&cfg.firmware),
-        python: opt_clean(&cfg.python),
-        nximport_cli: opt_clean(&cfg.nximport_cli),
-        work_root: opt_clean(&cfg.work_root),
-    };
+    let normalized = normalize_env(cfg);
     std::fs::create_dir_all(config_dir).map_err(|e| io_error(config_dir, &e))?;
     let content = format_recomp_env_toml(&normalized);
     write_atomic(&config_dir.join(ENV_FILE), content.as_bytes())?;
@@ -436,16 +539,288 @@ pub fn save_recomp_env(config_dir: &Path, cfg: &RecompEnvConfig) -> Result<Recom
 /// Merges a saved config with optional per-call overrides.
 pub fn merge_env(base: &RecompEnvConfig, over: Option<&RecompEnvConfig>) -> RecompEnvConfig {
     let Some(o) = over else {
-        return base.clone();
+        return normalize_env(base);
     };
-    RecompEnvConfig {
-        peanuts_repo: opt_clean(&o.peanuts_repo).or_else(|| opt_clean(&base.peanuts_repo)),
+    let mut engines = normalize_env(base).engines;
+    for (k, v) in &o.engines {
+        let kk = k.trim();
+        let vv = v.trim();
+        if !kk.is_empty() && !vv.is_empty() {
+            engines.insert(kk.to_string(), vv.to_string());
+        }
+    }
+    let peanuts_repo = opt_clean(&o.peanuts_repo).or_else(|| opt_clean(&base.peanuts_repo));
+    if let Some(ref p) = opt_clean(&o.peanuts_repo) {
+        engines.insert(DEFAULT_ENGINE_ID.to_string(), p.clone());
+    }
+    normalize_env(&RecompEnvConfig {
+        active_engine: opt_clean(&o.active_engine).or_else(|| opt_clean(&base.active_engine)),
+        peanuts_repo,
         prod_keys: opt_clean(&o.prod_keys).or_else(|| opt_clean(&base.prod_keys)),
         firmware: opt_clean(&o.firmware).or_else(|| opt_clean(&base.firmware)),
         python: opt_clean(&o.python).or_else(|| opt_clean(&base.python)),
         nximport_cli: opt_clean(&o.nximport_cli).or_else(|| opt_clean(&base.nximport_cli)),
         work_root: opt_clean(&o.work_root).or_else(|| opt_clean(&base.work_root)),
+        engines,
+    })
+}
+
+fn resolve_engine_path(cfg: &RecompEnvConfig, engine_id: &str) -> Option<PathBuf> {
+    if let Some(p) = cfg.engines.get(engine_id).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(p);
+        if pb.is_dir() {
+            return Some(pb);
+        }
     }
+    if engine_id == DEFAULT_ENGINE_ID {
+        if let Some(p) = opt_clean(&cfg.peanuts_repo) {
+            let pb = PathBuf::from(p);
+            if pb.is_dir() {
+                return Some(pb);
+            }
+        }
+        if let Ok(env_p) = std::env::var("PEANUTS_REPO") {
+            let pb = PathBuf::from(env_p.trim());
+            if pb.is_dir() {
+                return Some(pb);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_repo(cfg: &RecompEnvConfig) -> Option<PathBuf> {
+    let active = cfg.active_engine.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_ENGINE_ID);
+    resolve_engine_path(cfg, active)
+}
+
+fn valid_engine_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// Lists known target recomp engines and custom entries in `recomp-env.toml`.
+pub fn list_engines(cfg: &RecompEnvConfig, engines_root: &Path) -> Vec<EngineDescriptor> {
+    let norm = normalize_env(cfg);
+    let active_id = norm.active_engine.as_deref().unwrap_or(DEFAULT_ENGINE_ID);
+    let catalog = [
+        (
+            "peanuts",
+            "Peanuts Native",
+            "pnk",
+            "supported",
+            "Switch AArch64 native runtime for Android handhelds (.pnk)",
+            Some(PEANUTS_OFFICIAL_REPO),
+            Some(PEANUTS_DEFAULT_BRANCH),
+        ),
+        (
+            "pc-native",
+            "PC Native Recomp",
+            "pnk",
+            "planned",
+            "Desktop native recomp target sharing Mistel projects (planned)",
+            None,
+            None,
+        ),
+    ];
+
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    for (id, name, format, status, summary, official_repo, default_branch) in catalog {
+        seen.push(id.to_string());
+        let resolved = resolve_engine_path(&norm, id);
+        let configured_path =
+            resolved.as_ref().map(|p| p.display().to_string()).or_else(|| norm.engines.get(id).cloned());
+        out.push(EngineDescriptor {
+            id: id.into(),
+            name: name.into(),
+            format: format.into(),
+            status: status.into(),
+            summary: summary.into(),
+            official_repo: official_repo.map(str::to_string),
+            default_branch: default_branch.map(str::to_string),
+            connected: resolved.is_some(),
+            active: active_id == id,
+            local_path: configured_path,
+            managed_default_path: engines_root.join(id).display().to_string(),
+        });
+    }
+
+    for (id, path) in &norm.engines {
+        if seen.iter().any(|s| s == id) {
+            continue;
+        }
+        let pb = PathBuf::from(path);
+        out.push(EngineDescriptor {
+            id: id.clone(),
+            name: id.clone(),
+            format: "pnk".into(),
+            status: "custom".into(),
+            summary: "Custom local target engine checkout".into(),
+            official_repo: None,
+            default_branch: None,
+            connected: pb.is_dir(),
+            active: active_id == id,
+            local_path: Some(path.clone()),
+            managed_default_path: engines_root.join(id).display().to_string(),
+        });
+    }
+    out
+}
+
+/// Connects an official or local target engine checkout and registers it in `recomp-env.toml`.
+pub fn recomp_connect_engine(
+    config_dir: &Path,
+    engines_root: &Path,
+    opts: &ConnectEngineOptions,
+    runner: &dyn RecompRunner,
+) -> Result<ConnectEngineReport> {
+    let engine_id = opts.engine_id.trim().to_ascii_lowercase();
+    if !valid_engine_id(&engine_id) {
+        return Err(Error::Value(format!(
+            "Invalid engine ID {:?}; use lowercase letters, digits, '-' or '_'.",
+            opts.engine_id
+        )));
+    }
+    let mut cfg = load_recomp_env(config_dir).unwrap_or_else(|_| normalize_env(&RecompEnvConfig::default()));
+
+    if let Some(ref local) = opts.local_path {
+        let cleaned = PathBuf::from(local.to_string_lossy().trim());
+        if !opts.dry_run && !cleaned.is_dir() {
+            return Err(Error::Value(format!("Engine folder does not exist: {}", cleaned.display())));
+        }
+        let repo_str = cleaned.display().to_string();
+        let active = opts.set_active || cfg.active_engine.is_none();
+        if !opts.dry_run {
+            cfg.engines.insert(engine_id.clone(), repo_str.clone());
+            if engine_id == DEFAULT_ENGINE_ID {
+                cfg.peanuts_repo = Some(repo_str.clone());
+            }
+            if active {
+                cfg.active_engine = Some(engine_id.clone());
+            }
+            save_recomp_env(config_dir, &cfg)?;
+        }
+        return Ok(ConnectEngineReport {
+            ok: true,
+            engine_id,
+            action: "linked_local".into(),
+            repo_path: repo_str,
+            repo_url: None,
+            branch: None,
+            active,
+            dry_run: opts.dry_run,
+            planned_commands: Vec::new(),
+            log_tail: Vec::new(),
+        });
+    }
+
+    let (official_url, default_branch) = match engine_id.as_str() {
+        DEFAULT_ENGINE_ID => (Some(PEANUTS_OFFICIAL_REPO), Some(PEANUTS_DEFAULT_BRANCH)),
+        _ => (None, None),
+    };
+    let repo_url = opt_clean(&opts.repo_url).or_else(|| official_url.map(str::to_string)).ok_or_else(|| {
+        Error::Value(format!(
+            "No official repository URL configured for engine '{engine_id}'; provide a local folder or repository URL."
+        ))
+    })?;
+    let branch =
+        opt_clean(&opts.branch).or_else(|| default_branch.map(str::to_string)).unwrap_or_else(|| "main".into());
+    let target_dir = opts.target_dir.clone().unwrap_or_else(|| engines_root.join(&engine_id));
+
+    let is_existing_git = target_dir.join(".git").exists();
+    if !opts.dry_run
+        && !is_existing_git
+        && target_dir.exists()
+        && std::fs::read_dir(&target_dir).map(|mut it| it.next().is_some()).unwrap_or(false)
+    {
+        return Err(Error::Value(format!(
+            "Target directory already exists and is not a git clone: {} (link it as a local folder instead).",
+            target_dir.display()
+        )));
+    }
+
+    let (action, args) = if is_existing_git {
+        (
+            "updated_repo".to_string(),
+            vec!["-C".into(), target_dir.display().to_string(), "pull".into(), "--ff-only".into()],
+        )
+    } else {
+        (
+            "cloned_repo".to_string(),
+            vec![
+                "clone".into(),
+                "--branch".into(),
+                branch.clone(),
+                "--depth".into(),
+                "1".into(),
+                repo_url.clone(),
+                target_dir.display().to_string(),
+            ],
+        )
+    };
+
+    let git_bin = find_in_path(if cfg!(windows) { &["git.exe", "git"] } else { &["git"] });
+    let resolved_git = match git_bin {
+        Some(p) => p,
+        None if opts.dry_run => PathBuf::from("git"),
+        None => {
+            return Err(Error::Value(
+                "git executable not found on PATH; install Git or link a local engine folder.".into(),
+            ))
+        }
+    };
+    let planned_commands = vec![format_cmd(&resolved_git, &args)];
+    let active = opts.set_active || cfg.active_engine.is_none();
+    let repo_path = target_dir.display().to_string();
+
+    if opts.dry_run {
+        return Ok(ConnectEngineReport {
+            ok: true,
+            engine_id,
+            action,
+            repo_path,
+            repo_url: Some(repo_url),
+            branch: Some(branch),
+            active,
+            dry_run: true,
+            planned_commands,
+            log_tail: Vec::new(),
+        });
+    }
+
+    if let Some(parent) = target_dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| io_error(parent, &e))?;
+    }
+    let out = runner.run(&resolved_git, &args, None, &[])?;
+    let combined = format!("{}\n{}", out.stdout, out.stderr);
+    let lines: Vec<String> = combined.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    let tail_start = lines.len().saturating_sub(30);
+    let log_tail = lines[tail_start..].to_vec();
+    if out.status != 0 {
+        return Err(Error::Value(format!("git {} failed (exit {}): {}", action, out.status, log_tail.join(" | "))));
+    }
+
+    cfg.engines.insert(engine_id.clone(), repo_path.clone());
+    if engine_id == DEFAULT_ENGINE_ID {
+        cfg.peanuts_repo = Some(repo_path.clone());
+    }
+    if active {
+        cfg.active_engine = Some(engine_id.clone());
+    }
+    save_recomp_env(config_dir, &cfg)?;
+
+    Ok(ConnectEngineReport {
+        ok: true,
+        engine_id,
+        action,
+        repo_path,
+        repo_url: Some(repo_url),
+        branch: Some(branch),
+        active,
+        dry_run: false,
+        planned_commands,
+        log_tail,
+    })
 }
 
 fn find_in_path(names: &[&str]) -> Option<PathBuf> {
@@ -463,22 +838,6 @@ fn find_in_path(names: &[&str]) -> Option<PathBuf> {
 
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|s| !s.is_empty()).map(PathBuf::from)
-}
-
-fn resolve_repo(cfg: &RecompEnvConfig) -> Option<PathBuf> {
-    if let Some(p) = opt_clean(&cfg.peanuts_repo) {
-        let pb = PathBuf::from(p);
-        if pb.is_dir() {
-            return Some(pb);
-        }
-    }
-    if let Ok(env_p) = std::env::var("PEANUTS_REPO") {
-        let pb = PathBuf::from(env_p.trim());
-        if pb.is_dir() {
-            return Some(pb);
-        }
-    }
-    None
 }
 
 fn resolve_prod_keys(cfg: &RecompEnvConfig) -> Option<PathBuf> {
@@ -591,9 +950,9 @@ pub fn recomp_doctor(cfg: &RecompEnvConfig) -> RecompDoctorReport {
             required: true,
             resolved_path: repo.as_ref().map(|p| p.display().to_string()),
             detail: if repo.is_some() {
-                "peanuts-native repository checkout found.".into()
+                "Active engine repository checkout found.".into()
             } else {
-                "Set peanuts_repo to your local peanuts-native checkout.".into()
+                "Connect official Peanuts Native or link local checkout in Settings -> Engines and keys.".into()
             },
         },
         DoctorCheckItem {
@@ -604,7 +963,7 @@ pub fn recomp_doctor(cfg: &RecompEnvConfig) -> RecompDoctorReport {
             detail: if keys.is_some() {
                 "Local prod.keys file located (never copied into kits or repos).".into()
             } else {
-                "Set prod_keys (or NX_KEYS / ~/.switch/prod.keys) to decrypt .nsp/.xci files.".into()
+                "Configure local prod.keys in Settings -> Engines and keys to decrypt .nsp/.xci files.".into()
             },
         },
         DoctorCheckItem {
@@ -2104,12 +2463,12 @@ pub fn recomp_next(cfg: &RecompEnvConfig, project_dir: Option<&Path>, work_dir: 
     let stages_spec = [
         (
             "01_env",
-            "Configure local keys, repo, and toolchain",
+            "Configure local keys, target engine, and toolchain",
             env_ready,
             if env_ready {
-                "peanuts_repo, prod_keys, nximport_cli, and Python tools ready.".into()
+                "Target engine repo, prod.keys, nximport_cli, and Python tools ready.".into()
             } else {
-                "Set peanuts_repo, prod_keys, and build nximport_cli (run `mistel-cli recomp doctor`).".into()
+                "Connect engine and set prod.keys in Settings -> Engines and keys (or run `mistel-cli recomp connect-engine peanuts`).".into()
             },
             "mistel-cli recomp doctor --json".into(),
             "recomp.doctor",
@@ -2284,12 +2643,14 @@ mod tests {
         std::fs::create_dir_all(&fw).unwrap();
 
         RecompEnvConfig {
+            active_engine: Some("peanuts".into()),
             peanuts_repo: Some(repo.display().to_string()),
             prod_keys: Some(keys.display().to_string()),
             firmware: Some(fw.display().to_string()),
             python: Some(py.display().to_string()),
             nximport_cli: Some(nx.display().to_string()),
             work_root: Some(root.join("work").display().to_string()),
+            engines: BTreeMap::from([("peanuts".into(), repo.display().to_string())]),
         }
     }
 
@@ -2709,6 +3070,112 @@ reason = "synthetic cut"
 
         // Temp .recomp-port-tmp directory must be cleaned up.
         assert!(!root.join(".recomp-port-tmp").exists());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn engine_registry_syncs_and_connects_local_and_git_repos() {
+        let root = temp_dir("engines");
+        let cfg_dir = root.join("cfg");
+        let engines_dir = root.join("engines");
+        let local_repo = root.join("local-peanuts");
+        std::fs::create_dir_all(&local_repo).unwrap();
+
+        // Empty config lists built-in engines cleanly.
+        let empty = load_recomp_env(&cfg_dir).unwrap();
+        assert_eq!(empty.active_engine.as_deref(), Some("peanuts"));
+        let catalog = list_engines(&empty, &engines_dir);
+        assert!(catalog.iter().any(|e| e.id == "peanuts" && e.official_repo.is_some() && !e.connected));
+        assert!(catalog.iter().any(|e| e.id == "pc-native" && e.status == "planned"));
+
+        // Linking a local folder populates both engines["peanuts"] and peanuts_repo.
+        let noop = FakeRunner {
+            calls: RefCell::new(Vec::new()),
+            responder: Box::new(|_, _| CmdOutput { status: 0, stdout: String::new(), stderr: String::new() }),
+        };
+        let linked = recomp_connect_engine(
+            &cfg_dir,
+            &engines_dir,
+            &ConnectEngineOptions {
+                engine_id: "peanuts".into(),
+                local_path: Some(local_repo.clone()),
+                set_active: true,
+                ..Default::default()
+            },
+            &noop,
+        )
+        .unwrap();
+        assert_eq!(linked.action, "linked_local");
+        assert!(linked.active);
+
+        let reloaded = load_recomp_env(&cfg_dir).unwrap();
+        assert_eq!(reloaded.peanuts_repo.as_deref(), Some(local_repo.to_string_lossy().as_ref()));
+        assert_eq!(reloaded.engines.get("peanuts").map(String::as_str), Some(local_repo.to_string_lossy().as_ref()));
+
+        let after_link = list_engines(&reloaded, &engines_dir);
+        assert!(after_link.iter().any(|e| e.id == "peanuts" && e.connected && e.active));
+
+        // Official clone dry run builds git clone command against igawa6 dev without executing.
+        let clone_dest = engines_dir.join("peanuts-cloned");
+        let dry = recomp_connect_engine(
+            &cfg_dir,
+            &engines_dir,
+            &ConnectEngineOptions {
+                engine_id: "peanuts".into(),
+                target_dir: Some(clone_dest.clone()),
+                set_active: true,
+                dry_run: true,
+                ..Default::default()
+            },
+            &noop,
+        )
+        .unwrap();
+        assert!(dry.dry_run && dry.action == "cloned_repo");
+        assert!(dry.planned_commands[0].contains(PEANUTS_OFFICIAL_REPO));
+        assert!(noop.calls.borrow().is_empty());
+
+        // Mocked live clone creates repo dir and switches to updated_repo on second call.
+        let clone_runner = FakeRunner {
+            calls: RefCell::new(Vec::new()),
+            responder: Box::new(|_, args| {
+                if args.first().map(String::as_str) == Some("clone") {
+                    let dst = Path::new(args.last().unwrap());
+                    std::fs::create_dir_all(dst.join(".git")).unwrap();
+                }
+                CmdOutput { status: 0, stdout: "ok\n".into(), stderr: String::new() }
+            }),
+        };
+        let cloned = recomp_connect_engine(
+            &cfg_dir,
+            &engines_dir,
+            &ConnectEngineOptions {
+                engine_id: "peanuts".into(),
+                target_dir: Some(clone_dest.clone()),
+                set_active: true,
+                dry_run: false,
+                ..Default::default()
+            },
+            &clone_runner,
+        )
+        .unwrap();
+        assert_eq!(cloned.action, "cloned_repo");
+
+        let pulled = recomp_connect_engine(
+            &cfg_dir,
+            &engines_dir,
+            &ConnectEngineOptions {
+                engine_id: "peanuts".into(),
+                target_dir: Some(clone_dest),
+                set_active: true,
+                dry_run: false,
+                ..Default::default()
+            },
+            &clone_runner,
+        )
+        .unwrap();
+        assert_eq!(pulled.action, "updated_repo");
+        assert_eq!(clone_runner.calls.borrow().len(), 2);
 
         std::fs::remove_dir_all(&root).unwrap();
     }

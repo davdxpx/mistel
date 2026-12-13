@@ -493,6 +493,8 @@ fn mcp_stdio_roundtrip_and_guardrails() {
             "content.list",
             "content.preview",
             "profile.check_patches",
+            "recomp.engines",
+            "recomp.connect_engine",
             "recomp.doctor",
             "recomp.build_importer",
             "recomp.probe",
@@ -1947,5 +1949,49 @@ fn mcp_lab_run_smoke_dry_run_over_stdio() {
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn cli_recomp_engines_and_connect_dry_run_work() {
+    let root = temp_dir("recomp-engines");
+    let cfg_dir = root.join("cfg");
+    let eng_dir = root.join("engines");
+
+    let list_out = Command::new(cli_bin())
+        .args(["recomp", "engines", "--json"])
+        .env("MISTEL_CONFIG_DIR", &cfg_dir)
+        .env("MISTEL_ENGINES_DIR", &eng_dir)
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let listed: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let arr = listed.as_array().unwrap();
+    assert!(arr.iter().any(|e| e["id"] == "peanuts"));
+    assert!(arr
+        .iter()
+        .any(|e| e["id"] == "pc-native" && e["status"] == "planned"));
+
+    let dry_out = Command::new(cli_bin())
+        .args(["recomp", "connect-engine", "peanuts", "--dry-run", "--json"])
+        .env("MISTEL_CONFIG_DIR", &cfg_dir)
+        .env("MISTEL_ENGINES_DIR", &eng_dir)
+        .output()
+        .unwrap();
+    assert!(
+        dry_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_rep: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_rep["ok"], true);
+    assert_eq!(dry_rep["dryRun"], true);
+    assert_eq!(dry_rep["engineId"], "peanuts");
+    assert_eq!(dry_rep["action"], "cloned_repo");
+
     std::fs::remove_dir_all(&root).unwrap();
 }

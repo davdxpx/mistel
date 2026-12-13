@@ -20,9 +20,9 @@ use mistel_core::lab::{LabDiscoveryReport, LabPullReport, LabPushReport, SmokeRe
 use mistel_core::profile_edit::PatchesCheckReport;
 use mistel_core::project::ProjectInitReport;
 use mistel_core::recomp::{
-    RecompBuildImporterReport, RecompDiagnoseReport, RecompDoctorReport, RecompGuideReport,
-    RecompIngestReport, RecompPackReport, RecompPortUpdateReport, RecompProbeReport,
-    RecompSurveyReport,
+    ConnectEngineOptions, ConnectEngineReport, EngineDescriptor, RecompBuildImporterReport,
+    RecompDiagnoseReport, RecompDoctorReport, RecompGuideReport, RecompIngestReport,
+    RecompPackReport, RecompPortUpdateReport, RecompProbeReport, RecompSurveyReport,
 };
 use mistel_core::targets::{TargetInfo, UniversalExportReport, UniversalVerifyReport};
 use serde_json::{json, Value};
@@ -49,6 +49,8 @@ Usage:
   mistel-cli content preview --target <orig-file> --recipe <r1.toml> [--recipe <r2.toml> ...] [--feature <name> ...] [--locale <lang>] [--json]
   mistel-cli content apply --input <orig-file> --output <overlay-out> --recipe <r1.toml> [--recipe <r2.toml> ...] [--feature <name> ...] [--locale <lang>] [--json]
   mistel-cli check-patches <project-dir> [--dump <dir>] [--json]
+  mistel-cli recomp engines [--json]
+  mistel-cli recomp connect-engine [engine_id] [--local <dir>] [--url <url>] [--branch <branch>] [--dir <target>] [--no-activate] [--dry-run] [--json]
   mistel-cli recomp doctor [--repo <dir>] [--keys <file>] [--firmware <path>] [--python <bin>] [--importer <bin>] [--json]
   mistel-cli recomp build-importer [--build-dir <dir>] [--dry-run] [--repo <dir>] [--json]
   mistel-cli recomp probe <input>... [--repo <dir>] [--keys <file>] [--importer <bin>] [--json]
@@ -89,13 +91,166 @@ fn apply_recomp_env_flag(
 fn run_recomp(ctx: &AgentContext, args: &[&str]) -> ExitCode {
     let Some((&sub, rest)) = args.split_first() else {
         eprintln!(
-            "mistel-cli recomp: missing subcommand (doctor|build-importer|probe|ingest|survey|pack|port-update|diagnose|next)"
+            "mistel-cli recomp: missing subcommand (engines|connect-engine|doctor|build-importer|probe|ingest|survey|pack|port-update|diagnose|next)"
         );
         return ExitCode::from(2);
     };
     let mut params = serde_json::Map::new();
     let mut as_json = false;
     match sub {
+        "engines" => {
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if let Some(ok) = apply_recomp_env_flag(rest, &mut i, &mut params, sub) {
+                    if !ok {
+                        return ExitCode::from(2);
+                    }
+                } else {
+                    eprintln!("mistel-cli recomp engines: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                }
+            }
+            match call_tool(ctx, "recomp.engines", Value::Object(params)) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(list) = serde_json::from_value::<Vec<EngineDescriptor>>(val) {
+                        for e in &list {
+                            let state = if e.active && e.connected {
+                                "active+connected"
+                            } else if e.connected {
+                                "connected"
+                            } else if e.active {
+                                "active"
+                            } else {
+                                &e.status
+                            };
+                            println!(
+                                "  [{}] {} ({}) - {} {}",
+                                state,
+                                e.id,
+                                e.name,
+                                e.local_path.as_deref().unwrap_or("not configured"),
+                                e.official_repo
+                                    .as_deref()
+                                    .map(|u| format!("({u})"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli recomp engines: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "connect-engine" => {
+            let mut engine_id: Option<&str> = None;
+            let mut local_path: Option<&str> = None;
+            let mut repo_url: Option<&str> = None;
+            let mut branch: Option<&str> = None;
+            let mut target_dir: Option<&str> = None;
+            let mut set_active = true;
+            let mut dry_run = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--dry-run" {
+                    dry_run = true;
+                    i += 1;
+                } else if arg == "--no-activate" {
+                    set_active = false;
+                    i += 1;
+                } else if arg == "--local" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp connect-engine: --local requires <dir>");
+                        return ExitCode::from(2);
+                    }
+                    local_path = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--url" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp connect-engine: --url requires <url>");
+                        return ExitCode::from(2);
+                    }
+                    repo_url = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--branch" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp connect-engine: --branch requires <branch>");
+                        return ExitCode::from(2);
+                    }
+                    branch = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--dir" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp connect-engine: --dir requires <target>");
+                        return ExitCode::from(2);
+                    }
+                    target_dir = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg.starts_with('-') || engine_id.is_some() {
+                    eprintln!("mistel-cli recomp connect-engine: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    engine_id = Some(arg);
+                    i += 1;
+                }
+            }
+            let opts = ConnectEngineOptions {
+                engine_id: engine_id.unwrap_or("peanuts").to_string(),
+                local_path: local_path.map(PathBuf::from),
+                repo_url: repo_url.map(str::to_string),
+                branch: branch.map(str::to_string),
+                target_dir: target_dir.map(PathBuf::from),
+                set_active,
+                dry_run,
+            };
+            let args_val = serde_json::to_value(&opts).unwrap_or(Value::Null);
+            let mut mcp_args = serde_json::Map::new();
+            if let Value::Object(map) = args_val {
+                for (k, v) in map {
+                    if !v.is_null() {
+                        let snake = match k.as_str() {
+                            "engineId" => "engine_id",
+                            "localPath" => "local_path",
+                            "repoUrl" => "repo_url",
+                            "targetDir" => "target_dir",
+                            "setActive" => "set_active",
+                            "dryRun" => "dry_run",
+                            other => other,
+                        };
+                        mcp_args.insert(snake.to_string(), v);
+                    }
+                }
+            }
+            match call_tool(ctx, "recomp.connect_engine", Value::Object(mcp_args)) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<ConnectEngineReport>(val) {
+                        println!(
+                            "recomp connect-engine: {} action={} dry_run={} path={}",
+                            rep.engine_id, rep.action, rep.dry_run, rep.repo_path
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli recomp connect-engine: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         "doctor" => {
             let mut i = 0;
             while i < rest.len() {

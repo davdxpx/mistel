@@ -1,12 +1,51 @@
 export type StudioSubView = 'recomp' | 'init' | 'profile' | 'content' | 'display' | 'lab' | 'export' | 'verify';
 
 export interface RecompEnvConfig {
+  activeEngine?: string | null;
   peanutsRepo: string | null;
   prodKeys: string | null;
   firmware: string | null;
   python: string | null;
   nximportCli: string | null;
   workRoot: string | null;
+  engines?: Record<string, string>;
+}
+
+export interface EngineDescriptor {
+  id: string;
+  name: string;
+  format: string;
+  status: string;
+  summary: string;
+  officialRepo: string | null;
+  defaultBranch: string | null;
+  connected: boolean;
+  active: boolean;
+  localPath: string | null;
+  managedDefaultPath: string;
+}
+
+export interface ConnectEngineOptions {
+  engineId: string;
+  localPath?: string | null;
+  repoUrl?: string | null;
+  branch?: string | null;
+  targetDir?: string | null;
+  setActive?: boolean;
+  dryRun?: boolean;
+}
+
+export interface ConnectEngineReport {
+  ok: boolean;
+  engineId: string;
+  action: string;
+  repoPath: string;
+  repoUrl: string | null;
+  branch: string | null;
+  active: boolean;
+  dryRun: boolean;
+  plannedCommands: string[];
+  logTail: string[];
 }
 
 export interface DoctorCheckItem {
@@ -741,6 +780,8 @@ export interface StudioBackend {
   patchesSave(projectDir: string, tomlText: string, dumpDir: string | null): Promise<PatchesCheckReport>;
   recompEnvGet(): Promise<RecompEnvConfig>;
   recompEnvSet(env: RecompEnvConfig): Promise<RecompEnvConfig>;
+  recompEngines(): Promise<EngineDescriptor[]>;
+  recompConnectEngine(opts: ConnectEngineOptions): Promise<ConnectEngineReport>;
   recompDoctor(): Promise<RecompDoctorReport>;
   recompBuildImporter(opts: RecompBuildImporterOptions): Promise<RecompBuildImporterReport>;
   recompProbe(inputs: string[]): Promise<RecompProbeReport>;

@@ -5,9 +5,9 @@
   import InspectorSection from '../../components/InspectorSection.svelte';
   import State from '../../components/State.svelte';
   import { tauriSettings, type KeyRow } from '$lib/settings/api';
-  import { openSettings } from '$lib/settings/store.svelte';
+  import { openSettings, settingsStore } from '$lib/settings/store.svelte';
   import { signable } from '$lib/settings/model';
-  import { inTauri } from '$lib/status.svelte';
+  import { inTauri, status } from '$lib/status.svelte';
   import {
     CAPABILITY_WORDS,
     exportChecks,
@@ -49,7 +49,12 @@
     if (!inTauri) return;
     void tauriSettings
       .keys()
-      .then((rows) => (keys = rows.filter(signable)))
+      .then((rows) => {
+        keys = rows.filter(signable);
+        if (!studio.exportKeyId && status.signingKeyId && keys.some((k) => k.key_id === status.signingKeyId)) {
+          studio.exportKeyId = status.signingKeyId;
+        }
+      })
       .catch(() => (keys = []));
     if (!studio.exportOutput && studio.activeProject) {
       const parent = studio.activeProject.projectDir.replace(/[\\/][^\\/]+$/, '');
@@ -57,6 +62,11 @@
       studio.exportOutput = joinPath(parent, `${base}-${studio.activeProject.version}.pnk`);
     }
   });
+
+  function pickExportKey(keyId: string) {
+    studio.exportKeyId = keyId;
+    settingsStore.chooseSigningKey(keyId || null);
+  }
 
   async function saveAs() {
     const p = await pickSave('Save the kit', studio.exportOutput || 'kit.pnk', [{ name: 'Peanuts Native Kit', extensions: ['pnk'] }]);
@@ -130,12 +140,12 @@
       <div class="ks-box">
         <div class="ks-bh"><span class="h3">Sign with</span><button type="button" class="link push meta" onclick={() => { openSettings('keys'); workspace.go('settings'); }}>Manage keys</button></div>
         <label class="ks-bl" style="grid-template-columns:20px 1fr auto;cursor:pointer">
-          <input class="chkin" type="radio" name="signkey" checked={!signing} onchange={() => (studio.exportKeyId = '')} />
+          <input class="chkin" type="radio" name="signkey" checked={!signing} onchange={() => pickExportKey('')} />
           <span style="font-weight:500">Unsigned</span><span class="meta">for your own tests</span>
         </label>
         {#each keys as k (k.key_id)}
           <label class="ks-bl" style="grid-template-columns:20px 1fr auto;cursor:pointer">
-            <input class="chkin" type="radio" name="signkey" checked={studio.exportKeyId === k.key_id} onchange={() => (studio.exportKeyId = k.key_id)} />
+            <input class="chkin" type="radio" name="signkey" checked={studio.exportKeyId === k.key_id} onchange={() => pickExportKey(k.key_id)} />
             <span style="font-weight:500">{k.name}{k.state === 'handing-over' ? ', handing over' : ''}</span><span class="ks-hash">ed25519 {k.key_id.slice(0, 4)}...{k.key_id.slice(-4)}</span>
           </label>
         {/each}

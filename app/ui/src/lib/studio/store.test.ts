@@ -470,14 +470,56 @@ function makeBackend(over: Partial<StudioBackend> = {}): StudioBackend {
       rawToml: tomlText,
     })),
     recompEnvGet: vi.fn(async () => ({
+      activeEngine: 'peanuts',
       peanutsRepo: 'peanuts-native',
       prodKeys: 'prod.keys',
       firmware: 'firmware',
       python: 'python',
       nximportCli: 'nximport_cli',
       workRoot: 'work/demo',
+      engines: { peanuts: 'peanuts-native' },
     })),
     recompEnvSet: vi.fn(async (env) => env),
+    recompEngines: vi.fn(async () => [
+      {
+        id: 'peanuts',
+        name: 'Peanuts Native',
+        format: 'pnk',
+        status: 'supported',
+        summary: 'Switch AArch64 native runtime for Android handhelds (.pnk)',
+        officialRepo: 'https://github.com/igawa6/peanuts-native.git',
+        defaultBranch: 'dev',
+        connected: true,
+        active: true,
+        localPath: 'peanuts-native',
+        managedDefaultPath: 'engines/peanuts',
+      },
+      {
+        id: 'pc-native',
+        name: 'PC Native Recomp',
+        format: 'pnk',
+        status: 'planned',
+        summary: 'Desktop native recomp target sharing Mistel projects (planned)',
+        officialRepo: null,
+        defaultBranch: null,
+        connected: false,
+        active: false,
+        localPath: null,
+        managedDefaultPath: 'engines/pc-native',
+      },
+    ]),
+    recompConnectEngine: vi.fn(async (opts) => ({
+      ok: true,
+      engineId: opts.engineId,
+      action: opts.localPath ? 'linked_local' : 'cloned_repo',
+      repoPath: opts.localPath ?? `engines/${opts.engineId}`,
+      repoUrl: opts.localPath ? null : 'https://github.com/igawa6/peanuts-native.git',
+      branch: opts.localPath ? null : 'dev',
+      active: opts.setActive ?? true,
+      dryRun: Boolean(opts.dryRun),
+      plannedCommands: opts.localPath ? [] : ['git clone --branch dev --depth 1 ...'],
+      logTail: [],
+    })),
     recompDoctor: vi.fn(async () => ({
       readyForIngest: true,
       readyForSurvey: true,
@@ -1010,17 +1052,23 @@ describe('Kit Studio next steps', () => {
     const s = new StudioStore(api);
     await s.loadRecompEnv();
     expect(s.recompDoctorReport?.readyForIngest).toBe(true);
-    expect(s.recompWorkDir).toBe('work/demo');
+    expect(s.recompEngines).toHaveLength(2);
+    expect(s.effectiveWorkDir).toBe('work/demo/workspace');
 
     s.addRecompInputs(['games/Base.nsp', 'games/Update_v1.0.4.nsp']);
     const probed = await s.probeSwitchFiles();
     expect(probed?.groups[0].latestUpdateVersion).toBe(262144);
     expect(s.recompBaseTitleId).toBe('0100000000ABC000');
+    expect(s.effectiveWorkDir).toBe('work/demo/0100000000ABC000');
 
     const ing = await s.runRecompIngest(false);
     expect(ing?.extractedModules).toEqual(['main']);
-    expect(s.initDumpDir).toBe('work/demo');
+    expect(s.initDumpDir).toBe('work/demo/0100000000ABC000');
     expect(api.recompNext).toHaveBeenCalled();
+
+    const conn = await s.connectEngine({ engineId: 'peanuts', setActive: true, dryRun: false });
+    expect(conn?.action).toBe('cloned_repo');
+    expect(api.recompConnectEngine).toHaveBeenCalled();
   });
 
   it('builds nximport_cli and ports patches across ExeFS updates', async () => {

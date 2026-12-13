@@ -4,12 +4,13 @@ import type { KeyRow, Settings } from './api';
 
 /** What the Settings screen shows, worked out from the keys, the library and the settings: no window needed. */
 
-export type SectionId = 'general' | 'folders' | 'devices' | 'keys' | 'runtimes' | 'updates' | 'look' | 'about';
+export type SectionId = 'general' | 'folders' | 'engines' | 'devices' | 'keys' | 'runtimes' | 'updates' | 'look' | 'about';
 
 /** The sections in the order of the board, with the words "Find a setting" looks for. */
 export const SECTIONS: { id: SectionId; label: string; words: string }[] = [
   { id: 'general', label: 'General', words: 'name author your name new pack' },
   { id: 'folders', label: 'Folders', words: 'library cheat files dumps dump folders released versions output new packs save' },
+  { id: 'engines', label: 'Engines and keys', words: 'recomp engine peanuts native igawa prod.keys firmware importer nximport python work folder setup' },
   { id: 'devices', label: 'Devices', words: 'adb device thor phone usb connected peanuts test' },
   { id: 'keys', label: 'Signing keys', words: 'key keys sign signature new key copy public backup back up passphrase restore import revoke hand over rotate retire trust trusted authors unknown keychain credential manager secret service' },
   { id: 'runtimes', label: 'Runtimes and export', words: 'places cheats run sd card device cheats folder export copy targets atmosphere' },
@@ -107,7 +108,10 @@ export function defaultKeys(all: KeyRow[], previousKeyIds: string[] | null): str
 }
 
 /** The short words beside each section in the nav, as the board has them. */
-export function navHint(id: SectionId, c: { settings: Settings; keys: KeyRow[]; devices: number | null; theme: string; version: string | null }): string {
+export function navHint(
+  id: SectionId,
+  c: { settings: Settings; keys: KeyRow[]; devices: number | null; theme: string; version: string | null; activeEngine?: string | null },
+): string {
   switch (id) {
     case 'general':
       return c.settings.author;
@@ -115,6 +119,8 @@ export function navHint(id: SectionId, c: { settings: Settings; keys: KeyRow[]; 
       const parts = [c.settings.dumpFolders.length ? 'dumps' : '', c.settings.folders.length ? 'library' : ''].filter(Boolean);
       return parts.length ? parts.join(', ') : 'none yet';
     }
+    case 'engines':
+      return c.activeEngine ?? 'peanuts';
     case 'devices':
       return c.devices === null ? '' : `${c.devices} connected`;
     case 'keys':

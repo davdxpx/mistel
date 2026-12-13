@@ -8,6 +8,8 @@ export const status = $state({
   device: null as string | null,
   dumps: null as string | null,
   signingKey: null as string | null,
+  signingKeyId: null as string | null,
+  activeEngine: 'peanuts',
   core: null as string | null,
   format: 'mncf/1',
   /** More words for the title bar while a screen shows: "lumen-drift.mncf, release v5". */

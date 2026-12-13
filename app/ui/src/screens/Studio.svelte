@@ -29,13 +29,23 @@
    * and a confirmation before going live and before the first signed export of a session.
    */
   const TITLES: Record<StudioSubView, string> = {
-    recomp: 'Recomp',
-    init: 'Kit Studio',
-    profile: 'Profile',
+    recomp: 'Source and Build',
+    init: 'Kit Project',
+    profile: 'Profile and Patches',
     content: 'Content',
     display: 'Screen Fill',
     lab: 'Device Lab',
-    export: 'Export and sign',
+    export: 'Export and Sign',
+    verify: 'Verify',
+  };
+  const TAB_LABELS: Record<StudioSubView, string> = {
+    recomp: 'Source & Build',
+    init: 'Project',
+    profile: 'Profile & Patches',
+    content: 'Content',
+    display: 'Screen Fill',
+    lab: 'Device Lab',
+    export: 'Export',
     verify: 'Verify',
   };
   const ORDER: StudioSubView[] = ['recomp', 'init', 'profile', 'content', 'display', 'lab', 'export', 'verify'];
@@ -90,7 +100,18 @@
     }
   }
 
-  const stepOptions = $derived(ORDER.map((s, i) => ({ value: s, label: `${i + 1} ${TITLES[s] === 'Kit Studio' ? 'Init' : TITLES[s]}`, fit: tone(s) })));
+  const stepOptions = $derived(ORDER.map((s) => ({ value: s, label: TAB_LABELS[s], fit: tone(s) })));
+  const activeEngineId = $derived(studio.recompEnv.activeEngine ?? 'peanuts');
+
+  async function onEngineChange(e: Event & { currentTarget: HTMLSelectElement }) {
+    const id = e.currentTarget.value;
+    const desc = studio.recompEngines.find((x) => x.id === id);
+    await studio.setActiveEngine(id);
+    if (desc && !desc.connected) {
+      openSettings('engines');
+      workspace.go('settings');
+    }
+  }
   const modeOptions = [
     { value: 'rehearse' as const, label: 'Rehearse' },
     { value: 'live' as const, label: 'Live' },
@@ -158,6 +179,7 @@
 
   onMount(() => {
     void studio.loadTargets();
+    void studio.loadRecompEnv();
     return commands.add(
       { id: 'kit.recomp.doctor', label: 'Kit Studio: Check recomp toolchain', when: () => here() && step === 'recomp', run: () => void studio.runRecompDoctor() },
       { id: 'kit.recomp.probe', label: 'Kit Studio: Probe Switch .nsp/.xci files', when: () => here() && step === 'recomp', run: () => void studio.probeSwitchFiles() },
@@ -223,8 +245,21 @@
   </PageHeader>
 
   <div class="stepbar">
-    <Segment options={stepOptions} bind:value={studio.subView} label="Kit Studio steps" />
-    <span class="meta push">{live ? 'Device steps run on the test build' : 'Device steps only plan'}</span>
+    <Segment options={stepOptions} bind:value={studio.subView} label="Studio workbench tools" />
+    <span class="push"></span>
+    <label class="engpick">
+      <span class="meta">Engine</span>
+      <select class="engsel" value={activeEngineId} onchange={(e) => void onEngineChange(e)} aria-label="Target engine">
+        {#each studio.recompEngines as eng (eng.id)}
+          <option value={eng.id}>
+            {eng.name}{eng.connected ? '' : eng.status === 'planned' ? ' (planned)' : ' (setup needed)'}
+          </option>
+        {:else}
+          <option value="peanuts">Peanuts Native</option>
+        {/each}
+      </select>
+    </label>
+    <Button class="sm" disabled={studio.openProjectBusy} onclick={openProject}>Open project</Button>
     <Segment options={modeOptions} bind:value={() => (live ? 'live' : 'rehearse'), (v) => studio.setLive(v === 'live')} label="Device mode" />
   </div>
 
@@ -272,6 +307,8 @@
 
 <style>
   .studio { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
-  .stepbar { display: flex; align-items: center; gap: 12px; padding: 14px 24px; border-bottom: 1px solid var(--rule); flex-wrap: wrap; }
+  .stepbar { display: flex; align-items: center; gap: 10px; padding: 12px 24px; border-bottom: 1px solid var(--rule); flex-wrap: wrap; }
+  .engpick { display: flex; align-items: center; gap: 6px; }
+  .engsel { height: 28px; padding: 0 8px; border: 1px solid var(--rule2); border-radius: var(--radius); background: var(--paper); color: var(--ink); font: 13px var(--sans); }
   .probwrap { padding: 12px 24px 0; }
 </style>

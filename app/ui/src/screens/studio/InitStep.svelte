@@ -14,6 +14,12 @@
   const kits = $derived(kitTargets(studio.targets));
   const link = $derived(studio.dumpLink);
   const project = $derived(studio.activeProject);
+
+  $effect(() => {
+    if (!studio.initDumpDir.trim() && studio.recompIngestReport?.extractedModules.length && studio.effectiveWorkDir) {
+      studio.initDumpDir = studio.effectiveWorkDir;
+    }
+  });
   const versionOptions = VERSION_PRESETS.map((v) => ({ value: v as string, label: v }));
   const presetVersion = $derived((VERSION_PRESETS as readonly string[]).includes(studio.initVersion.trim()));
   let customVersion = $state('');

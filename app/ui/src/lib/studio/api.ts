@@ -1,6 +1,9 @@
 import type {
   ContentApplyReport,
+  ConnectEngineOptions,
+  ConnectEngineReport,
   DeviceReportDraft,
+  EngineDescriptor,
   Problem,
   StudioSubView,
   ContentListReport,
@@ -170,6 +173,9 @@ export const tauriStudio: StudioBackend = {
     invoke<PatchesCheckReport>('studio_patches_save', { projectDir, tomlText, dumpDir }),
   recompEnvGet: () => invoke<RecompEnvConfig>('studio_recomp_env_get'),
   recompEnvSet: (env) => invoke<RecompEnvConfig>('studio_recomp_env_set', { env }),
+  recompEngines: () => invoke<EngineDescriptor[]>('studio_recomp_engines'),
+  recompConnectEngine: (opts: ConnectEngineOptions) =>
+    invoke<ConnectEngineReport>('studio_recomp_connect_engine', { opts }),
   recompDoctor: () => invoke<RecompDoctorReport>('studio_recomp_doctor'),
   recompBuildImporter: (opts: RecompBuildImporterOptions) =>
     invoke<RecompBuildImporterReport>('studio_recomp_build_importer', { opts }),
