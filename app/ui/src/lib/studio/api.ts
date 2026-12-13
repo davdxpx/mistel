@@ -15,6 +15,14 @@ import type {
   ProjectInitReport,
   RecipeDraft,
   RecipeSaveReport,
+  RecompDiagnoseReport,
+  RecompDoctorReport,
+  RecompEnvConfig,
+  RecompGuideReport,
+  RecompIngestReport,
+  RecompPackReport,
+  RecompProbeReport,
+  RecompSurveyReport,
   RuntimeConfigDoc,
   RuntimeSaveReport,
   SafeInsets,
@@ -34,7 +42,7 @@ async function invoke<T>(cmd: string, args: Record<string, unknown> = {}): Promi
   return invoke<T>(cmd, args);
 }
 
-const STEPS: StudioSubView[] = ['init', 'profile', 'content', 'display', 'lab', 'export', 'verify'];
+const STEPS: StudioSubView[] = ['recomp', 'init', 'profile', 'content', 'display', 'lab', 'export', 'verify'];
 
 /**
  * The problem for a failed Studio command. The core sends one with every error (`problem`); an error from elsewhere
@@ -156,4 +164,13 @@ export const tauriStudio: StudioBackend = {
   patchesCheck: (projectDir, dumpDir) => invoke<PatchesCheckReport>('studio_patches_check', { projectDir, dumpDir }),
   patchesSave: (projectDir, tomlText, dumpDir) =>
     invoke<PatchesCheckReport>('studio_patches_save', { projectDir, tomlText, dumpDir }),
+  recompEnvGet: () => invoke<RecompEnvConfig>('studio_recomp_env_get'),
+  recompEnvSet: (env) => invoke<RecompEnvConfig>('studio_recomp_env_set', { env }),
+  recompDoctor: () => invoke<RecompDoctorReport>('studio_recomp_doctor'),
+  recompProbe: (inputs) => invoke<RecompProbeReport>('studio_recomp_probe', { inputs }),
+  recompIngest: (opts) => invoke<RecompIngestReport>('studio_recomp_ingest', { opts }),
+  recompSurvey: (opts) => invoke<RecompSurveyReport>('studio_recomp_survey', { opts }),
+  recompPack: (opts) => invoke<RecompPackReport>('studio_recomp_pack', { opts }),
+  recompDiagnose: (opts) => invoke<RecompDiagnoseReport>('studio_recomp_diagnose', { opts }),
+  recompNext: (projectDir, workDir) => invoke<RecompGuideReport>('studio_recomp_next', { projectDir, workDir }),
 };

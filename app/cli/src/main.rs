@@ -19,6 +19,10 @@ use mistel_core::kit_verify::{KitDiffReport, KitVerifyReport};
 use mistel_core::lab::{LabDiscoveryReport, LabPullReport, LabPushReport, SmokeReport};
 use mistel_core::profile_edit::PatchesCheckReport;
 use mistel_core::project::ProjectInitReport;
+use mistel_core::recomp::{
+    RecompDiagnoseReport, RecompDoctorReport, RecompGuideReport, RecompIngestReport,
+    RecompPackReport, RecompProbeReport, RecompSurveyReport,
+};
 use mistel_core::targets::{TargetInfo, UniversalExportReport, UniversalVerifyReport};
 use serde_json::{json, Value};
 
@@ -44,9 +48,485 @@ Usage:
   mistel-cli content preview --target <orig-file> --recipe <r1.toml> [--recipe <r2.toml> ...] [--feature <name> ...] [--locale <lang>] [--json]
   mistel-cli content apply --input <orig-file> --output <overlay-out> --recipe <r1.toml> [--recipe <r2.toml> ...] [--feature <name> ...] [--locale <lang>] [--json]
   mistel-cli check-patches <project-dir> [--dump <dir>] [--json]
+  mistel-cli recomp doctor [--repo <dir>] [--keys <file>] [--firmware <path>] [--python <bin>] [--importer <bin>] [--json]
+  mistel-cli recomp probe <input>... [--repo <dir>] [--keys <file>] [--importer <bin>] [--json]
+  mistel-cli recomp ingest <input>... -o <work-dir> [--title <tid>] [--fonts] [--dry-run] [--repo <dir>] [--keys <file>] [--firmware <path>] [--importer <bin>] [--json]
+  mistel-cli recomp survey <work-or-exefs-dir> [--ref <exefs-dir>] [--dry-run] [--repo <dir>] [--python <bin>] [--json]
+  mistel-cli recomp pack <input>... [--nup <file>] [--update <ver>] [--any-version] [--code-only] [--dry-run] [--repo <dir>] [--keys <file>] [--python <bin>] [--importer <bin>] [--json]
+  mistel-cli recomp diagnose <log> [--logcat <file>] [--exit <file>] [--tail <N>] [--repo <dir>] [--python <bin>] [--json]
+  mistel-cli recomp next [<project-dir>] [--work <work-dir>] [--repo <dir>] [--keys <file>] [--firmware <path>] [--json]
   mistel-cli mcp
   mistel-cli --help
   mistel-cli --version";
+
+fn apply_recomp_env_flag(
+    rest: &[&str],
+    idx: &mut usize,
+    params: &mut serde_json::Map<String, Value>,
+    cmd: &str,
+) -> Option<bool> {
+    let arg = rest[*idx];
+    let key = match arg {
+        "--repo" => "peanuts_repo",
+        "--keys" => "prod_keys",
+        "--firmware" => "firmware",
+        "--python" => "python",
+        "--importer" => "nximport_cli",
+        _ => return None,
+    };
+    if *idx + 1 >= rest.len() {
+        eprintln!("mistel-cli recomp {cmd}: {arg} requires a value");
+        return Some(false);
+    }
+    params.insert(key.to_string(), json!(rest[*idx + 1]));
+    *idx += 2;
+    Some(true)
+}
+
+fn run_recomp(ctx: &AgentContext, args: &[&str]) -> ExitCode {
+    let Some((&sub, rest)) = args.split_first() else {
+        eprintln!(
+            "mistel-cli recomp: missing subcommand (doctor|probe|ingest|survey|pack|diagnose|next)"
+        );
+        return ExitCode::from(2);
+    };
+    let mut params = serde_json::Map::new();
+    let mut as_json = false;
+    match sub {
+        "doctor" => {
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if let Some(ok) = apply_recomp_env_flag(rest, &mut i, &mut params, sub) {
+                    if !ok {
+                        return ExitCode::from(2);
+                    }
+                } else {
+                    eprintln!("mistel-cli recomp doctor: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                }
+            }
+            match call_tool(ctx, "recomp.doctor", Value::Object(params)) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<RecompDoctorReport>(val) {
+                        println!(
+                            "recomp doctor: ingest={} survey={} pack={} diagnose={} title_keys={}",
+                            rep.ready_for_ingest,
+                            rep.ready_for_survey,
+                            rep.ready_for_pack,
+                            rep.ready_for_diagnose,
+                            rep.has_title_keys_beside
+                        );
+                        for item in &rep.items {
+                            println!(
+                                "  [{}] {}: {}",
+                                if item.ok { "ok" } else { "missing" },
+                                item.id,
+                                item.detail
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli recomp doctor: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "probe" => {
+            let mut inputs: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if let Some(ok) = apply_recomp_env_flag(rest, &mut i, &mut params, sub) {
+                    if !ok {
+                        return ExitCode::from(2);
+                    }
+                } else if arg.starts_with('-') {
+                    eprintln!("mistel-cli recomp probe: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    inputs.push(arg.to_string());
+                    i += 1;
+                }
+            }
+            if inputs.is_empty() {
+                eprintln!("mistel-cli recomp probe: missing <input>...");
+                return ExitCode::from(2);
+            }
+            params.insert("inputs".into(), json!(inputs));
+            match call_tool(ctx, "recomp.probe", Value::Object(params)) {
+                Ok(val) => {
+                    let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<RecompProbeReport>(val) {
+                        println!(
+                            "recomp probe: {} entry(ies) across {} group(s)",
+                            rep.total_entries,
+                            rep.groups.len()
+                        );
+                        for g in &rep.groups {
+                            println!(
+                                "  {} {} base={} latest_update={:?} dlc={}",
+                                g.app_id, g.name, g.has_base, g.latest_update_version, g.dlc_count
+                            );
+                        }
+                    }
+                    if ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli recomp probe: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "ingest" => {
+            let mut inputs: Vec<String> = Vec::new();
+            let mut out_dir: Option<&str> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--fonts" {
+                    params.insert("extract_firmware_fonts".into(), json!(true));
+                    i += 1;
+                } else if arg == "--dry-run" {
+                    params.insert("dry_run".into(), json!(true));
+                    i += 1;
+                } else if arg == "-o" || arg == "--out" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp ingest: {arg} requires <work-dir>");
+                        return ExitCode::from(2);
+                    }
+                    out_dir = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--title" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp ingest: --title requires <tid>");
+                        return ExitCode::from(2);
+                    }
+                    params.insert("base_title_id".into(), json!(rest[i + 1]));
+                    i += 2;
+                } else if let Some(ok) = apply_recomp_env_flag(rest, &mut i, &mut params, sub) {
+                    if !ok {
+                        return ExitCode::from(2);
+                    }
+                } else if arg.starts_with('-') {
+                    eprintln!("mistel-cli recomp ingest: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    inputs.push(arg.to_string());
+                    i += 1;
+                }
+            }
+            let Some(out_dir) = out_dir else {
+                eprintln!("mistel-cli recomp ingest: missing -o <work-dir>");
+                return ExitCode::from(2);
+            };
+            if inputs.is_empty() {
+                eprintln!("mistel-cli recomp ingest: missing <input>...");
+                return ExitCode::from(2);
+            }
+            params.insert("inputs".into(), json!(inputs));
+            params.insert("out_dir".into(), json!(out_dir));
+            match call_tool(ctx, "recomp.ingest", Value::Object(params)) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<RecompIngestReport>(val) {
+                        println!(
+                            "recomp ingest: ok={} dry_run={} title={:?} nup={} exefs={} modules={:?}",
+                            rep.ok, rep.dry_run, rep.base_title_id, rep.nup_path, rep.exefs_dir, rep.extracted_modules
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli recomp ingest: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "survey" => {
+            let mut work_dir: Option<&str> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--dry-run" {
+                    params.insert("dry_run".into(), json!(true));
+                    i += 1;
+                } else if arg == "--ref" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp survey: --ref requires <exefs-dir>");
+                        return ExitCode::from(2);
+                    }
+                    params.insert("reference_exefs_dir".into(), json!(rest[i + 1]));
+                    i += 2;
+                } else if let Some(ok) = apply_recomp_env_flag(rest, &mut i, &mut params, sub) {
+                    if !ok {
+                        return ExitCode::from(2);
+                    }
+                } else if arg.starts_with('-') || work_dir.is_some() {
+                    eprintln!("mistel-cli recomp survey: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    work_dir = Some(arg);
+                    i += 1;
+                }
+            }
+            let Some(work_dir) = work_dir else {
+                eprintln!("mistel-cli recomp survey: missing <work-or-exefs-dir>");
+                return ExitCode::from(2);
+            };
+            params.insert("work_dir".into(), json!(work_dir));
+            match call_tool(ctx, "recomp.survey", Value::Object(params)) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<RecompSurveyReport>(val) {
+                        println!(
+                            "recomp survey: exefs={} checklist={}",
+                            rep.exefs_dir,
+                            rep.checklist.len()
+                        );
+                        for item in &rep.checklist {
+                            println!("  [{}] {}: {}", item.status, item.area, item.summary);
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli recomp survey: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "pack" => {
+            let mut inputs: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--any-version" {
+                    params.insert("any_version".into(), json!(true));
+                    i += 1;
+                } else if arg == "--code-only" {
+                    params.insert("code_only".into(), json!(true));
+                    i += 1;
+                } else if arg == "--dry-run" {
+                    params.insert("dry_run".into(), json!(true));
+                    i += 1;
+                } else if arg == "--nup" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp pack: --nup requires <file>");
+                        return ExitCode::from(2);
+                    }
+                    params.insert("nup_out".into(), json!(rest[i + 1]));
+                    i += 2;
+                } else if arg == "--update" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp pack: --update requires <u32>");
+                        return ExitCode::from(2);
+                    }
+                    let Ok(v) = rest[i + 1].parse::<u32>() else {
+                        eprintln!("mistel-cli recomp pack: invalid --update integer");
+                        return ExitCode::from(2);
+                    };
+                    params.insert("update_version".into(), json!(v));
+                    i += 2;
+                } else if let Some(ok) = apply_recomp_env_flag(rest, &mut i, &mut params, sub) {
+                    if !ok {
+                        return ExitCode::from(2);
+                    }
+                } else if arg.starts_with('-') {
+                    eprintln!("mistel-cli recomp pack: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    inputs.push(arg.to_string());
+                    i += 1;
+                }
+            }
+            if inputs.is_empty() {
+                eprintln!("mistel-cli recomp pack: missing <input>...");
+                return ExitCode::from(2);
+            }
+            params.insert("inputs".into(), json!(inputs));
+            match call_tool(ctx, "recomp.pack", Value::Object(params)) {
+                Ok(val) => {
+                    let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<RecompPackReport>(val) {
+                        println!(
+                            "recomp pack: ok={} exit={} pack={:?}",
+                            rep.ok, rep.exit_code, rep.pack_path
+                        );
+                        for line in &rep.red_lines {
+                            println!("  [RED] {line}");
+                        }
+                    }
+                    if ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli recomp pack: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "diagnose" => {
+            let mut log_path: Option<&str> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--logcat" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp diagnose: --logcat requires <file>");
+                        return ExitCode::from(2);
+                    }
+                    params.insert("logcat_path".into(), json!(rest[i + 1]));
+                    i += 2;
+                } else if arg == "--exit" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp diagnose: --exit requires <file>");
+                        return ExitCode::from(2);
+                    }
+                    params.insert("exit_info_path".into(), json!(rest[i + 1]));
+                    i += 2;
+                } else if arg == "--tail" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp diagnose: --tail requires <N>");
+                        return ExitCode::from(2);
+                    }
+                    let Ok(n) = rest[i + 1].parse::<u32>() else {
+                        eprintln!("mistel-cli recomp diagnose: invalid --tail integer");
+                        return ExitCode::from(2);
+                    };
+                    params.insert("tail_lines".into(), json!(n));
+                    i += 2;
+                } else if let Some(ok) = apply_recomp_env_flag(rest, &mut i, &mut params, sub) {
+                    if !ok {
+                        return ExitCode::from(2);
+                    }
+                } else if arg.starts_with('-') || log_path.is_some() {
+                    eprintln!("mistel-cli recomp diagnose: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    log_path = Some(arg);
+                    i += 1;
+                }
+            }
+            let Some(log_path) = log_path else {
+                eprintln!("mistel-cli recomp diagnose: missing <log>");
+                return ExitCode::from(2);
+            };
+            params.insert("log_path".into(), json!(log_path));
+            match call_tool(ctx, "recomp.diagnose", Value::Object(params)) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<RecompDiagnoseReport>(val) {
+                        println!(
+                            "recomp diagnose: verdict={} ({}) stage={:?}",
+                            rep.verdict_kind, rep.verdict_label, rep.stage_name
+                        );
+                        for act in &rep.recommended_actions {
+                            println!("  [{}] {}: {}", act.area, act.action, act.reason);
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli recomp diagnose: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "next" => {
+            let mut project_dir: Option<&str> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--work" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp next: --work requires <dir>");
+                        return ExitCode::from(2);
+                    }
+                    params.insert("work_dir".into(), json!(rest[i + 1]));
+                    i += 2;
+                } else if let Some(ok) = apply_recomp_env_flag(rest, &mut i, &mut params, sub) {
+                    if !ok {
+                        return ExitCode::from(2);
+                    }
+                } else if arg.starts_with('-') || project_dir.is_some() {
+                    eprintln!("mistel-cli recomp next: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    project_dir = Some(arg);
+                    i += 1;
+                }
+            }
+            if let Some(p) = project_dir {
+                params.insert("project_dir".into(), json!(p));
+            }
+            match call_tool(ctx, "recomp.next", Value::Object(params)) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<RecompGuideReport>(val) {
+                        println!(
+                            "current_stage: {} ({})",
+                            rep.current_stage, rep.next_mcp_tool
+                        );
+                        println!("next_command: {}", rep.next_command);
+                        for st in &rep.stages {
+                            println!("  [{}] {} - {}", st.status, st.id, st.title);
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli recomp next: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => {
+            eprintln!("mistel-cli recomp: unknown subcommand {sub:?}");
+            ExitCode::from(2)
+        }
+    }
+}
 
 fn print_json(value: &Value) {
     println!(
@@ -1662,6 +2142,7 @@ fn run(args: &[String]) -> ExitCode {
                 }
             }
         }
+        ["recomp", rest @ ..] => run_recomp(&ctx, rest),
         _ => {
             eprintln!("mistel-cli: unknown command\n\n{USAGE}");
             ExitCode::from(2)

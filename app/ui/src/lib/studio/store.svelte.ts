@@ -31,6 +31,14 @@ import type {
   ProjectInitReport,
   RecipeLayer,
   RecipeSaveReport,
+  RecompDiagnoseReport,
+  RecompDoctorReport,
+  RecompEnvConfig,
+  RecompGuideReport,
+  RecompIngestReport,
+  RecompPackReport,
+  RecompProbeReport,
+  RecompSurveyReport,
   RuntimeConfigDoc,
   RuntimeSaveReport,
   SmokeReport,
@@ -68,9 +76,10 @@ export class StudioStore {
   #smokeSeq = 0;
   #profileSeq = 0;
   #patchesSeq = 0;
+  #recompSeq = 0;
   #pullSeq = 0;
 
-  subView = $state<StudioSubView>('init');
+  subView = $state<StudioSubView>('recomp');
 
   // Shared Kit Studio project context across steps
   activeProject = $state<StudioProjectInfo | null>(null);
@@ -221,6 +230,33 @@ export class StudioStore {
   patchesReport = $state<PatchesCheckReport | null>(null);
   patchesBusy = $state(false);
   patchesError = $state<string | null>(null);
+
+  // Recomp sub-view: Local toolchain, Switch container ingest, survey, pack, log diagnosis & guide
+  recompEnv = $state<RecompEnvConfig>({
+    peanutsRepo: null,
+    prodKeys: null,
+    firmware: null,
+    python: null,
+    nximportCli: null,
+    workRoot: null,
+  });
+  recompDoctorReport = $state<RecompDoctorReport | null>(null);
+  recompInputs = $state<string[]>([]);
+  recompWorkDir = $state('');
+  recompBaseTitleId = $state('');
+  recompExtractFonts = $state(true);
+  recompAnyVersion = $state(false);
+  recompCodeOnly = $state(false);
+  recompLogPath = $state('');
+  recompLogcatPath = $state('');
+  recompBusy = $state(false);
+  recompError = $state<string | null>(null);
+  recompProbeReport = $state<RecompProbeReport | null>(null);
+  recompIngestReport = $state<RecompIngestReport | null>(null);
+  recompSurveyReport = $state<RecompSurveyReport | null>(null);
+  recompPackReport = $state<RecompPackReport | null>(null);
+  recompDiagnoseReport = $state<RecompDiagnoseReport | null>(null);
+  recompGuide = $state<RecompGuideReport | null>(null);
 
   constructor(api: StudioBackend = tauriStudio) {
     this.#api = api;
@@ -906,6 +942,244 @@ export class StudioStore {
       return null;
     } finally {
       if (seq === this.#patchesSeq) this.patchesBusy = false;
+    }
+  }
+
+  async loadRecompEnv(): Promise<void> {
+    try {
+      const cfg = await this.#api.recompEnvGet();
+      this.recompEnv = cfg;
+      if (cfg.workRoot && !this.recompWorkDir.trim()) {
+        this.recompWorkDir = cfg.workRoot;
+      }
+      await this.runRecompDoctor();
+      await this.refreshRecompGuide();
+    } catch (e) {
+      this.recompError = studioError(e);
+    }
+  }
+
+  async saveRecompEnv(cfg?: RecompEnvConfig): Promise<RecompEnvConfig | null> {
+    this.recompBusy = true;
+    this.recompError = null;
+    try {
+      const saved = await this.#api.recompEnvSet(cfg ?? this.recompEnv);
+      this.recompEnv = saved;
+      this.clearProblem('recomp');
+      await this.runRecompDoctor();
+      await this.refreshRecompGuide();
+      toasts.show('Saved local recomp toolchain settings', 'ok');
+      return saved;
+    } catch (e) {
+      this.recompError = studioError(e);
+      this.#noteProblem(e, 'recomp');
+      return null;
+    } finally {
+      this.recompBusy = false;
+    }
+  }
+
+  async runRecompDoctor(): Promise<RecompDoctorReport | null> {
+    try {
+      const rep = await this.#api.recompDoctor();
+      this.recompDoctorReport = rep;
+      return rep;
+    } catch (e) {
+      this.recompError = studioError(e);
+      return null;
+    }
+  }
+
+  async refreshRecompGuide(): Promise<RecompGuideReport | null> {
+    try {
+      const rep = await this.#api.recompNext(
+        optText(this.activeProject?.projectDir ?? this.projectDir),
+        optText(this.recompWorkDir),
+      );
+      this.recompGuide = rep;
+      return rep;
+    } catch {
+      return null;
+    }
+  }
+
+  addRecompInputs(paths: string[]): void {
+    const next = [...this.recompInputs];
+    for (const raw of paths) {
+      const p = raw.trim();
+      if (p && !next.includes(p)) next.push(p);
+    }
+    this.recompInputs = next;
+  }
+
+  removeRecompInput(path: string): void {
+    this.recompInputs = this.recompInputs.filter((p) => p !== path);
+  }
+
+  async probeSwitchFiles(): Promise<RecompProbeReport | null> {
+    if (this.recompInputs.length === 0) {
+      this.recompError = 'Add at least one .nsp or .xci file first.';
+      return null;
+    }
+    const seq = ++this.#recompSeq;
+    this.recompBusy = true;
+    this.recompError = null;
+    try {
+      const rep = await this.#api.recompProbe(this.recompInputs);
+      if (seq !== this.#recompSeq) return null;
+      this.recompProbeReport = rep;
+      if (rep.groups.length > 0 && !this.recompBaseTitleId.trim()) {
+        this.recompBaseTitleId = rep.groups[0].appId;
+      }
+      this.clearProblem('recomp');
+      return rep;
+    } catch (e) {
+      if (seq !== this.#recompSeq) return null;
+      this.recompProbeReport = null;
+      this.recompError = studioError(e);
+      this.#noteProblem(e, 'recomp');
+      return null;
+    } finally {
+      if (seq === this.#recompSeq) this.recompBusy = false;
+    }
+  }
+
+  async runRecompIngest(dryRun = this.rehearseMode): Promise<RecompIngestReport | null> {
+    if (this.recompInputs.length === 0) {
+      this.recompError = 'Add at least one .nsp, .xci, or .nup file first.';
+      return null;
+    }
+    const outDir = this.recompWorkDir.trim() || this.recompEnv.workRoot?.trim() || '';
+    if (!outDir) {
+      this.recompError = 'Choose a local work folder for the .nup and ExeFS extraction.';
+      return null;
+    }
+    const seq = ++this.#recompSeq;
+    this.recompBusy = true;
+    this.recompError = null;
+    try {
+      const rep = await this.#api.recompIngest({
+        inputs: this.recompInputs,
+        outDir,
+        baseTitleId: optText(this.recompBaseTitleId),
+        extractFirmwareFonts: this.recompExtractFonts,
+        dryRun,
+      });
+      if (seq !== this.#recompSeq) return null;
+      this.recompIngestReport = rep;
+      this.recompWorkDir = outDir;
+      if (!rep.dryRun && rep.extractedModules.length > 0) {
+        this.initDumpDir = outDir;
+        if (rep.baseTitleId) this.labTitleId = rep.baseTitleId;
+      }
+      this.clearProblem('recomp');
+      await this.refreshRecompGuide();
+      toasts.show(rep.dryRun ? 'Ingest planned (rehearse)' : 'Ingested container and ExeFS', 'ok');
+      return rep;
+    } catch (e) {
+      if (seq !== this.#recompSeq) return null;
+      this.recompError = studioError(e);
+      this.#noteProblem(e, 'recomp');
+      return null;
+    } finally {
+      if (seq === this.#recompSeq) this.recompBusy = false;
+    }
+  }
+
+  async runRecompSurvey(dryRun = this.rehearseMode): Promise<RecompSurveyReport | null> {
+    const workDir = this.recompWorkDir.trim();
+    if (!workDir) {
+      this.recompError = 'Choose a work folder with extracted exefs/ first.';
+      return null;
+    }
+    const seq = ++this.#recompSeq;
+    this.recompBusy = true;
+    this.recompError = null;
+    try {
+      const rep = await this.#api.recompSurvey({
+        workOrExefsDir: workDir,
+        referenceExefsDir: null,
+        dryRun,
+      });
+      if (seq !== this.#recompSeq) return null;
+      this.recompSurveyReport = rep;
+      this.clearProblem('recomp');
+      await this.refreshRecompGuide();
+      toasts.show(rep.dryRun ? 'Survey planned (rehearse)' : 'Survey finished', 'ok');
+      return rep;
+    } catch (e) {
+      if (seq !== this.#recompSeq) return null;
+      this.recompError = studioError(e);
+      this.#noteProblem(e, 'recomp');
+      return null;
+    } finally {
+      if (seq === this.#recompSeq) this.recompBusy = false;
+    }
+  }
+
+  async runRecompPack(dryRun = this.rehearseMode): Promise<RecompPackReport | null> {
+    const workNup = this.recompIngestReport?.nupPath;
+    const inputs = this.recompInputs.length > 0 ? this.recompInputs : workNup ? [workNup] : [];
+    if (inputs.length === 0) {
+      this.recompError = 'Add game inputs or run ingest first.';
+      return null;
+    }
+    const seq = ++this.#recompSeq;
+    this.recompBusy = true;
+    this.recompError = null;
+    try {
+      const rep = await this.#api.recompPack({
+        inputs,
+        nupOut: workNup || null,
+        updateVersion: null,
+        anyVersion: this.recompAnyVersion,
+        codeOnly: this.recompCodeOnly,
+        dryRun,
+      });
+      if (seq !== this.#recompSeq) return null;
+      this.recompPackReport = rep;
+      this.clearProblem('recomp');
+      await this.refreshRecompGuide();
+      toasts.show(rep.dryRun ? 'Pack planned (rehearse)' : rep.ok ? 'Pack build finished' : 'Pack build failed', rep.ok ? 'ok' : 'bad');
+      return rep;
+    } catch (e) {
+      if (seq !== this.#recompSeq) return null;
+      this.recompError = studioError(e);
+      this.#noteProblem(e, 'recomp');
+      return null;
+    } finally {
+      if (seq === this.#recompSeq) this.recompBusy = false;
+    }
+  }
+
+  async runRecompDiagnose(): Promise<RecompDiagnoseReport | null> {
+    const logPath = this.recompLogPath.trim();
+    if (!logPath) {
+      this.recompError = 'Choose a game run log, log folder, or bug-report .zip first.';
+      return null;
+    }
+    const seq = ++this.#recompSeq;
+    this.recompBusy = true;
+    this.recompError = null;
+    try {
+      const rep = await this.#api.recompDiagnose({
+        logPath,
+        logcatPath: optText(this.recompLogcatPath),
+        exitInfoPath: null,
+        tailLines: 20,
+      });
+      if (seq !== this.#recompSeq) return null;
+      this.recompDiagnoseReport = rep;
+      this.clearProblem('recomp');
+      await this.refreshRecompGuide();
+      return rep;
+    } catch (e) {
+      if (seq !== this.#recompSeq) return null;
+      this.recompError = studioError(e);
+      this.#noteProblem(e, 'recomp');
+      return null;
+    } finally {
+      if (seq === this.#recompSeq) this.recompBusy = false;
     }
   }
 

@@ -1,4 +1,172 @@
-export type StudioSubView = 'init' | 'profile' | 'content' | 'display' | 'lab' | 'export' | 'verify';
+export type StudioSubView = 'recomp' | 'init' | 'profile' | 'content' | 'display' | 'lab' | 'export' | 'verify';
+
+export interface RecompEnvConfig {
+  peanutsRepo: string | null;
+  prodKeys: string | null;
+  firmware: string | null;
+  python: string | null;
+  nximportCli: string | null;
+  workRoot: string | null;
+}
+
+export interface DoctorCheckItem {
+  id: string;
+  ok: boolean;
+  required: boolean;
+  resolvedPath: string | null;
+  detail: string;
+}
+
+export interface RecompDoctorReport {
+  readyForIngest: boolean;
+  readyForSurvey: boolean;
+  readyForPack: boolean;
+  readyForDiagnose: boolean;
+  hasTitleKeysBeside: boolean;
+  items: DoctorCheckItem[];
+  warnings: string[];
+}
+
+export interface ProbedTitle {
+  filePath: string;
+  titleId: string;
+  appId: string;
+  kind: string;
+  version: number;
+  name: string;
+  publisher: string;
+}
+
+export interface ProbedAppGroup {
+  appId: string;
+  name: string;
+  hasBase: boolean;
+  latestUpdateVersion: number | null;
+  dlcCount: number;
+  entries: ProbedTitle[];
+}
+
+export interface RecompProbeReport {
+  ok: boolean;
+  totalEntries: number;
+  groups: ProbedAppGroup[];
+  rawOutput: string;
+  warnings: string[];
+}
+
+export interface RecompIngestOptions {
+  inputs: string[];
+  outDir: string;
+  baseTitleId: string | null;
+  extractFirmwareFonts: boolean;
+  dryRun: boolean;
+}
+
+export interface RecompIngestReport {
+  ok: boolean;
+  dryRun: boolean;
+  baseTitleId: string | null;
+  nupPath: string;
+  exefsDir: string;
+  firmwareFontsDir: string | null;
+  extractedModules: string[];
+  mainBuildId16: string | null;
+  dumpReport: DumpReport | null;
+  plannedCommands: string[];
+  notes: string[];
+  warnings: string[];
+}
+
+export interface RecompSurveyOptions {
+  workOrExefsDir: string;
+  referenceExefsDir: string | null;
+  dryRun: boolean;
+}
+
+export interface SurveyChecklistItem {
+  area: string;
+  status: string;
+  summary: string;
+  nextHint: string;
+}
+
+export interface RecompSurveyReport {
+  ok: boolean;
+  dryRun: boolean;
+  exefsDir: string;
+  summaryJsonPath: string | null;
+  insnCounts: Record<string, number>;
+  symsSummary: string[];
+  loaderSummary: string[];
+  checklist: SurveyChecklistItem[];
+  plannedCommands: string[];
+  warnings: string[];
+}
+
+export interface RecompPackOptions {
+  inputs: string[];
+  nupOut: string | null;
+  updateVersion: number | null;
+  anyVersion: boolean;
+  codeOnly: boolean;
+  dryRun: boolean;
+}
+
+export interface RecompPackReport {
+  ok: boolean;
+  dryRun: boolean;
+  exitCode: number;
+  packPath: string | null;
+  plannedCommands: string[];
+  redLines: string[];
+  logTail: string[];
+}
+
+export interface RecompDiagnoseOptions {
+  logPath: string;
+  logcatPath: string | null;
+  exitInfoPath: string | null;
+  tailLines: number;
+}
+
+export interface DiagnoseAction {
+  area: string;
+  action: string;
+  reason: string;
+}
+
+export interface RecompDiagnoseReport {
+  ok: boolean;
+  stageNumber: number | null;
+  stageName: string | null;
+  verdictKind: string;
+  verdictLabel: string;
+  verdictSentence: string | null;
+  verdictRule: string | null;
+  verdictCause: string | null;
+  verdictDoc: string | null;
+  crashText: string | null;
+  firstGameFrame: string | null;
+  symptoms: string[];
+  errorGroupCount: number;
+  recommendedActions: DiagnoseAction[];
+  digest: Record<string, unknown>;
+}
+
+export interface RecompStageState {
+  id: string;
+  title: string;
+  status: string;
+  detail: string;
+  commandHint: string;
+}
+
+export interface RecompGuideReport {
+  currentStage: string;
+  nextCommand: string;
+  nextMcpTool: string;
+  stages: RecompStageState[];
+}
 
 export interface EngineHoldSpec {
   gate: string;
@@ -525,6 +693,15 @@ export interface StudioBackend {
   runtimeSave(projectDir: string, config: RuntimeConfigDoc): Promise<RuntimeSaveReport>;
   patchesCheck(projectDir: string, dumpDir: string | null): Promise<PatchesCheckReport>;
   patchesSave(projectDir: string, tomlText: string, dumpDir: string | null): Promise<PatchesCheckReport>;
+  recompEnvGet(): Promise<RecompEnvConfig>;
+  recompEnvSet(env: RecompEnvConfig): Promise<RecompEnvConfig>;
+  recompDoctor(): Promise<RecompDoctorReport>;
+  recompProbe(inputs: string[]): Promise<RecompProbeReport>;
+  recompIngest(opts: RecompIngestOptions): Promise<RecompIngestReport>;
+  recompSurvey(opts: RecompSurveyOptions): Promise<RecompSurveyReport>;
+  recompPack(opts: RecompPackOptions): Promise<RecompPackReport>;
+  recompDiagnose(opts: RecompDiagnoseOptions): Promise<RecompDiagnoseReport>;
+  recompNext(projectDir: string | null, workDir: string | null): Promise<RecompGuideReport>;
 }
 
 /** One button of a problem: a stable id the screen wires to an action, and its label. */

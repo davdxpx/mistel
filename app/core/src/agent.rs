@@ -5,7 +5,9 @@
 //!   and allowlisted test-sandbox lab bridge tools only
 //!   (`dump.inspect`, `lab.targets`, `lab.push_artifact`, `lab.pull_seeds`, `lab.run_smoke`, `check.file`,
 //!   `kit.verify`, `kit.export`, `kit.diff`, `targets.list`, `project.init`, `project.export`,
-//!   `artifact.verify`, `display.plan`, `content.list`, `content.preview`, `profile.check_patches`).
+//!   `artifact.verify`, `display.plan`, `content.list`, `content.preview`, `profile.check_patches`,
+//!   `recomp.doctor`, `recomp.probe`, `recomp.ingest`, `recomp.survey`, `recomp.pack`,
+//!   `recomp.diagnose`, `recomp.next`).
 //! - No signing tools, no private-key or OS keychain access, no dump mutation, and no release-package push.
 
 use std::path::{Path, PathBuf};
@@ -22,6 +24,10 @@ use crate::kit_verify;
 use crate::lab::{LabRegistry, SmokeOptions};
 use crate::profile_edit;
 use crate::project::{self, ProjectInitOptions};
+use crate::recomp::{
+    self, RecompDiagnoseOptions, RecompEnvConfig, RecompIngestOptions, RecompPackOptions, RecompSurveyOptions,
+    SystemRecompRunner,
+};
 use crate::targets::TargetRegistry;
 
 /// Tool descriptor compatible with both CLI schema inspection and MCP `tools/list`.
@@ -495,9 +501,129 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "recomp.doctor".to_string(),
+            description: "Check local peanuts-native repo, prod.keys, firmware, Python, nximport_cli, survey scripts, and log_digest readiness.".to_string(),
+            input_schema: recomp_env_schema(vec![], vec![]),
+        },
+        ToolDefinition {
+            name: "recomp.probe".to_string(),
+            description: "Probe local Switch containers (.nsp, .xci, update NSPs, DLC) using nximport_cli and return grouped base/update/DLC metadata.".to_string(),
+            input_schema: recomp_env_schema(
+                vec![(
+                    "inputs",
+                    json!({ "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Local .nsp or .xci files to probe." }),
+                )],
+                vec!["inputs"],
+            ),
+        },
+        ToolDefinition {
+            name: "recomp.ingest".to_string(),
+            description: "Build a local .nup container from base/update/DLC .nsp/.xci files and extract newest ExeFS modules (and optional firmware fonts) to a local work folder.".to_string(),
+            input_schema: recomp_env_schema(
+                vec![
+                    ("inputs", json!({ "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Local .nsp, .xci, or .nup files." })),
+                    ("out_dir", json!({ "type": "string", "description": "Local work directory for .nup and extracted exefs/ (never inside a kit project)." })),
+                    ("base_title_id", json!({ "type": "string", "description": "Optional 16-hex base Title ID." })),
+                    ("extract_firmware_fonts", json!({ "type": "boolean", "description": "Extract shared Switch system fonts if firmware is configured." })),
+                    ("dry_run", json!({ "type": "boolean", "description": "When true, plan commands without modifying disk." })),
+                ],
+                vec!["inputs", "out_dir"],
+            ),
+        },
+        ToolDefinition {
+            name: "recomp.survey".to_string(),
+            description: "Run insn_census.py, nso_syms.py, and loader_census.py on extracted ExeFS modules and generate a bringup checklist.".to_string(),
+            input_schema: recomp_env_schema(
+                vec![
+                    ("work_dir", json!({ "type": "string", "description": "Work folder containing exefs/ (or direct exefs/ folder)." })),
+                    ("reference_exefs_dir", json!({ "type": "string", "description": "Optional supported game exefs/ directory to diff SDK imports against." })),
+                    ("dry_run", json!({ "type": "boolean", "description": "When true, print commands without running Python tools." })),
+                ],
+                vec!["work_dir"],
+            ),
+        },
+        ToolDefinition {
+            name: "recomp.pack".to_string(),
+            description: "Run or plan peanuts_build.py (.nsp/.xci/update/.nup -> Android pack with rewritten code and Vulkan shader library).".to_string(),
+            input_schema: recomp_env_schema(
+                vec![
+                    ("inputs", json!({ "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Local .nsp/.xci files, .nup file, or dump directory." })),
+                    ("nup_out", json!({ "type": "string", "description": "Optional destination path for built .nup." })),
+                    ("update_version", json!({ "type": "integer", "description": "Optional CNMT update version number." })),
+                    ("any_version", json!({ "type": "boolean", "description": "Allow updates without a registered build row." })),
+                    ("code_only", json!({ "type": "boolean", "description": "Pass --code-only to pack_android.py." })),
+                    ("dry_run", json!({ "type": "boolean", "description": "When true, plan peanuts_build.py command without running it." })),
+                ],
+                vec!["inputs"],
+            ),
+        },
+        ToolDefinition {
+            name: "recomp.diagnose".to_string(),
+            description: "Analyze an Android run log (plus optional logcat and exit info) via log_digest.py --json and synthesize next fix suggestions.".to_string(),
+            input_schema: recomp_env_schema(
+                vec![
+                    ("log_path", json!({ "type": "string", "description": "Path to run .log file, log folder, or bug-report .zip." })),
+                    ("logcat_path", json!({ "type": "string", "description": "Optional adb logcat capture file." })),
+                    ("exit_info_path", json!({ "type": "string", "description": "Optional last-exit.txt or exit-info file." })),
+                    ("tail_lines", json!({ "type": "integer", "description": "Number of tail lines to include (default 20)." })),
+                ],
+                vec!["log_path"],
+            ),
+        },
+        ToolDefinition {
+            name: "recomp.next".to_string(),
+            description: "Inspect local toolchain, work folder, and optional kit project to report the exact next bringup stage, CLI command, and MCP tool.".to_string(),
+            input_schema: recomp_env_schema(
+                vec![
+                    ("project_dir", json!({ "type": "string", "description": "Optional kit project folder." })),
+                    ("work_dir", json!({ "type": "string", "description": "Optional local recomp work folder." })),
+                ],
+                vec![],
+            ),
+        },
     ];
     debug_assert!(tools.iter().all(|t| !is_forbidden_tool_name(&t.name)));
     tools
+}
+
+fn recomp_env_schema(extra: Vec<(&str, Value)>, required: Vec<&str>) -> Value {
+    let mut props = serde_json::Map::new();
+    for (name, val) in extra {
+        props.insert(name.to_string(), val);
+    }
+    for (k, desc) in [
+        ("peanuts_repo", "Optional local peanuts-native checkout path."),
+        ("prod_keys", "Optional local prod.keys file path (never exported or logged)."),
+        ("firmware", "Optional local Switch firmware folder or .zip."),
+        ("python", "Optional Python interpreter override."),
+        ("nximport_cli", "Optional nximport_cli binary override."),
+    ] {
+        props.insert(k.to_string(), json!({ "type": "string", "description": desc }));
+    }
+    json!({
+        "type": "object",
+        "properties": Value::Object(props),
+        "required": required,
+        "additionalProperties": false
+    })
+}
+
+fn recomp_env_from_args(args: &Value) -> std::result::Result<RecompEnvConfig, ToolError> {
+    let base = std::env::var_os("MISTEL_CONFIG_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .and_then(|dir| recomp::load_recomp_env(&dir).ok())
+        .unwrap_or_default();
+    let over = RecompEnvConfig {
+        peanuts_repo: optional_string(args, "peanuts_repo")?.map(str::to_string),
+        prod_keys: optional_string(args, "prod_keys")?.map(str::to_string),
+        firmware: optional_string(args, "firmware")?.map(str::to_string),
+        python: optional_string(args, "python")?.map(str::to_string),
+        nximport_cli: optional_string(args, "nximport_cli")?.map(str::to_string),
+        work_root: None,
+    };
+    Ok(recomp::merge_env(&base, Some(&over)))
 }
 
 fn required_string<'a>(args: &'a Value, field: &str) -> std::result::Result<&'a str, ToolError> {
@@ -817,6 +943,91 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
                 .map_err(|e| ToolError::Execution(e.to_string()))?;
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
         }
+        "recomp.doctor" => {
+            let cfg = recomp_env_from_args(&args)?;
+            let report = recomp::recomp_doctor(&cfg);
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "recomp.probe" => {
+            let cfg = recomp_env_from_args(&args)?;
+            let inputs: Vec<PathBuf> = required_string_list(&args, "inputs")?.into_iter().map(PathBuf::from).collect();
+            let report = recomp::recomp_probe(&cfg, &inputs, &SystemRecompRunner)
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "recomp.ingest" => {
+            let cfg = recomp_env_from_args(&args)?;
+            let inputs: Vec<PathBuf> = required_string_list(&args, "inputs")?.into_iter().map(PathBuf::from).collect();
+            let out_dir = PathBuf::from(required_string(&args, "out_dir")?);
+            let base_title_id = optional_string(&args, "base_title_id")?.map(str::to_string);
+            let extract_firmware_fonts = optional_bool(&args, "extract_firmware_fonts", false)?;
+            let dry_run = optional_bool(&args, "dry_run", false)?;
+            let report = recomp::recomp_ingest(
+                &cfg,
+                &RecompIngestOptions { inputs, out_dir, base_title_id, extract_firmware_fonts, dry_run },
+                &SystemRecompRunner,
+            )
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "recomp.survey" => {
+            let cfg = recomp_env_from_args(&args)?;
+            let work_or_exefs_dir = PathBuf::from(required_string(&args, "work_dir")?);
+            let reference_exefs_dir = optional_string(&args, "reference_exefs_dir")?.map(PathBuf::from);
+            let dry_run = optional_bool(&args, "dry_run", false)?;
+            let report = recomp::recomp_survey(
+                &cfg,
+                &RecompSurveyOptions { work_or_exefs_dir, reference_exefs_dir, dry_run },
+                &SystemRecompRunner,
+            )
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "recomp.pack" => {
+            let cfg = recomp_env_from_args(&args)?;
+            let inputs: Vec<PathBuf> = required_string_list(&args, "inputs")?.into_iter().map(PathBuf::from).collect();
+            let nup_out = optional_string(&args, "nup_out")?.map(PathBuf::from);
+            let update_version = match args.as_object().and_then(|o| o.get("update_version")) {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => n
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| ToolError::InvalidArguments("field \"update_version\" must be u32".into()))
+                    .map(Some)?,
+                Some(_) => return Err(ToolError::InvalidArguments("field \"update_version\" must be integer".into())),
+            };
+            let any_version = optional_bool(&args, "any_version", false)?;
+            let code_only = optional_bool(&args, "code_only", false)?;
+            let dry_run = optional_bool(&args, "dry_run", false)?;
+            let report = recomp::recomp_pack(
+                &cfg,
+                &RecompPackOptions { inputs, nup_out, update_version, any_version, code_only, dry_run },
+                &SystemRecompRunner,
+            )
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "recomp.diagnose" => {
+            let cfg = recomp_env_from_args(&args)?;
+            let log_path = PathBuf::from(required_string(&args, "log_path")?);
+            let logcat_path = optional_string(&args, "logcat_path")?.map(PathBuf::from);
+            let exit_info_path = optional_string(&args, "exit_info_path")?.map(PathBuf::from);
+            let tail_lines = optional_u32(&args, "tail_lines", 20)?;
+            let report = recomp::recomp_diagnose(
+                &cfg,
+                &RecompDiagnoseOptions { log_path, logcat_path, exit_info_path, tail_lines },
+                &SystemRecompRunner,
+            )
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "recomp.next" => {
+            let cfg = recomp_env_from_args(&args)?;
+            let project_dir = optional_string(&args, "project_dir")?.map(PathBuf::from);
+            let work_dir = optional_string(&args, "work_dir")?.map(PathBuf::from);
+            let report = recomp::recomp_next(&cfg, project_dir.as_deref(), work_dir.as_deref());
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
         _ => Err(ToolError::UnknownTool(format!("unknown tool {name:?}"))),
     }
 }
@@ -849,6 +1060,13 @@ mod tests {
                 "content.list",
                 "content.preview",
                 "profile.check_patches",
+                "recomp.doctor",
+                "recomp.probe",
+                "recomp.ingest",
+                "recomp.survey",
+                "recomp.pack",
+                "recomp.diagnose",
+                "recomp.next",
             ]
         );
         for name in &names {

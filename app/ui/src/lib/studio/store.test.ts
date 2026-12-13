@@ -469,6 +469,98 @@ function makeBackend(over: Partial<StudioBackend> = {}): StudioBackend {
       items: [],
       rawToml: tomlText,
     })),
+    recompEnvGet: vi.fn(async () => ({
+      peanutsRepo: 'peanuts-native',
+      prodKeys: 'prod.keys',
+      firmware: 'firmware',
+      python: 'python',
+      nximportCli: 'nximport_cli',
+      workRoot: 'work/demo',
+    })),
+    recompEnvSet: vi.fn(async (env) => env),
+    recompDoctor: vi.fn(async () => ({
+      readyForIngest: true,
+      readyForSurvey: true,
+      readyForPack: true,
+      readyForDiagnose: true,
+      hasTitleKeysBeside: false,
+      items: [],
+      warnings: [],
+    })),
+    recompProbe: vi.fn(async () => ({
+      ok: true,
+      totalEntries: 2,
+      groups: [
+        {
+          appId: '0100000000ABC000',
+          name: 'Example Quest',
+          hasBase: true,
+          latestUpdateVersion: 262144,
+          dlcCount: 0,
+          entries: [],
+        },
+      ],
+      rawOutput: '',
+      warnings: [],
+    })),
+    recompIngest: vi.fn(async (opts) => ({
+      ok: true,
+      dryRun: opts.dryRun,
+      baseTitleId: '0100000000ABC000',
+      nupPath: `${opts.outDir}/0100000000ABC000.nup`,
+      exefsDir: `${opts.outDir}/exefs`,
+      firmwareFontsDir: `${opts.outDir}/firmware-fonts`,
+      extractedModules: opts.dryRun ? [] : ['main'],
+      mainBuildId16: opts.dryRun ? null : 'A1B2C3D4E5F6071899AABBCCDDEEFF00',
+      dumpReport: null,
+      plannedCommands: ['nximport_cli nup ...'],
+      notes: [],
+      warnings: [],
+    })),
+    recompSurvey: vi.fn(async () => ({
+      ok: true,
+      dryRun: true,
+      exefsDir: 'work/demo/exefs',
+      summaryJsonPath: null,
+      insnCounts: { svc: 12 },
+      symsSummary: [],
+      loaderSummary: [],
+      checklist: [],
+      plannedCommands: ['python insn_census.py ...'],
+      warnings: [],
+    })),
+    recompPack: vi.fn(async () => ({
+      ok: true,
+      dryRun: true,
+      exitCode: 0,
+      packPath: null,
+      plannedCommands: ['python peanuts_build.py ...'],
+      redLines: [],
+      logTail: [],
+    })),
+    recompDiagnose: vi.fn(async () => ({
+      ok: true,
+      stageNumber: 8,
+      stageName: 'present',
+      verdictKind: 'normal_exit',
+      verdictLabel: 'ran and exited normally',
+      verdictSentence: null,
+      verdictRule: null,
+      verdictCause: null,
+      verdictDoc: null,
+      crashText: null,
+      firstGameFrame: null,
+      symptoms: [],
+      errorGroupCount: 0,
+      recommendedActions: [],
+      digest: {},
+    })),
+    recompNext: vi.fn(async () => ({
+      currentStage: '02_ingest',
+      nextCommand: 'mistel-cli recomp ingest ...',
+      nextMcpTool: 'recomp.ingest',
+      stages: [],
+    })),
     ...over,
   };
 }
@@ -670,7 +762,7 @@ describe('StudioStore', () => {
   it('inspects a dump, initializes or opens a project, and shares context across all tabs', async () => {
     const api = makeBackend();
     const s = new StudioStore(api);
-    expect(s.subView).toBe('init');
+    expect(s.subView).toBe('recomp');
     expect(s.rehearseMode).toBe(true);
 
     s.initDumpDir = 'D:\\dumps\\0100000000ABC000';
@@ -869,5 +961,23 @@ describe('Kit Studio next steps', () => {
     expect(s.verifyPath).toBe('dist/game.pnk');
     await Promise.resolve();
     expect(api.verify).toHaveBeenCalled();
+  });
+
+  it('loads local recomp toolchain, probes Switch inputs, runs ingest, and refreshes guide', async () => {
+    const api = makeBackend();
+    const s = new StudioStore(api);
+    await s.loadRecompEnv();
+    expect(s.recompDoctorReport?.readyForIngest).toBe(true);
+    expect(s.recompWorkDir).toBe('work/demo');
+
+    s.addRecompInputs(['games/Base.nsp', 'games/Update_v1.0.4.nsp']);
+    const probed = await s.probeSwitchFiles();
+    expect(probed?.groups[0].latestUpdateVersion).toBe(262144);
+    expect(s.recompBaseTitleId).toBe('0100000000ABC000');
+
+    const ing = await s.runRecompIngest(false);
+    expect(ing?.extractedModules).toEqual(['main']);
+    expect(s.initDumpDir).toBe('work/demo');
+    expect(api.recompNext).toHaveBeenCalled();
   });
 });

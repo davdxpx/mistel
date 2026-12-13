@@ -31,6 +31,13 @@ use mistel_core::project::{
     append_device_report, init_from_dump, load_project, validate_project_tree, DeviceReportDraft,
     ProjectInitOptions, ProjectInitReport,
 };
+use mistel_core::recomp::{
+    load_recomp_env, recomp_diagnose, recomp_doctor, recomp_ingest, recomp_next, recomp_pack,
+    recomp_probe, recomp_survey, save_recomp_env, RecompDiagnoseOptions, RecompDiagnoseReport,
+    RecompDoctorReport, RecompEnvConfig, RecompGuideReport, RecompIngestOptions,
+    RecompIngestReport, RecompPackOptions, RecompPackReport, RecompProbeReport,
+    RecompSurveyOptions, RecompSurveyReport, SystemRecompRunner,
+};
 use mistel_core::targets::{
     peanuts::PeanutsTarget, TargetInfo, TargetRegistry, UniversalExportReport,
     UniversalVerifyReport,
@@ -944,6 +951,90 @@ pub async fn studio_patches_save(
     dump_dir: Option<PathBuf>,
 ) -> CoreResult<PatchesCheckReport> {
     blocking_core(move || save_patches_toml(&project_dir, &toml_text, dump_dir.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn studio_recomp_env_get(app: AppHandle) -> CoreResult<RecompEnvConfig> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || load_recomp_env(&dir)).await
+}
+
+#[tauri::command]
+pub async fn studio_recomp_env_set(
+    app: AppHandle,
+    env: RecompEnvConfig,
+) -> CoreResult<RecompEnvConfig> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || save_recomp_env(&dir, &env)).await
+}
+
+#[tauri::command]
+pub async fn studio_recomp_doctor(app: AppHandle) -> CoreResult<RecompDoctorReport> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || Ok(recomp_doctor(&load_recomp_env(&dir)?))).await
+}
+
+#[tauri::command]
+pub async fn studio_recomp_probe(
+    app: AppHandle,
+    inputs: Vec<PathBuf>,
+) -> CoreResult<RecompProbeReport> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || recomp_probe(&load_recomp_env(&dir)?, &inputs, &SystemRecompRunner)).await
+}
+
+#[tauri::command]
+pub async fn studio_recomp_ingest(
+    app: AppHandle,
+    opts: RecompIngestOptions,
+) -> CoreResult<RecompIngestReport> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || recomp_ingest(&load_recomp_env(&dir)?, &opts, &SystemRecompRunner)).await
+}
+
+#[tauri::command]
+pub async fn studio_recomp_survey(
+    app: AppHandle,
+    opts: RecompSurveyOptions,
+) -> CoreResult<RecompSurveyReport> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || recomp_survey(&load_recomp_env(&dir)?, &opts, &SystemRecompRunner)).await
+}
+
+#[tauri::command]
+pub async fn studio_recomp_pack(
+    app: AppHandle,
+    opts: RecompPackOptions,
+) -> CoreResult<RecompPackReport> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || recomp_pack(&load_recomp_env(&dir)?, &opts, &SystemRecompRunner)).await
+}
+
+#[tauri::command]
+pub async fn studio_recomp_diagnose(
+    app: AppHandle,
+    opts: RecompDiagnoseOptions,
+) -> CoreResult<RecompDiagnoseReport> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || recomp_diagnose(&load_recomp_env(&dir)?, &opts, &SystemRecompRunner))
+        .await
+}
+
+#[tauri::command]
+pub async fn studio_recomp_next(
+    app: AppHandle,
+    project_dir: Option<PathBuf>,
+    work_dir: Option<PathBuf>,
+) -> CoreResult<RecompGuideReport> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || {
+        Ok(recomp_next(
+            &load_recomp_env(&dir)?,
+            project_dir.as_deref(),
+            work_dir.as_deref(),
+        ))
+    })
+    .await
 }
 
 #[cfg(test)]

@@ -18,6 +18,7 @@
   import InitStep from './studio/InitStep.svelte';
   import LabStep from './studio/LabStep.svelte';
   import ProfileStep from './studio/ProfileStep.svelte';
+  import RecompStep from './studio/RecompStep.svelte';
   import VerifyStep from './studio/VerifyStep.svelte';
   import { pickFolder, pickSave } from './studio/pick';
   import './studio/studio.css';
@@ -28,6 +29,7 @@
    * and a confirmation before going live and before the first signed export of a session.
    */
   const TITLES: Record<StudioSubView, string> = {
+    recomp: 'Recomp',
     init: 'Kit Studio',
     profile: 'Profile',
     content: 'Content',
@@ -36,7 +38,7 @@
     export: 'Export and sign',
     verify: 'Verify',
   };
-  const ORDER: StudioSubView[] = ['init', 'profile', 'content', 'display', 'lab', 'export', 'verify'];
+  const ORDER: StudioSubView[] = ['recomp', 'init', 'profile', 'content', 'display', 'lab', 'export', 'verify'];
 
   const project = $derived(studio.activeProject);
   const step = $derived(studio.subView);
@@ -55,6 +57,12 @@
     const p = studio.problems[s];
     if (p) return p.severity === 'warn' ? 'warn' : 'bad';
     switch (s) {
+      case 'recomp':
+        return studio.recompDiagnoseReport
+          ? (studio.recompDiagnoseReport.ok ? 'ok' : 'bad')
+          : studio.recompDoctorReport?.readyForIngest
+            ? 'ok'
+            : 'off';
       case 'profile':
         return studio.patchesReport
           ? !studio.patchesReport.valid
@@ -151,6 +159,8 @@
   onMount(() => {
     void studio.loadTargets();
     return commands.add(
+      { id: 'kit.recomp.doctor', label: 'Kit Studio: Check recomp toolchain', when: () => here() && step === 'recomp', run: () => void studio.runRecompDoctor() },
+      { id: 'kit.recomp.probe', label: 'Kit Studio: Probe Switch .nsp/.xci files', when: () => here() && step === 'recomp', run: () => void studio.probeSwitchFiles() },
       { id: 'kit.open', label: 'Kit Studio: Open project', keys: 'Ctrl O', when: () => here() && step === 'init', run: () => void openProject() },
       { id: 'kit.create', label: 'Kit Studio: Create kit project', keys: 'Ctrl Enter', when: () => here() && step === 'init', run: () => void studio.initProject() },
       { id: 'kit.profile.check', label: 'Kit Studio: Check patches against dump', when: () => here() && step === 'profile', run: () => void studio.checkPatches() },
@@ -167,7 +177,12 @@
 
 <div class="studio">
   <PageHeader title={TITLES[step]} sub={projectLine} mono>
-    {#if step === 'init'}
+    {#if step === 'recomp'}
+      <Button disabled={studio.recompBusy} onclick={() => void studio.probeSwitchFiles()}>Probe</Button>
+      <Button variant="pri" disabled={studio.recompBusy} onclick={() => void studio.runRecompIngest()}>
+        {live ? 'Ingest (.nup)' : 'Plan ingest'}
+      </Button>
+    {:else if step === 'init'}
       <Button keys="Ctrl O" disabled={studio.openProjectBusy} onclick={openProject}>Open project</Button>
       <Button variant="pri" keys="Ctrl Enter" disabled={studio.initBusy || !studio.dumpReport} onclick={() => void studio.initProject()}>
         {studio.initBusy ? 'Creating' : 'Create kit project'}
@@ -217,7 +232,8 @@
     <div class="probwrap"><ProblemBox {problem} onaction={(id) => void act(id)} ondismiss={() => studio.clearProblem(step)} /></div>
   {/if}
 
-  {#if step === 'init'}<InitStep />
+  {#if step === 'recomp'}<RecompStep />
+  {:else if step === 'init'}<InitStep />
   {:else if step === 'profile'}<ProfileStep />
   {:else if step === 'content'}<ContentStep />
   {:else if step === 'display'}<DisplayStep />

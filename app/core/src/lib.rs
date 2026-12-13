@@ -26,6 +26,7 @@ pub mod port;
 pub mod problem;
 pub mod profile_edit;
 pub mod project;
+pub mod recomp;
 pub mod release;
 pub mod targets;
 pub mod text;

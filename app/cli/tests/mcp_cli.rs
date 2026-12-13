@@ -492,7 +492,14 @@ fn mcp_stdio_roundtrip_and_guardrails() {
             "display.plan",
             "content.list",
             "content.preview",
-            "profile.check_patches"
+            "profile.check_patches",
+            "recomp.doctor",
+            "recomp.probe",
+            "recomp.ingest",
+            "recomp.survey",
+            "recomp.pack",
+            "recomp.diagnose",
+            "recomp.next"
         ]
     );
     for name in &names {
