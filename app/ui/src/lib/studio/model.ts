@@ -675,11 +675,11 @@ export function formatVerifyMarkdown(report: UniversalVerifyReport): string {
   const statusWord = report.ok ? 'Passed' : 'Failed';
 
   const lines: string[] = [
-    `### Verification: ${title}${version} (\`.${esc(report.artifactKind)}\`) — ${statusWord}`,
+    `### Verification: ${title}${version} (\`.${esc(report.artifactKind)}\`): ${statusWord}`,
     '',
     '| Field | Value |',
     '| --- | --- |',
-    `| Identity | \`${esc(report.identity.id ?? 'unknown')}\` · Title ID \`${esc(report.identity.titleId ?? 'none')}\` · Target \`${esc(report.targetId)}\` |`,
+    `| Identity | \`${esc(report.identity.id ?? 'unknown')}\`, Title ID \`${esc(report.identity.titleId ?? 'none')}\`, Target \`${esc(report.targetId)}\` |`,
     `| Trust Tier | ${esc(tb.label)} (\`${esc(report.trustTier)}\`) |`,
   ];
 
@@ -709,7 +709,7 @@ export function formatVerifyMarkdown(report: UniversalVerifyReport): string {
       if (cert?.dateValid === false) certParts.push('expired/not yet valid');
       sigParts.push(`cert (${certParts.join(', ')})`);
     }
-    lines.push(`| Signature / Cert | ${esc(sigParts.join(' · '))} |`);
+    lines.push(`| Signature / Cert | ${esc(sigParts.join('; '))} |`);
   }
 
   if (det.abi || det.runtime) {
@@ -734,7 +734,7 @@ export function formatVerifyMarkdown(report: UniversalVerifyReport): string {
         abiParts.push(`legacy env: ${det.runtime.legacyEnvCount}`);
       }
     }
-    lines.push(`| ABI / Runtime | ${esc(abiParts.join(' · '))} |`);
+    lines.push(`| ABI / Runtime | ${esc(abiParts.join(', '))} |`);
   }
 
   if (det.buildResolution || det.dumpMatch) {
@@ -757,7 +757,7 @@ export function formatVerifyMarkdown(report: UniversalVerifyReport): string {
       }
     }
     if (buildParts.length > 0) {
-      lines.push(`| Build Resolution | ${esc(buildParts.join(' · '))} |`);
+      lines.push(`| Build Resolution | ${esc(buildParts.join(', '))} |`);
     }
   }
 
@@ -782,7 +782,7 @@ export function formatVerifyMarkdown(report: UniversalVerifyReport): string {
     if (det.compat.ramPeakMb !== null && det.compat.ramPeakMb !== undefined) {
       compatParts.push(`RAM ${det.compat.ramPeakMb}MB${det.compat.ramDriftMbPerMin != null ? ` (drift ${det.compat.ramDriftMbPerMin}MB/min)` : ''}`);
     }
-    lines.push(`| Compat / Thermals | ${esc(compatParts.join(' · '))} |`);
+    lines.push(`| Compat / Thermals | ${esc(compatParts.join(', '))} |`);
   }
 
   if (det.modules.length > 0) {

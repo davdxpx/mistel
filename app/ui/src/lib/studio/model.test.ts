@@ -339,7 +339,7 @@ describe('studio model helpers', () => {
     expect(det.signature?.certificate?.scopeTitleIds).toEqual(['0100000000ABC000']);
 
     const md = formatVerifyMarkdown(verify);
-    expect(md).toContain('### Verification: Example Kit v1.2.0 (`.pnk`) — Passed');
+    expect(md).toContain('### Verification: Example Kit v1.2.0 (`.pnk`): Passed');
     expect(md).toContain('| Trust Tier | Official (`official`) |');
     expect(md).toContain('Official Catalog');
     expect(md).toContain('root: `rootkey01`');
