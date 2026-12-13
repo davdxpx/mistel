@@ -31,12 +31,14 @@ import type {
   ProjectInitReport,
   RecipeLayer,
   RecipeSaveReport,
+  RecompBuildImporterReport,
   RecompDiagnoseReport,
   RecompDoctorReport,
   RecompEnvConfig,
   RecompGuideReport,
   RecompIngestReport,
   RecompPackReport,
+  RecompPortUpdateReport,
   RecompProbeReport,
   RecompSurveyReport,
   RuntimeConfigDoc,
@@ -252,9 +254,14 @@ export class StudioStore {
   recompBusy = $state(false);
   recompError = $state<string | null>(null);
   recompProbeReport = $state<RecompProbeReport | null>(null);
+  recompBuildImporterReport = $state<RecompBuildImporterReport | null>(null);
   recompIngestReport = $state<RecompIngestReport | null>(null);
   recompSurveyReport = $state<RecompSurveyReport | null>(null);
   recompPackReport = $state<RecompPackReport | null>(null);
+  recompOldExefsDir = $state('');
+  recompNewExefsDir = $state('');
+  recompPortVersion = $state('');
+  recompPortReport = $state<RecompPortUpdateReport | null>(null);
   recompDiagnoseReport = $state<RecompDiagnoseReport | null>(null);
   recompGuide = $state<RecompGuideReport | null>(null);
 
@@ -990,6 +997,34 @@ export class StudioStore {
     }
   }
 
+  async buildRecompImporter(
+    dryRun = this.rehearseMode,
+    buildDir: string | null = null,
+  ): Promise<RecompBuildImporterReport | null> {
+    const seq = ++this.#recompSeq;
+    this.recompBusy = true;
+    this.recompError = null;
+    try {
+      const rep = await this.#api.recompBuildImporter({ buildDir, dryRun });
+      if (seq !== this.#recompSeq) return null;
+      this.recompBuildImporterReport = rep;
+      this.clearProblem('recomp');
+      if (!rep.dryRun && rep.ok) {
+        await this.runRecompDoctor();
+        await this.refreshRecompGuide();
+      }
+      toasts.show(rep.dryRun ? 'Importer build planned (rehearse)' : 'Built nximport_cli binary', 'ok');
+      return rep;
+    } catch (e) {
+      if (seq !== this.#recompSeq) return null;
+      this.recompError = studioError(e);
+      this.#noteProblem(e, 'recomp');
+      return null;
+    } finally {
+      if (seq === this.#recompSeq) this.recompBusy = false;
+    }
+  }
+
   async refreshRecompGuide(): Promise<RecompGuideReport | null> {
     try {
       const rep = await this.#api.recompNext(
@@ -1144,6 +1179,45 @@ export class StudioStore {
       return rep;
     } catch (e) {
       if (seq !== this.#recompSeq) return null;
+      this.recompError = studioError(e);
+      this.#noteProblem(e, 'recomp');
+      return null;
+    } finally {
+      if (seq === this.#recompSeq) this.recompBusy = false;
+    }
+  }
+
+  async runRecompPortUpdate(dryRun = this.rehearseMode): Promise<RecompPortUpdateReport | null> {
+    const oldExefsDir = this.recompOldExefsDir.trim();
+    const newExefsDir = this.recompNewExefsDir.trim();
+    const projectDir = (this.activeProject?.projectDir ?? this.projectDir).trim();
+    if (!oldExefsDir || !newExefsDir) {
+      this.recompError = 'Choose both the old ExeFS folder and the new ExeFS folder.';
+      return null;
+    }
+    if (!projectDir) {
+      this.recompError = 'Open or create a kit project before porting an update.';
+      return null;
+    }
+    const seq = ++this.#recompSeq;
+    this.recompBusy = true;
+    this.recompError = null;
+    try {
+      const rep = await this.#api.recompPortUpdate({
+        oldExefsDir,
+        newExefsDir,
+        projectDir,
+        versionLabel: optText(this.recompPortVersion),
+        dryRun,
+      });
+      if (seq !== this.#recompSeq) return null;
+      this.recompPortReport = rep;
+      this.clearProblem('recomp');
+      toasts.show(rep.dryRun ? 'Update port planned (rehearse)' : 'Update port analysis finished', 'ok');
+      return rep;
+    } catch (e) {
+      if (seq !== this.#recompSeq) return null;
+      this.recompPortReport = null;
       this.recompError = studioError(e);
       this.#noteProblem(e, 'recomp');
       return null;

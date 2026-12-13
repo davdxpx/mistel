@@ -10,13 +10,16 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mncf::write::{key as toml_key, string as toml_string};
+use pnk::patches::{parse_patches, PatchSite};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::dump::{inspect_dump, DumpReport};
 use crate::error::{io_error, read, write_atomic, Error, Result};
+use crate::profile_edit::{load_and_check_patches, PatchesCheckReport};
 use crate::project::load_project;
 
 const ENV_FILE: &str = "recomp-env.toml";
@@ -203,7 +206,73 @@ pub struct RecompSurveyReport {
     pub insn_counts: BTreeMap<String, u64>,
     pub syms_summary: Vec<String>,
     pub loader_summary: Vec<String>,
+    #[serde(default)]
+    pub profile_guess_lines: Vec<String>,
     pub checklist: Vec<SurveyChecklistItem>,
+    pub planned_commands: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Options for [`recomp_build_importer`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecompBuildImporterOptions {
+    #[serde(default)]
+    pub build_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of planning or building `nximport_cli` from `<peanuts_repo>/dm/peanuts/import`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecompBuildImporterReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub generator: Option<String>,
+    pub build_dir: String,
+    pub binary_path: Option<String>,
+    pub planned_commands: Vec<String>,
+    pub notes: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Options for [`recomp_port_update`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecompPortUpdateOptions {
+    pub old_exefs_dir: PathBuf,
+    pub new_exefs_dir: PathBuf,
+    pub project_dir: PathBuf,
+    #[serde(default)]
+    pub version_label: Option<String>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// One fixed-offset patch site mapped from an old ExeFS `main` NSO to a new ExeFS `main` NSO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortedOffsetItem {
+    pub id: String,
+    pub kind: String,
+    pub old_offset: u64,
+    pub new_offset: Option<u64>,
+    pub method: String,
+    pub detail: String,
+}
+
+/// Result of porting `profile/patches.toml` across two Switch game ExeFS builds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecompPortUpdateReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub old_build_id_16: Option<String>,
+    pub new_build_id_16: Option<String>,
+    pub ported_items: Vec<PortedOffsetItem>,
+    pub patches_after: PatchesCheckReport,
+    pub build_toml_snippet: String,
     pub planned_commands: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -1003,12 +1072,40 @@ pub fn recomp_survey(
     ];
     let args_loader = vec![loader_py.display().to_string(), main_nso.display().to_string()];
 
-    let planned_commands =
+    let mut planned_commands =
         vec![format_cmd(&python, &args_insn), format_cmd(&python, &args_syms), format_cmd(&python, &args_loader)];
+
+    let romfs_dir = work_dir.join("romfs");
+    let romfs_manifest = work_dir.join("romfs_manifest.tsv");
+    let has_romfs_dir = romfs_dir.is_dir();
+    let has_manifest = romfs_manifest.is_file();
+    let guess_py = repo.join("dm/games/profile_guess.py");
+    let split_py = repo.join("dm/gfx/tools/shader_split.py");
+    let mut args_guess: Option<Vec<String>> = None;
+    if has_romfs_dir || has_manifest {
+        let romfs_arg = if has_manifest { &romfs_manifest } else { &romfs_dir };
+        let g_args =
+            vec![guess_py.display().to_string(), exefs_dir.display().to_string(), romfs_arg.display().to_string()];
+        planned_commands.push(format_cmd(&python, &g_args));
+        args_guess = Some(g_args);
+        if has_romfs_dir {
+            let s_args = vec![
+                split_py.display().to_string(),
+                romfs_dir.display().to_string(),
+                main_nso.display().to_string(),
+                work_dir.join("shaders_pkg").display().to_string(),
+                work_dir.join("shader_map.tsv").display().to_string(),
+                work_dir.join("shader_facts.tsv").display().to_string(),
+                work_dir.join("shader_pairs.tsv").display().to_string(),
+            ];
+            planned_commands.push(format_cmd(&python, &s_args));
+        }
+    }
 
     let mut insn_counts = BTreeMap::new();
     let mut syms_summary = Vec::new();
     let mut loader_summary = Vec::new();
+    let mut profile_guess_lines = Vec::new();
     let mut warnings = Vec::new();
     let mut checklist = Vec::new();
 
@@ -1042,6 +1139,31 @@ pub fn recomp_survey(
         }
         loader_summary =
             r_loader.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).take(25).map(str::to_string).collect();
+
+        if let Some(ref g_args) = args_guess {
+            if guess_py.is_file() {
+                let r_guess = runner.run(&python, g_args, Some(&repo), &[])?;
+                if r_guess.status != 0 {
+                    warnings.push(format!("profile_guess.py exited {}: {}", r_guess.status, r_guess.stderr.trim()));
+                }
+                profile_guess_lines = r_guess
+                    .stdout
+                    .lines()
+                    .map(str::trim_end)
+                    .filter(|l| !l.trim().is_empty())
+                    .map(str::to_string)
+                    .collect();
+                checklist.push(SurveyChecklistItem {
+                    area: "Profile guess".into(),
+                    status: if profile_guess_lines.is_empty() { "check".into() } else { "ready".into() },
+                    summary: format!("{} line(s) from profile_guess.py.", profile_guess_lines.len()),
+                    next_hint: "Review guessed modules and memory layout; run shader_split.py to build shader maps."
+                        .into(),
+                });
+            } else {
+                warnings.push(format!("Skipped profile_guess.py: missing at {}", guess_py.display()));
+            }
+        }
 
         checklist.push(SurveyChecklistItem {
             area: "Rewriter sites".into(),
@@ -1078,6 +1200,7 @@ pub fn recomp_survey(
         insn_counts,
         syms_summary,
         loader_summary,
+        profile_guess_lines,
         checklist,
         planned_commands,
         warnings,
@@ -1091,6 +1214,594 @@ pub fn recomp_survey(
     }
 
     Ok(report)
+}
+
+fn find_cmake_bin() -> Option<PathBuf> {
+    if let Some(p) = find_in_path(if cfg!(windows) { &["cmake.exe"] } else { &["cmake"] }) {
+        return Some(p);
+    }
+    if cfg!(windows) {
+        if let Ok(root) = std::env::var("MSYS2_ROOT") {
+            let p = PathBuf::from(root.trim()).join("ucrt64").join("bin").join("cmake.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        for candidate in [
+            "C:\\msys64\\ucrt64\\bin\\cmake.exe",
+            "D:\\msys64\\ucrt64\\bin\\cmake.exe",
+            "C:\\Program Files\\CMake\\bin\\cmake.exe",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn find_gcc_bin() -> Option<PathBuf> {
+    if cfg!(windows) {
+        if let Ok(prefix) = std::env::var("MINGW_PREFIX") {
+            let p = PathBuf::from(prefix.trim()).join("bin").join("gcc.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        if let Ok(root) = std::env::var("MSYS2_ROOT") {
+            let p = PathBuf::from(root.trim()).join("ucrt64").join("bin").join("gcc.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        for candidate in ["C:\\msys64\\ucrt64\\bin\\gcc.exe", "D:\\msys64\\ucrt64\\bin\\gcc.exe"] {
+            let p = PathBuf::from(candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        find_in_path(&["gcc.exe"])
+    } else {
+        find_in_path(&["gcc", "cc", "clang"])
+    }
+}
+
+fn cmake_path_arg(path: &Path) -> String {
+    if cfg!(windows) {
+        path.display().to_string().replace('\\', "/")
+    } else {
+        path.display().to_string()
+    }
+}
+
+fn merged_path_env(extra_dirs: &[&Path]) -> Option<String> {
+    let mut dirs: Vec<PathBuf> = extra_dirs.iter().map(|p| p.to_path_buf()).collect();
+    if let Some(existing) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(dirs).ok().map(|s| s.to_string_lossy().into_owned())
+}
+
+fn build_importer_with_tools(
+    cfg: &RecompEnvConfig,
+    opts: &RecompBuildImporterOptions,
+    runner: &dyn RecompRunner,
+    cmake: Option<PathBuf>,
+    gcc: Option<PathBuf>,
+) -> Result<RecompBuildImporterReport> {
+    let repo = resolve_repo(cfg)
+        .ok_or_else(|| Error::Value("Set peanuts_repo to build nximport_cli from dm/peanuts/import.".into()))?;
+    let src_dir = repo.join("dm").join("peanuts").join("import");
+    if !src_dir.join("CMakeLists.txt").is_file() {
+        return Err(Error::Value(format!("Missing importer CMakeLists.txt at {}", src_dir.display())));
+    }
+
+    let build_dir = opts.build_dir.clone().unwrap_or_else(|| repo.join("peanuts").join(".build").join("nximport"));
+    let generator = if cfg!(windows) { Some("MinGW Makefiles".to_string()) } else { None };
+    let mut warnings = Vec::new();
+    let mut notes = Vec::new();
+
+    if !opts.dry_run {
+        if cmake.is_none() {
+            return Err(Error::Value(
+                "cmake was not found on PATH or standard install folders; install CMake 3.22+ to build nximport_cli."
+                    .into(),
+            ));
+        }
+        if gcc.is_none() {
+            return Err(Error::Value(if cfg!(windows) {
+                "MinGW-w64 gcc was not found in MSYS2 UCRT64 or PATH; MSVC is not supported by dm/peanuts/import/CMakeLists.txt."
+                    .into()
+            } else {
+                "No C compiler (gcc/cc/clang) was found on PATH to build nximport_cli.".into()
+            }));
+        }
+    } else {
+        if cmake.is_none() {
+            warnings.push("cmake not found; install CMake 3.22+ before running live build.".into());
+        }
+        if gcc.is_none() {
+            warnings.push(if cfg!(windows) {
+                "MinGW-w64 gcc not found in MSYS2 UCRT64 or PATH; MSVC is not supported.".into()
+            } else {
+                "No C compiler (gcc/cc/clang) found on PATH.".into()
+            });
+        }
+    }
+
+    let cmake_prog = cmake.unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "cmake.exe" } else { "cmake" }));
+    let mut cfg_args = Vec::new();
+    if let Some(ref gen) = generator {
+        cfg_args.push("-G".into());
+        cfg_args.push(gen.clone());
+    }
+    if let Some(ref g) = gcc {
+        cfg_args.push(format!("-DCMAKE_C_COMPILER={}", cmake_path_arg(g)));
+        if cfg!(windows) {
+            if let Some(make_bin) = g.parent().map(|d| d.join("mingw32-make.exe")).filter(|m| m.is_file()) {
+                cfg_args.push(format!("-DCMAKE_MAKE_PROGRAM={}", cmake_path_arg(&make_bin)));
+            }
+        }
+    }
+    cfg_args.push("-DCMAKE_BUILD_TYPE=Release".into());
+    cfg_args.push("-S".into());
+    cfg_args.push(src_dir.display().to_string());
+    cfg_args.push("-B".into());
+    cfg_args.push(build_dir.display().to_string());
+
+    let build_args = vec![
+        "--build".into(),
+        build_dir.display().to_string(),
+        "--target".into(),
+        "nximport_cli".into(),
+        "--parallel".into(),
+    ];
+
+    let planned_commands = vec![format_cmd(&cmake_prog, &cfg_args), format_cmd(&cmake_prog, &build_args)];
+    let exe_name = if cfg!(windows) { "nximport_cli.exe" } else { "nximport_cli" };
+    let find_built =
+        || [build_dir.join(exe_name), build_dir.join("Release").join(exe_name)].into_iter().find(|p| p.is_file());
+
+    if opts.dry_run {
+        notes.push("Dry run: planned CMake configure and build for nximport_cli.".into());
+        return Ok(RecompBuildImporterReport {
+            ok: true,
+            dry_run: true,
+            generator,
+            build_dir: build_dir.display().to_string(),
+            binary_path: find_built().map(|p| p.display().to_string()),
+            planned_commands,
+            notes,
+            warnings,
+        });
+    }
+
+    std::fs::create_dir_all(&build_dir).map_err(|e| io_error(&build_dir, &e))?;
+    let mut extra_dirs = Vec::new();
+    if let Some(p) = gcc.as_ref().and_then(|g| g.parent()) {
+        extra_dirs.push(p);
+    }
+    if let Some(p) = cmake_prog.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !extra_dirs.contains(&p) {
+            extra_dirs.push(p);
+        }
+    }
+    let path_override = merged_path_env(&extra_dirs);
+    let env_vec: Vec<(&str, &str)> = path_override.as_deref().map(|p| vec![("PATH", p)]).unwrap_or_default();
+
+    let cfg_res = runner.run(&cmake_prog, &cfg_args, Some(&repo), &env_vec)?;
+    if cfg_res.status != 0 {
+        return Err(Error::Value(format!(
+            "CMake configure failed (exit {}): {}",
+            cfg_res.status,
+            cfg_res.stderr.trim()
+        )));
+    }
+    if !cfg_res.stderr.trim().is_empty() {
+        for line in cfg_res.stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            warnings.push(line.to_string());
+        }
+    }
+
+    let bld_res = runner.run(&cmake_prog, &build_args, Some(&repo), &env_vec)?;
+    if bld_res.status != 0 {
+        return Err(Error::Value(format!("CMake build failed (exit {}): {}", bld_res.status, bld_res.stderr.trim())));
+    }
+
+    let binary_path = find_built().map(|p| p.display().to_string());
+    if let Some(ref bin) = binary_path {
+        notes.push(format!("Built nximport_cli at {bin}"));
+    } else {
+        warnings.push(format!("CMake build finished but {exe_name} was not found in {}", build_dir.display()));
+    }
+
+    Ok(RecompBuildImporterReport {
+        ok: true,
+        dry_run: false,
+        generator,
+        build_dir: build_dir.display().to_string(),
+        binary_path,
+        planned_commands,
+        notes,
+        warnings,
+    })
+}
+
+/// Plans or runs a CMake build of `<peanuts_repo>/dm/peanuts/import` into `build_dir`
+/// (default `<peanuts_repo>/peanuts/.build/nximport`).
+pub fn recomp_build_importer(
+    cfg: &RecompEnvConfig,
+    opts: &RecompBuildImporterOptions,
+    runner: &dyn RecompRunner,
+) -> Result<RecompBuildImporterReport> {
+    build_importer_with_tools(cfg, opts, runner, find_cmake_bin(), find_gcc_bin())
+}
+
+struct TempDirGuard(PathBuf, Option<PathBuf>);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+        if let Some(ref parent) = self.1 {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
+fn resolve_dump_parent_and_main(dir: &Path, label: &str) -> Result<(PathBuf, PathBuf)> {
+    let nested_exefs = dir.join("exefs");
+    if nested_exefs.join("main").is_file() {
+        return Ok((dir.to_path_buf(), nested_exefs.join("main")));
+    }
+    if dir.join("main").is_file() {
+        let parent = if dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("exefs")) {
+            dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(dir).to_path_buf()
+        } else {
+            dir.to_path_buf()
+        };
+        return Ok((parent, dir.join("main")));
+    }
+    Err(Error::Value(format!("Missing ExeFS main NSO under {label}: {}", dir.display())))
+}
+
+fn parse_hex_u64(s: &str) -> Option<u64> {
+    let clean = s.trim();
+    let hex = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X"))?;
+    if hex.is_empty() {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok()
+}
+
+#[derive(Debug, Clone)]
+struct ParsedFnmapLine {
+    new_offset: Option<u64>,
+    method: String,
+    detail: String,
+    flagged_red: bool,
+}
+
+fn parse_nso_fnmap_stdout(stdout: &str) -> BTreeMap<u64, ParsedFnmapLine> {
+    let mut map = BTreeMap::new();
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (flagged_red, body) = match line.strip_prefix("[RED]") {
+            Some(rest) => (true, rest.trim()),
+            None => (false, line),
+        };
+        let arrow = match (body.find('\u{2192}'), body.find("->")) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    Some((a, '\u{2192}'.len_utf8()))
+                } else {
+                    Some((b, 2))
+                }
+            }
+            (Some(a), None) => Some((a, '\u{2192}'.len_utf8())),
+            (None, Some(b)) => Some((b, 2)),
+            (None, None) => None,
+        };
+        if let Some((idx, arrow_len)) = arrow {
+            let lhs = body[..idx].trim();
+            if let Some(old_off) = parse_hex_u64(lhs) {
+                let rhs = body[idx + arrow_len..].trim();
+                let mut parts = rhs.splitn(2, char::is_whitespace);
+                let new_tok = parts.next().unwrap_or("");
+                let rest = parts.next().unwrap_or("").trim();
+                if let Some(new_off) = parse_hex_u64(new_tok) {
+                    let method = classify_fnmap_method(rest, flagged_red);
+                    map.insert(
+                        old_off,
+                        ParsedFnmapLine { new_offset: Some(new_off), method, detail: body.to_string(), flagged_red },
+                    );
+                    continue;
+                }
+            }
+        }
+        if let Some((lhs, rhs)) = body.split_once(':') {
+            if let Some(old_off) = parse_hex_u64(lhs.trim()) {
+                map.insert(
+                    old_off,
+                    ParsedFnmapLine {
+                        new_offset: None,
+                        method: "unmatched".into(),
+                        detail: rhs.trim().to_string(),
+                        flagged_red: true,
+                    },
+                );
+            }
+        }
+    }
+    map
+}
+
+fn classify_fnmap_method(rest: &str, flagged_red: bool) -> String {
+    let lower = rest.to_ascii_lowercase();
+    if lower.starts_with("code") {
+        let after = lower.strip_prefix("code").unwrap_or("").trim();
+        if after.starts_with("exact") {
+            return if flagged_red { "exact_changed".into() } else { "exact".into() };
+        }
+        if after.starts_with("near") {
+            return if flagged_red { "near_changed".into() } else { "near".into() };
+        }
+        return if flagged_red { "code_changed".into() } else { "code".into() };
+    }
+    if lower.starts_with("data") {
+        return if flagged_red { "data_disagree".into() } else { "data".into() };
+    }
+    if flagged_red {
+        "changed".into()
+    } else {
+        "mapped".into()
+    }
+}
+
+/// Ports `profile/patches.toml` offset sites across two ExeFS builds using `nso.py` and `nso_fnmap.py`,
+/// verifies all patch rules against the new build, and generates a `[builds."<ver>"]` TOML snippet.
+pub fn recomp_port_update(
+    cfg: &RecompEnvConfig,
+    opts: &RecompPortUpdateOptions,
+    runner: &dyn RecompRunner,
+) -> Result<RecompPortUpdateReport> {
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    let _project = load_project(&opts.project_dir)?;
+    let (_old_parent, old_main) = resolve_dump_parent_and_main(&opts.old_exefs_dir, "old_exefs_dir")?;
+    let (new_parent, new_main) = resolve_dump_parent_and_main(&opts.new_exefs_dir, "new_exefs_dir")?;
+
+    let old_dump = inspect_dump(&opts.old_exefs_dir)?;
+    let new_dump = inspect_dump(&opts.new_exefs_dir)?;
+    let old_build_id_16 = old_dump.main_build_id_16.clone();
+    let new_build_id_16 = new_dump.main_build_id_16.clone();
+
+    let mut warnings = Vec::new();
+    if old_build_id_16.is_none() {
+        warnings.push("Could not read NSO0 Build ID from old ExeFS main.".into());
+    }
+    if new_build_id_16.is_none() {
+        warnings.push("Could not read NSO0 Build ID from new ExeFS main.".into());
+    }
+
+    let ver = opts.version_label.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("next");
+    let main_id = new_build_id_16.as_deref().unwrap_or("<NEW_BUILD_ID_16>");
+    let build_toml_snippet = format!(
+        "[builds.{}]\nmain = {}\nstatus = \"untested\"\nshaders = \"base\"\n",
+        toml_string(ver),
+        toml_string(main_id),
+    );
+
+    let patches_path = opts.project_dir.join("profile").join("patches.toml");
+    struct OffsetSite {
+        id: String,
+        kind: String,
+        module: String,
+        offset: u64,
+    }
+    let mut offset_sites = Vec::new();
+    if patches_path.is_file() {
+        let bytes = read(&patches_path)?;
+        match parse_patches(&bytes) {
+            Ok(parsed) => {
+                for (idx, op) in parsed.ops.iter().enumerate() {
+                    if let Some(PatchSite::Offset(off)) = op.site {
+                        let id = op.id.clone().unwrap_or_else(|| format!("op#{idx}"));
+                        offset_sites.push(OffsetSite { id, kind: "op".into(), module: op.module.clone(), offset: off });
+                    }
+                }
+                for (idx, cut) in parsed.raw_cuts.iter().enumerate() {
+                    if let PatchSite::Offset(off) = cut.site {
+                        let id = cut.id.clone().unwrap_or_else(|| format!("raw_cut#{idx}"));
+                        offset_sites.push(OffsetSite {
+                            id,
+                            kind: "raw_cut".into(),
+                            module: cut.module.clone(),
+                            offset: off,
+                        });
+                    }
+                }
+            }
+            Err(e) => {
+                warnings.push(format!("Could not parse profile/patches.toml ({e}); skipping offset porting."));
+            }
+        }
+    }
+
+    let mut main_offsets = Vec::new();
+    for entry in &offset_sites {
+        if entry.module == "main" {
+            if !main_offsets.contains(&entry.offset) {
+                main_offsets.push(entry.offset);
+            }
+        } else {
+            warnings.push(format!(
+                "Patch {} targets module {}; nso_fnmap.py maps main offsets only.",
+                entry.id, entry.module
+            ));
+        }
+    }
+
+    let mut planned_commands = Vec::new();
+    let mut ported_items = Vec::new();
+
+    if !main_offsets.is_empty() {
+        let repo = resolve_repo(cfg)
+            .ok_or_else(|| Error::Value("Set peanuts_repo to run dm/tools/nso.py and nso_fnmap.py.".into()))?;
+        let python = resolve_python(cfg)
+            .ok_or_else(|| Error::Value("Python interpreter not found; configure python in Recomp Env.".into()))?;
+        let nso_py = repo.join("dm/tools/nso.py");
+        let fnmap_py = repo.join("dm/tools/nso_fnmap.py");
+        for tool in [&nso_py, &fnmap_py] {
+            if !tool.is_file() {
+                return Err(Error::Value(format!("Missing porting tool: {}", tool.display())));
+            }
+        }
+
+        let tmp_base = opts.project_dir.parent().unwrap_or(&opts.project_dir).join(".recomp-port-tmp");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_run = tmp_base.join(format!("run-{}-{seq}", std::process::id()));
+        let old_bin = tmp_run.join("old.main.orig.bin");
+        let new_bin = tmp_run.join("new.main.orig.bin");
+
+        let args_nso_old =
+            vec![nso_py.display().to_string(), old_main.display().to_string(), old_bin.display().to_string()];
+        let args_nso_new =
+            vec![nso_py.display().to_string(), new_main.display().to_string(), new_bin.display().to_string()];
+        let mut args_fnmap =
+            vec![fnmap_py.display().to_string(), old_bin.display().to_string(), new_bin.display().to_string()];
+        for off in &main_offsets {
+            args_fnmap.push(format!("0x{off:x}"));
+        }
+
+        planned_commands.push(format_cmd(&python, &args_nso_old));
+        planned_commands.push(format_cmd(&python, &args_nso_new));
+        planned_commands.push(format_cmd(&python, &args_fnmap));
+
+        if opts.dry_run {
+            for entry in offset_sites {
+                if entry.module != "main" {
+                    ported_items.push(PortedOffsetItem {
+                        id: entry.id,
+                        kind: entry.kind,
+                        old_offset: entry.offset,
+                        new_offset: None,
+                        method: "skipped_module".into(),
+                        detail: format!("Module {} is not main.", entry.module),
+                    });
+                } else {
+                    ported_items.push(PortedOffsetItem {
+                        id: entry.id,
+                        kind: entry.kind,
+                        old_offset: entry.offset,
+                        new_offset: None,
+                        method: "planned".into(),
+                        detail: format!("Planned nso_fnmap mapping for 0x{:X}.", entry.offset),
+                    });
+                }
+            }
+        } else {
+            std::fs::create_dir_all(&tmp_run).map_err(|e| io_error(&tmp_run, &e))?;
+            let _guard = TempDirGuard(tmp_run.clone(), Some(tmp_base));
+
+            let r_old = runner.run(&python, &args_nso_old, Some(&repo), &[])?;
+            if r_old.status != 0 {
+                return Err(Error::Value(format!(
+                    "nso.py failed on old main (exit {}): {}",
+                    r_old.status,
+                    r_old.stderr.trim()
+                )));
+            }
+            let r_new = runner.run(&python, &args_nso_new, Some(&repo), &[])?;
+            if r_new.status != 0 {
+                return Err(Error::Value(format!(
+                    "nso.py failed on new main (exit {}): {}",
+                    r_new.status,
+                    r_new.stderr.trim()
+                )));
+            }
+            let r_map = runner.run(&python, &args_fnmap, Some(&repo), &[])?;
+            if r_map.status != 0 {
+                return Err(Error::Value(format!(
+                    "nso_fnmap.py failed (exit {}): {}",
+                    r_map.status,
+                    r_map.stderr.trim()
+                )));
+            }
+            if !r_map.stderr.trim().is_empty() {
+                for line in r_map.stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    warnings.push(line.to_string());
+                }
+            }
+
+            let parsed = parse_nso_fnmap_stdout(&r_map.stdout);
+            for entry in offset_sites {
+                if entry.module != "main" {
+                    ported_items.push(PortedOffsetItem {
+                        id: entry.id,
+                        kind: entry.kind,
+                        old_offset: entry.offset,
+                        new_offset: None,
+                        method: "skipped_module".into(),
+                        detail: format!("Module {} is not main.", entry.module),
+                    });
+                    continue;
+                }
+                if let Some(hit) = parsed.get(&entry.offset) {
+                    if hit.flagged_red || hit.new_offset.is_none() {
+                        warnings.push(format!(
+                            "Offset 0x{:X} ({}) flagged by nso_fnmap: {}",
+                            entry.offset, entry.id, hit.detail
+                        ));
+                    }
+                    ported_items.push(PortedOffsetItem {
+                        id: entry.id,
+                        kind: entry.kind,
+                        old_offset: entry.offset,
+                        new_offset: hit.new_offset,
+                        method: hit.method.clone(),
+                        detail: hit.detail.clone(),
+                    });
+                } else {
+                    warnings.push(format!(
+                        "No mapping line returned by nso_fnmap for 0x{:X} ({}).",
+                        entry.offset, entry.id
+                    ));
+                    ported_items.push(PortedOffsetItem {
+                        id: entry.id,
+                        kind: entry.kind,
+                        old_offset: entry.offset,
+                        new_offset: None,
+                        method: "unmatched".into(),
+                        detail: "No mapping line returned by nso_fnmap.py.".into(),
+                    });
+                }
+            }
+        }
+    }
+
+    let patches_after = load_and_check_patches(&opts.project_dir, Some(&new_parent))?;
+    if !opts.dry_run && patches_after.failed_count > 0 {
+        warnings.push(format!(
+            "{} patch rule(s) failed expect check against new build; update offsets in profile/patches.toml.",
+            patches_after.failed_count
+        ));
+    }
+
+    Ok(RecompPortUpdateReport {
+        ok: true,
+        dry_run: opts.dry_run,
+        old_build_id_16,
+        new_build_id_16,
+        ported_items,
+        patches_after,
+        build_toml_snippet,
+        planned_commands,
+        warnings,
+    })
 }
 
 /// Runs or plans `peanuts/scripts/peanuts_build.py` (.nsp/.xci/update/.nup -> Android pack).
@@ -1547,6 +2258,11 @@ mod tests {
             "dm/tools/nso_syms.py",
             "dm/tools/loader_census.py",
             "dm/tools/log_digest.py",
+            "dm/tools/nso.py",
+            "dm/tools/nso_fnmap.py",
+            "dm/games/profile_guess.py",
+            "dm/gfx/tools/shader_split.py",
+            "dm/peanuts/import/CMakeLists.txt",
             "dm/host/hle_svc.c",
             "peanuts/scripts/peanuts_build.py",
             "scripts/pack_android.py",
@@ -1714,6 +2430,285 @@ D:\\games\\Update_v1.0.4.nsp  (2 titles, 0.15s)
         assert!(!diag.ok);
         assert_eq!(diag.verdict_kind, "host_fatal");
         assert!(diag.recommended_actions.iter().any(|a| a.area == "dm/host"));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn synthetic_nso_with_build_and_code(build_id_16: &[u8; 16], code: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x100 + code.len()];
+        buf[0..4].copy_from_slice(b"NSO0");
+        buf[0x10..0x14].copy_from_slice(&0x100u32.to_le_bytes());
+        buf[0x18..0x1C].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        let end = 0x100 + code.len();
+        buf[0x20..0x24].copy_from_slice(&(end as u32).to_le_bytes());
+        buf[0x24..0x28].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        buf[0x30..0x34].copy_from_slice(&(end as u32).to_le_bytes());
+        buf[0x34..0x38].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        buf[0x40..0x50].copy_from_slice(build_id_16);
+        buf[0x100..].copy_from_slice(code);
+        buf
+    }
+
+    #[test]
+    fn build_importer_plans_dry_run_checks_missing_tools_and_builds_with_fake_runner() {
+        let root = temp_dir("importer");
+        let cfg = make_fake_toolchain(&root);
+        let repo = PathBuf::from(cfg.peanuts_repo.as_ref().unwrap());
+        let fake_cmake = root.join(if cfg!(windows) { "cmake.exe" } else { "cmake" });
+        let fake_gcc = root.join(if cfg!(windows) { "gcc.exe" } else { "gcc" });
+        std::fs::write(&fake_cmake, b"").unwrap();
+        std::fs::write(&fake_gcc, b"").unwrap();
+
+        let noop_runner = FakeRunner {
+            calls: RefCell::new(Vec::new()),
+            responder: Box::new(|_, _| CmdOutput { status: 0, stdout: String::new(), stderr: String::new() }),
+        };
+
+        // Dry-run works even with missing cmake/gcc and plans configure + build into default build_dir.
+        let dry = build_importer_with_tools(
+            &cfg,
+            &RecompBuildImporterOptions { build_dir: None, dry_run: true },
+            &noop_runner,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(dry.ok && dry.dry_run);
+        assert_eq!(dry.build_dir, repo.join("peanuts").join(".build").join("nximport").display().to_string());
+        assert_eq!(dry.planned_commands.len(), 2);
+        assert!(noop_runner.calls.borrow().is_empty());
+        if cfg!(windows) {
+            assert_eq!(dry.generator.as_deref(), Some("MinGW Makefiles"));
+            assert!(dry.planned_commands[0].contains("MinGW Makefiles"));
+        }
+
+        // Non-dry-run gives clear errors when cmake or gcc is missing (no MSVC fallback).
+        let no_cmake = build_importer_with_tools(
+            &cfg,
+            &RecompBuildImporterOptions { build_dir: None, dry_run: false },
+            &noop_runner,
+            None,
+            Some(fake_gcc.clone()),
+        )
+        .unwrap_err();
+        assert!(no_cmake.to_string().contains("cmake"));
+
+        let no_gcc = build_importer_with_tools(
+            &cfg,
+            &RecompBuildImporterOptions { build_dir: None, dry_run: false },
+            &noop_runner,
+            Some(fake_cmake.clone()),
+            None,
+        )
+        .unwrap_err();
+        assert!(no_gcc.to_string().to_ascii_lowercase().contains("gcc"));
+
+        // Live build with fake runner creates nximport_cli binary.
+        let custom_build = root.join("custom-build");
+        let build_runner = FakeRunner {
+            calls: RefCell::new(Vec::new()),
+            responder: Box::new(|_, args| {
+                if args.iter().any(|a| a == "--build") {
+                    let b_idx = args.iter().position(|a| a == "--build").unwrap() + 1;
+                    let exe = if cfg!(windows) { "nximport_cli.exe" } else { "nximport_cli" };
+                    std::fs::write(Path::new(&args[b_idx]).join(exe), b"MZ").unwrap();
+                }
+                CmdOutput { status: 0, stdout: "built\n".into(), stderr: String::new() }
+            }),
+        };
+        let built = build_importer_with_tools(
+            &cfg,
+            &RecompBuildImporterOptions { build_dir: Some(custom_build.clone()), dry_run: false },
+            &build_runner,
+            Some(fake_cmake),
+            Some(fake_gcc),
+        )
+        .unwrap();
+        assert!(built.ok && !built.dry_run);
+        assert_eq!(build_runner.calls.borrow().len(), 2);
+        assert!(built.binary_path.is_some());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn survey_includes_profile_guess_and_shader_split_when_romfs_present() {
+        let root = temp_dir("survey-romfs");
+        let cfg = make_fake_toolchain(&root);
+        let work = root.join("work");
+        std::fs::create_dir_all(work.join("exefs")).unwrap();
+        std::fs::create_dir_all(work.join("romfs")).unwrap();
+        let nso = synthetic_nso_with_build_and_code(&[0x22; 16], &[0u8; 0x40]);
+        std::fs::write(work.join("exefs").join("main"), &nso).unwrap();
+
+        let runner = FakeRunner {
+            calls: RefCell::new(Vec::new()),
+            responder: Box::new(|_, args| {
+                if args.iter().any(|a| a.contains("profile_guess.py")) {
+                    return CmdOutput {
+                        status: 0,
+                        stdout: "SDK 16, system resource 0 MB\nmodules\tmain sdk\t# guessed\n".into(),
+                        stderr: String::new(),
+                    };
+                }
+                CmdOutput { status: 0, stdout: "svc: 3\n".into(), stderr: String::new() }
+            }),
+        };
+
+        let rep = recomp_survey(
+            &cfg,
+            &RecompSurveyOptions { work_or_exefs_dir: work.clone(), reference_exefs_dir: None, dry_run: false },
+            &runner,
+        )
+        .unwrap();
+        assert!(rep.planned_commands.iter().any(|c| c.contains("profile_guess.py")));
+        assert!(rep.planned_commands.iter().any(|c| c.contains("shader_split.py")));
+        assert_eq!(rep.profile_guess_lines.len(), 2);
+        assert!(rep.profile_guess_lines[1].starts_with("modules\t"));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn port_update_maps_offsets_checks_patches_and_generates_build_snippet() {
+        let root = temp_dir("port-update");
+        let cfg = make_fake_toolchain(&root);
+
+        let old_dump = root.join("old_dump");
+        let new_dump = root.join("new_dump");
+        std::fs::create_dir_all(old_dump.join("exefs")).unwrap();
+        std::fs::create_dir_all(new_dump.join("exefs")).unwrap();
+
+        let mut old_code = vec![0u8; 0x80];
+        old_code[0x10..0x14].copy_from_slice(&[0x1F, 0x20, 0x03, 0xD5]);
+        old_code[0x20..0x24].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        let mut new_code = vec![0u8; 0x80];
+        new_code[0x10..0x14].copy_from_slice(&[0x00, 0x00, 0x00, 0x00]); // shifted away from 0x10
+        new_code[0x20..0x24].copy_from_slice(&[0x1F, 0x20, 0x03, 0xD5]); // moved to 0x20
+        new_code[0x40..0x44].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]); // pattern moved to 0x40
+
+        let old_bid = [0x11u8; 16];
+        let new_bid = [0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+        std::fs::write(old_dump.join("exefs").join("main"), synthetic_nso_with_build_and_code(&old_bid, &old_code))
+            .unwrap();
+        std::fs::write(new_dump.join("exefs").join("main"), synthetic_nso_with_build_and_code(&new_bid, &new_code))
+            .unwrap();
+
+        let proj = root.join("project");
+        std::fs::create_dir_all(proj.join("profile")).unwrap();
+        std::fs::write(
+            proj.join("mistel.toml"),
+            br#"format = "mistel-project/1"
+id = "example/port-test"
+title_id = "0100000000ABC000"
+name = "Port Test"
+version = "1.0.0"
+
+[game]
+platform = "switch"
+program_id = "0100000000ABC000"
+engine = "sead"
+
+[builds."1.0.0"]
+main = "11111111111111111111111111111111"
+status = "verified"
+shaders = "base"
+
+[targets.peanuts]
+core_api = 2
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("profile").join("patches.toml"),
+            br#"format = "patch-ops/1"
+
+[[op]]
+id = "fps-offset"
+op = "fps_interval"
+site = 0x10
+expect = "1F 20 03 D5"
+mode = "from_target_fps"
+
+[[op]]
+id = "pattern-nop"
+op = "nop"
+site = { find = "AA BB CC DD", offset = 0, section = "code" }
+count = 1
+expect = "AA BB CC DD"
+
+[[raw_cut]]
+id = "raw-cut"
+site = 0x14
+expect = "00 00 00 00"
+bytes = "1F 20 03 D5"
+reason = "synthetic cut"
+"#,
+        )
+        .unwrap();
+
+        let runner = FakeRunner {
+            calls: RefCell::new(Vec::new()),
+            responder: Box::new(|_, args| {
+                if args.iter().any(|a| a.contains("nso.py")) {
+                    let out_path = Path::new(&args[2]);
+                    std::fs::write(out_path, b"ORIGBIN").unwrap();
+                    return CmdOutput { status: 0, stdout: "ok\n".into(), stderr: String::new() };
+                }
+                if args.iter().any(|a| a.contains("nso_fnmap.py")) {
+                    return CmdOutput {
+                        status: 0,
+                        stdout: "functions old 10 new 10, unique exact matches 10\n\
+                                 0x10 \u{2192} 0x20  code  exact  old fn 0x0+0x10 \u{2192} new 0x10\n\
+                                 0x14 -> 0x24  code  near 0.910  old fn 0x0+0x14 -> new 0x10\n"
+                            .into(),
+                        stderr: String::new(),
+                    };
+                }
+                CmdOutput { status: 0, stdout: String::new(), stderr: String::new() }
+            }),
+        };
+
+        // Pass new_exefs_dir ending in /exefs to verify parent normalization for dump checks.
+        let rep = recomp_port_update(
+            &cfg,
+            &RecompPortUpdateOptions {
+                old_exefs_dir: old_dump.join("exefs"),
+                new_exefs_dir: new_dump.join("exefs"),
+                project_dir: proj.clone(),
+                version_label: Some("1.0.4".into()),
+                dry_run: false,
+            },
+            &runner,
+        )
+        .unwrap();
+
+        assert!(rep.ok && !rep.dry_run);
+        assert_eq!(rep.old_build_id_16.as_deref(), Some("11111111111111111111111111111111"));
+        assert_eq!(rep.new_build_id_16.as_deref(), Some("ABCDEF01234567891020304050607080"));
+        assert!(rep.build_toml_snippet.contains("[builds.\"1.0.4\"]"));
+        assert!(rep.build_toml_snippet.contains("main = \"ABCDEF01234567891020304050607080\""));
+        assert!(rep.build_toml_snippet.contains("status = \"untested\""));
+        assert!(rep.build_toml_snippet.contains("shaders = \"base\""));
+
+        assert_eq!(rep.ported_items.len(), 2);
+        assert_eq!(rep.ported_items[0].id, "fps-offset");
+        assert_eq!(rep.ported_items[0].old_offset, 0x10);
+        assert_eq!(rep.ported_items[0].new_offset, Some(0x20));
+        assert_eq!(rep.ported_items[0].method, "exact");
+        assert_eq!(rep.ported_items[1].id, "raw-cut");
+        assert_eq!(rep.ported_items[1].kind, "raw_cut");
+        assert_eq!(rep.ported_items[1].new_offset, Some(0x24));
+        assert_eq!(rep.ported_items[1].method, "near");
+
+        // Pattern op matched at 0x40 in new build; old offset ops still mismatched until edited.
+        assert!(rep.patches_after.dump_checked);
+        let pat_item = rep.patches_after.items.iter().find(|i| i.id.as_deref() == Some("pattern-nop")).unwrap();
+        assert_eq!(pat_item.status, "ok");
+        assert_eq!(pat_item.resolved_offset, Some(0x40));
+
+        // Temp .recomp-port-tmp directory must be cleaned up.
+        assert!(!root.join(".recomp-port-tmp").exists());
 
         std::fs::remove_dir_all(&root).unwrap();
     }

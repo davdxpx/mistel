@@ -20,8 +20,9 @@ use mistel_core::lab::{LabDiscoveryReport, LabPullReport, LabPushReport, SmokeRe
 use mistel_core::profile_edit::PatchesCheckReport;
 use mistel_core::project::ProjectInitReport;
 use mistel_core::recomp::{
-    RecompDiagnoseReport, RecompDoctorReport, RecompGuideReport, RecompIngestReport,
-    RecompPackReport, RecompProbeReport, RecompSurveyReport,
+    RecompBuildImporterReport, RecompDiagnoseReport, RecompDoctorReport, RecompGuideReport,
+    RecompIngestReport, RecompPackReport, RecompPortUpdateReport, RecompProbeReport,
+    RecompSurveyReport,
 };
 use mistel_core::targets::{TargetInfo, UniversalExportReport, UniversalVerifyReport};
 use serde_json::{json, Value};
@@ -49,10 +50,12 @@ Usage:
   mistel-cli content apply --input <orig-file> --output <overlay-out> --recipe <r1.toml> [--recipe <r2.toml> ...] [--feature <name> ...] [--locale <lang>] [--json]
   mistel-cli check-patches <project-dir> [--dump <dir>] [--json]
   mistel-cli recomp doctor [--repo <dir>] [--keys <file>] [--firmware <path>] [--python <bin>] [--importer <bin>] [--json]
+  mistel-cli recomp build-importer [--build-dir <dir>] [--dry-run] [--repo <dir>] [--json]
   mistel-cli recomp probe <input>... [--repo <dir>] [--keys <file>] [--importer <bin>] [--json]
   mistel-cli recomp ingest <input>... -o <work-dir> [--title <tid>] [--fonts] [--dry-run] [--repo <dir>] [--keys <file>] [--firmware <path>] [--importer <bin>] [--json]
   mistel-cli recomp survey <work-or-exefs-dir> [--ref <exefs-dir>] [--dry-run] [--repo <dir>] [--python <bin>] [--json]
   mistel-cli recomp pack <input>... [--nup <file>] [--update <ver>] [--any-version] [--code-only] [--dry-run] [--repo <dir>] [--keys <file>] [--python <bin>] [--importer <bin>] [--json]
+  mistel-cli recomp port-update --old <exefs-dir> --new <exefs-dir> --project <dir> [--version <ver>] [--dry-run] [--repo <dir>] [--python <bin>] [--json]
   mistel-cli recomp diagnose <log> [--logcat <file>] [--exit <file>] [--tail <N>] [--repo <dir>] [--python <bin>] [--json]
   mistel-cli recomp next [<project-dir>] [--work <work-dir>] [--repo <dir>] [--keys <file>] [--firmware <path>] [--json]
   mistel-cli mcp
@@ -86,7 +89,7 @@ fn apply_recomp_env_flag(
 fn run_recomp(ctx: &AgentContext, args: &[&str]) -> ExitCode {
     let Some((&sub, rest)) = args.split_first() else {
         eprintln!(
-            "mistel-cli recomp: missing subcommand (doctor|probe|ingest|survey|pack|diagnose|next)"
+            "mistel-cli recomp: missing subcommand (doctor|build-importer|probe|ingest|survey|pack|port-update|diagnose|next)"
         );
         return ExitCode::from(2);
     };
@@ -135,6 +138,57 @@ fn run_recomp(ctx: &AgentContext, args: &[&str]) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("mistel-cli recomp doctor: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "build-importer" => {
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--dry-run" {
+                    params.insert("dry_run".into(), json!(true));
+                    i += 1;
+                } else if arg == "--build-dir" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp build-importer: --build-dir requires <dir>");
+                        return ExitCode::from(2);
+                    }
+                    params.insert("build_dir".into(), json!(rest[i + 1]));
+                    i += 2;
+                } else if let Some(ok) = apply_recomp_env_flag(rest, &mut i, &mut params, sub) {
+                    if !ok {
+                        return ExitCode::from(2);
+                    }
+                } else {
+                    eprintln!("mistel-cli recomp build-importer: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                }
+            }
+            match call_tool(ctx, "recomp.build_importer", Value::Object(params)) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<RecompBuildImporterReport>(val)
+                    {
+                        println!(
+                            "recomp build-importer: ok={} dry_run={} generator={:?} build_dir={} binary={:?}",
+                            rep.ok, rep.dry_run, rep.generator, rep.build_dir, rep.binary_path
+                        );
+                        for cmd in &rep.planned_commands {
+                            println!("  cmd: {cmd}");
+                        }
+                        for w in &rep.warnings {
+                            println!("  warning: {w}");
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli recomp build-importer: {e}");
                     ExitCode::from(1)
                 }
             }
@@ -394,6 +448,101 @@ fn run_recomp(ctx: &AgentContext, args: &[&str]) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("mistel-cli recomp pack: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "port-update" => {
+            let mut old_dir: Option<&str> = None;
+            let mut new_dir: Option<&str> = None;
+            let mut project_dir: Option<&str> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--dry-run" {
+                    params.insert("dry_run".into(), json!(true));
+                    i += 1;
+                } else if arg == "--old" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp port-update: --old requires <exefs-dir>");
+                        return ExitCode::from(2);
+                    }
+                    old_dir = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--new" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp port-update: --new requires <exefs-dir>");
+                        return ExitCode::from(2);
+                    }
+                    new_dir = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--project" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp port-update: --project requires <dir>");
+                        return ExitCode::from(2);
+                    }
+                    project_dir = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg == "--version" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli recomp port-update: --version requires <ver>");
+                        return ExitCode::from(2);
+                    }
+                    params.insert("version_label".into(), json!(rest[i + 1]));
+                    i += 2;
+                } else if let Some(ok) = apply_recomp_env_flag(rest, &mut i, &mut params, sub) {
+                    if !ok {
+                        return ExitCode::from(2);
+                    }
+                } else {
+                    eprintln!("mistel-cli recomp port-update: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                }
+            }
+            let (Some(old_d), Some(new_d), Some(proj_d)) = (old_dir, new_dir, project_dir) else {
+                eprintln!(
+                    "mistel-cli recomp port-update: --old <exefs-dir>, --new <exefs-dir>, and --project <dir> are required"
+                );
+                return ExitCode::from(2);
+            };
+            params.insert("old_exefs_dir".into(), json!(old_d));
+            params.insert("new_exefs_dir".into(), json!(new_d));
+            params.insert("project_dir".into(), json!(proj_d));
+            match call_tool(ctx, "recomp.port_update", Value::Object(params)) {
+                Ok(val) => {
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<RecompPortUpdateReport>(val) {
+                        println!(
+                            "recomp port-update: old={:?} new={:?} ported={} checks_ok={} checks_failed={}",
+                            rep.old_build_id_16,
+                            rep.new_build_id_16,
+                            rep.ported_items.len(),
+                            rep.patches_after.matched_count,
+                            rep.patches_after.failed_count
+                        );
+                        for item in &rep.ported_items {
+                            println!(
+                                "  [{}] {} ({}) 0x{:X} -> {} ({})",
+                                item.method,
+                                item.id,
+                                item.kind,
+                                item.old_offset,
+                                item.new_offset
+                                    .map(|o| format!("0x{o:X}"))
+                                    .unwrap_or_else(|| "-".into()),
+                                item.detail
+                            );
+                        }
+                        println!("{}", rep.build_toml_snippet.trim_end());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli recomp port-update: {e}");
                     ExitCode::from(1)
                 }
             }

@@ -487,6 +487,16 @@ function makeBackend(over: Partial<StudioBackend> = {}): StudioBackend {
       items: [],
       warnings: [],
     })),
+    recompBuildImporter: vi.fn(async (opts) => ({
+      ok: true,
+      dryRun: opts.dryRun,
+      generator: 'MinGW Makefiles',
+      buildDir: opts.buildDir ?? 'peanuts-native/peanuts/.build/nximport',
+      binaryPath: opts.dryRun ? null : 'peanuts-native/peanuts/.build/nximport/nximport_cli.exe',
+      plannedCommands: ['cmake -G "MinGW Makefiles" ...', 'cmake --build ...'],
+      notes: [],
+      warnings: [],
+    })),
     recompProbe: vi.fn(async () => ({
       ok: true,
       totalEntries: 2,
@@ -525,6 +535,7 @@ function makeBackend(over: Partial<StudioBackend> = {}): StudioBackend {
       insnCounts: { svc: 12 },
       symsSummary: [],
       loaderSummary: [],
+      profileGuessLines: [],
       checklist: [],
       plannedCommands: ['python insn_census.py ...'],
       warnings: [],
@@ -537,6 +548,37 @@ function makeBackend(over: Partial<StudioBackend> = {}): StudioBackend {
       plannedCommands: ['python peanuts_build.py ...'],
       redLines: [],
       logTail: [],
+    })),
+    recompPortUpdate: vi.fn(async (opts) => ({
+      ok: true,
+      dryRun: opts.dryRun,
+      oldBuildId16: '11111111111111111111111111111111',
+      newBuildId16: 'ABCDEF01234567891020304050607080',
+      portedItems: [
+        {
+          id: 'fps-interval',
+          kind: 'op',
+          oldOffset: 0x1040,
+          newOffset: opts.dryRun ? null : 0x1080,
+          method: opts.dryRun ? 'planned' : 'exact',
+          detail: opts.dryRun ? 'Planned mapping' : 'code exact',
+        },
+      ],
+      patchesAfter: {
+        present: true,
+        valid: true,
+        parseError: null,
+        typedOpCount: 1,
+        rawCutCount: 0,
+        dumpChecked: true,
+        matchedCount: 1,
+        failedCount: 0,
+        items: [],
+        rawToml: 'format = "patch-ops/1"\n',
+      },
+      buildTomlSnippet: `[builds."${opts.versionLabel ?? 'next'}"]\nmain = "ABCDEF01234567891020304050607080"\nstatus = "untested"\nshaders = "base"\n`,
+      plannedCommands: ['python nso.py ...', 'python nso_fnmap.py ...'],
+      warnings: [],
     })),
     recompDiagnose: vi.fn(async () => ({
       ok: true,
@@ -979,5 +1021,38 @@ describe('Kit Studio next steps', () => {
     expect(ing?.extractedModules).toEqual(['main']);
     expect(s.initDumpDir).toBe('work/demo');
     expect(api.recompNext).toHaveBeenCalled();
+  });
+
+  it('builds nximport_cli and ports patches across ExeFS updates', async () => {
+    const api = makeBackend();
+    const s = new StudioStore(api);
+
+    const imp = await s.buildRecompImporter(false);
+    expect(imp?.ok).toBe(true);
+    expect(imp?.binaryPath).toContain('nximport_cli');
+    expect(api.recompDoctor).toHaveBeenCalled();
+
+    // Missing paths / project show validation error cleanly.
+    expect(await s.runRecompPortUpdate(false)).toBeNull();
+    expect(s.recompError).toContain('old ExeFS');
+
+    s.recompOldExefsDir = 'dumps/v1/exefs';
+    s.recompNewExefsDir = 'dumps/v2/exefs';
+    expect(await s.runRecompPortUpdate(false)).toBeNull();
+    expect(s.recompError).toContain('kit project');
+
+    s.projectDir = 'projects/demo';
+    s.recompPortVersion = '1.0.4';
+    const port = await s.runRecompPortUpdate(false);
+    expect(port?.ok).toBe(true);
+    expect(port?.portedItems[0].newOffset).toBe(0x1080);
+    expect(port?.buildTomlSnippet).toContain('[builds."1.0.4"]');
+    expect(api.recompPortUpdate).toHaveBeenCalledWith({
+      oldExefsDir: 'dumps/v1/exefs',
+      newExefsDir: 'dumps/v2/exefs',
+      projectDir: 'projects/demo',
+      versionLabel: '1.0.4',
+      dryRun: false,
+    });
   });
 });

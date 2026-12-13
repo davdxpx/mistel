@@ -6,8 +6,8 @@
 //!   (`dump.inspect`, `lab.targets`, `lab.push_artifact`, `lab.pull_seeds`, `lab.run_smoke`, `check.file`,
 //!   `kit.verify`, `kit.export`, `kit.diff`, `targets.list`, `project.init`, `project.export`,
 //!   `artifact.verify`, `display.plan`, `content.list`, `content.preview`, `profile.check_patches`,
-//!   `recomp.doctor`, `recomp.probe`, `recomp.ingest`, `recomp.survey`, `recomp.pack`,
-//!   `recomp.diagnose`, `recomp.next`).
+//!   `recomp.doctor`, `recomp.build_importer`, `recomp.probe`, `recomp.ingest`, `recomp.survey`,
+//!   `recomp.pack`, `recomp.port_update`, `recomp.diagnose`, `recomp.next`).
 //! - No signing tools, no private-key or OS keychain access, no dump mutation, and no release-package push.
 
 use std::path::{Path, PathBuf};
@@ -25,8 +25,8 @@ use crate::lab::{LabRegistry, SmokeOptions};
 use crate::profile_edit;
 use crate::project::{self, ProjectInitOptions};
 use crate::recomp::{
-    self, RecompDiagnoseOptions, RecompEnvConfig, RecompIngestOptions, RecompPackOptions, RecompSurveyOptions,
-    SystemRecompRunner,
+    self, RecompBuildImporterOptions, RecompDiagnoseOptions, RecompEnvConfig, RecompIngestOptions, RecompPackOptions,
+    RecompPortUpdateOptions, RecompSurveyOptions, SystemRecompRunner,
 };
 use crate::targets::TargetRegistry;
 
@@ -507,6 +507,17 @@ pub fn list_tools() -> Vec<ToolDefinition> {
             input_schema: recomp_env_schema(vec![], vec![]),
         },
         ToolDefinition {
+            name: "recomp.build_importer".to_string(),
+            description: "Configure and build nximport_cli from <peanuts_repo>/dm/peanuts/import using CMake (MinGW Makefiles on Windows, default generator on Linux/macOS).".to_string(),
+            input_schema: recomp_env_schema(
+                vec![
+                    ("build_dir", json!({ "type": "string", "description": "Optional CMake build directory (defaults to <peanuts_repo>/peanuts/.build/nximport)." })),
+                    ("dry_run", json!({ "type": "boolean", "description": "When true, plan CMake commands without executing them." })),
+                ],
+                vec![],
+            ),
+        },
+        ToolDefinition {
             name: "recomp.probe".to_string(),
             description: "Probe local Switch containers (.nsp, .xci, update NSPs, DLC) using nximport_cli and return grouped base/update/DLC metadata.".to_string(),
             input_schema: recomp_env_schema(
@@ -556,6 +567,20 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     ("dry_run", json!({ "type": "boolean", "description": "When true, plan peanuts_build.py command without running it." })),
                 ],
                 vec!["inputs"],
+            ),
+        },
+        ToolDefinition {
+            name: "recomp.port_update".to_string(),
+            description: "Port profile/patches.toml offset sites across two ExeFS builds using nso.py and nso_fnmap.py, verify rules against the new build, and emit a [builds] TOML snippet.".to_string(),
+            input_schema: recomp_env_schema(
+                vec![
+                    ("old_exefs_dir", json!({ "type": "string", "description": "Old game dump directory or exefs/ folder containing main." })),
+                    ("new_exefs_dir", json!({ "type": "string", "description": "New game dump directory or exefs/ folder containing main." })),
+                    ("project_dir", json!({ "type": "string", "description": "Path to the Mistel or kit project directory." })),
+                    ("version_label", json!({ "type": "string", "description": "Optional target game version label for [builds] TOML snippet." })),
+                    ("dry_run", json!({ "type": "boolean", "description": "When true, plan nso.py and nso_fnmap.py commands without executing them." })),
+                ],
+                vec!["old_exefs_dir", "new_exefs_dir", "project_dir"],
             ),
         },
         ToolDefinition {
@@ -948,6 +973,18 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
             let report = recomp::recomp_doctor(&cfg);
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
         }
+        "recomp.build_importer" => {
+            let cfg = recomp_env_from_args(&args)?;
+            let build_dir = optional_string(&args, "build_dir")?.map(PathBuf::from);
+            let dry_run = optional_bool(&args, "dry_run", false)?;
+            let report = recomp::recomp_build_importer(
+                &cfg,
+                &RecompBuildImporterOptions { build_dir, dry_run },
+                &SystemRecompRunner,
+            )
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
         "recomp.probe" => {
             let cfg = recomp_env_from_args(&args)?;
             let inputs: Vec<PathBuf> = required_string_list(&args, "inputs")?.into_iter().map(PathBuf::from).collect();
@@ -1007,6 +1044,21 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
             .map_err(|e| ToolError::Execution(e.to_string()))?;
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
         }
+        "recomp.port_update" => {
+            let cfg = recomp_env_from_args(&args)?;
+            let old_exefs_dir = PathBuf::from(required_string(&args, "old_exefs_dir")?);
+            let new_exefs_dir = PathBuf::from(required_string(&args, "new_exefs_dir")?);
+            let project_dir = PathBuf::from(required_string(&args, "project_dir")?);
+            let version_label = optional_string(&args, "version_label")?.map(str::to_string);
+            let dry_run = optional_bool(&args, "dry_run", false)?;
+            let report = recomp::recomp_port_update(
+                &cfg,
+                &RecompPortUpdateOptions { old_exefs_dir, new_exefs_dir, project_dir, version_label, dry_run },
+                &SystemRecompRunner,
+            )
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
         "recomp.diagnose" => {
             let cfg = recomp_env_from_args(&args)?;
             let log_path = PathBuf::from(required_string(&args, "log_path")?);
@@ -1061,10 +1113,12 @@ mod tests {
                 "content.preview",
                 "profile.check_patches",
                 "recomp.doctor",
+                "recomp.build_importer",
                 "recomp.probe",
                 "recomp.ingest",
                 "recomp.survey",
                 "recomp.pack",
+                "recomp.port_update",
                 "recomp.diagnose",
                 "recomp.next",
             ]

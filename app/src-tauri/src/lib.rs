@@ -862,10 +862,12 @@ pub fn run() {
             studio::studio_recomp_env_get,
             studio::studio_recomp_env_set,
             studio::studio_recomp_doctor,
+            studio::studio_recomp_build_importer,
             studio::studio_recomp_probe,
             studio::studio_recomp_ingest,
             studio::studio_recomp_survey,
             studio::studio_recomp_pack,
+            studio::studio_recomp_port_update,
             studio::studio_recomp_diagnose,
             studio::studio_recomp_next
         ])

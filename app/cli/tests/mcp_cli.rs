@@ -494,10 +494,12 @@ fn mcp_stdio_roundtrip_and_guardrails() {
             "content.preview",
             "profile.check_patches",
             "recomp.doctor",
+            "recomp.build_importer",
             "recomp.probe",
             "recomp.ingest",
             "recomp.survey",
             "recomp.pack",
+            "recomp.port_update",
             "recomp.diagnose",
             "recomp.next"
         ]
@@ -1801,6 +1803,76 @@ fn cli_subcommands_emit_expected_json() {
     assert_eq!(smoke_json["dryRun"], true);
     assert_eq!(smoke_json["saveIsolated"], true);
     assert_eq!(smoke_json["runs"].as_array().unwrap().len(), 2);
+
+    // mistel-cli recomp build-importer --dry-run & recomp port-update --dry-run
+    let fake_repo = root.join("fake-peanuts");
+    write_file(
+        &fake_repo.join("dm/peanuts/import/CMakeLists.txt"),
+        b"# synthetic\n",
+    );
+    write_file(&fake_repo.join("dm/tools/nso.py"), b"# synthetic\n");
+    write_file(&fake_repo.join("dm/tools/nso_fnmap.py"), b"# synthetic\n");
+    let fake_py = root.join(if cfg!(windows) {
+        "python.exe"
+    } else {
+        "python3"
+    });
+    write_file(&fake_py, b"");
+
+    let out = Command::new(cli_bin())
+        .args([
+            "recomp",
+            "build-importer",
+            "--dry-run",
+            "--repo",
+            &fake_repo.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bld_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(bld_json["ok"], true);
+    assert_eq!(bld_json["dryRun"], true);
+    assert_eq!(bld_json["plannedCommands"].as_array().unwrap().len(), 2);
+
+    let out = Command::new(cli_bin())
+        .args([
+            "recomp",
+            "port-update",
+            "--old",
+            &dump.to_string_lossy(),
+            "--new",
+            &dump.to_string_lossy(),
+            "--project",
+            &cli_init_proj.to_string_lossy(),
+            "--version",
+            "1.0.4",
+            "--dry-run",
+            "--repo",
+            &fake_repo.to_string_lossy(),
+            "--python",
+            &fake_py.to_string_lossy(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let port_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(port_json["ok"], true);
+    assert_eq!(port_json["dryRun"], true);
+    assert!(port_json["buildTomlSnippet"]
+        .as_str()
+        .unwrap()
+        .contains("[builds.\"1.0.4\"]"));
 
     std::fs::remove_dir_all(&root).unwrap();
 }
