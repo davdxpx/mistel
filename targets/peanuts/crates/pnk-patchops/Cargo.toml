@@ -1,0 +1,13 @@
+[package]
+name = "pnk-patchops"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Typed patch operations (patch-ops/1), raw code cuts, and named anchors (pnk-anchors/1) for .pnk kits"
+repository = "https://github.com/davdxpx/mistel"
+publish = false
+
+[dependencies]
+mncf = { path = "../../../../format/lib/rust" }
+pnk-format = { path = "../pnk-format" }

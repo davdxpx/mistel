@@ -1,0 +1,13 @@
+[package]
+name = "pnk-profile"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Runtime policy configuration (pnk-runtime/1), ABI specs, and multi-version build resolution for .pnk kits"
+repository = "https://github.com/davdxpx/mistel"
+publish = false
+
+[dependencies]
+mncf = { path = "../../../../format/lib/rust" }
+pnk-format = { path = "../pnk-format" }

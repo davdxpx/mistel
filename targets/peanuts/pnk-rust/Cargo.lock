@@ -206,10 +206,55 @@ dependencies = [
 name = "pnk"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide",
+ "mncf",
+ "pnk-content",
+ "pnk-format",
+ "pnk-patchops",
+ "pnk-profile",
+ "pnk-readers",
+]
+
+[[package]]
+name = "pnk-content"
+version = "0.1.0"
+dependencies = [
+ "mncf",
+ "pnk-format",
+]
+
+[[package]]
+name = "pnk-format"
+version = "0.1.0"
+dependencies = [
  "ed25519-dalek",
  "miniz_oxide",
  "mncf",
  "sha2",
+]
+
+[[package]]
+name = "pnk-patchops"
+version = "0.1.0"
+dependencies = [
+ "mncf",
+ "pnk-format",
+]
+
+[[package]]
+name = "pnk-profile"
+version = "0.1.0"
+dependencies = [
+ "mncf",
+ "pnk-format",
+]
+
+[[package]]
+name = "pnk-readers"
+version = "0.1.0"
+dependencies = [
+ "mncf",
+ "pnk-format",
 ]
 
 [[package]]

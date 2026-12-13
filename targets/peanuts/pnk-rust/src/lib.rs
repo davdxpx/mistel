@@ -16,11 +16,16 @@ pub mod resolve;
 pub mod runtime;
 pub mod trust;
 
+pub use pnk_content as content;
+pub use pnk_format::guard;
+pub use pnk_patchops::anchors;
+pub use pnk_readers as readers;
+
 pub use container::{
-    canonical_module_digest, is_valid_entry_path, open_container, PnkContainer, MAX_ARCHIVE_BYTES, MAX_ENTRIES,
-    MAX_MANIFEST_BYTES, MAX_UNPACKED_BYTES,
+    canonical_module_digest, canonical_tree_digest, is_valid_entry_path, open_container, sha256_hex, write_container,
+    PnkContainer, MAX_ARCHIVE_BYTES, MAX_ENTRIES, MAX_MANIFEST_BYTES, MAX_UNPACKED_BYTES,
 };
-pub use diff::{diff_impact, diff_kits, ChangeKind, KitDiff, ModuleChange};
+pub use diff::{diff_impact, diff_kits, ChangeKind, KitDiff, ModuleChange, UpdateDiff};
 pub use error::PnkError;
 pub use extra::{
     parse_anchors_with_capabilities, parse_content_recipe, parse_screen_config, AnchorEntry, AnchorKind,
@@ -29,14 +34,20 @@ pub use extra::{
 pub use kit::{load, PnkKit};
 pub use manifest::{
     parse_compat_report, parse_kit_manifest, AbiSpec, BuildEntry, BuildStatus, Capabilities, CompatConfidence,
-    CompatFeatures, CompatReport, CompatStatus, DeviceReport, EngineHold, GameEngine, GameSpec, IssueSeverity,
-    KitManifest, KnownIssue, ModuleDigest, OverallCompat, ShaderResolutionMode, UpdateImpact,
+    CompatFeatures, CompatInfo, CompatReport, CompatStatus, DeviceReport, EngineHold, GameEngine, GameSpec,
+    IssueSeverity, KitManifest, KnownIssue, ModuleDigest, OverallCompat, ShaderResolutionMode, UpdateImpact,
 };
 pub use patches::{
     parse_patches, parse_patches_with_capabilities, AspectFormula, PatchManifest, PatchSite, RawCut, TypedPatch,
     TypedPatchOp,
 };
-pub use resolve::{resolve_build_in, BuildMatchKind, ResolvedBuild, ShaderPlan};
+pub use pnk_content::{recipe_layers, validate_content_recipe, ContentLayer, ContentRecipeValidation};
+pub use pnk_format::{is_forbidden_entry, validate_zero_game_data, validate_zero_game_data_entries};
+pub use pnk_readers::{
+    parse_reader_spec, parse_reader_spec_with_capabilities, ReaderCompression, ReaderContainerKind, ReaderEndian,
+    ReaderRule, ReaderSpec,
+};
+pub use resolve::{resolve_build_in, BuildMatchKind, BuildResolution, BuildResolver, ResolvedBuild, ShaderPlan};
 pub use runtime::{parse_runtime_config, RuntimeConfig, RuntimeMemory};
 pub use trust::{
     evaluate_capabilities, kit_toml_digest, sign_kit_toml, verify_kit_signature, CapabilityDecision, CapabilityGate,

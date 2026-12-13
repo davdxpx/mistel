@@ -1,0 +1,13 @@
+[package]
+name = "pnk-readers"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Declarative archive and container reader schema types and validator (pnk-reader/1)"
+repository = "https://github.com/davdxpx/mistel"
+publish = false
+
+[dependencies]
+mncf = { path = "../../../../format/lib/rust" }
+pnk-format = { path = "../pnk-format" }

@@ -8,6 +8,7 @@ use crate::extra::{
 };
 use crate::manifest::{parse_compat_report, parse_kit_manifest, CompatReport, KitManifest};
 use crate::patches::{parse_patches_with_capabilities, PatchManifest};
+use crate::readers::parse_reader_spec_with_capabilities;
 use crate::resolve::{resolve_build_in, ResolvedBuild};
 use crate::runtime::{parse_runtime_config, RuntimeConfig};
 use crate::trust::{evaluate_capabilities, verify_kit_signature, CapabilityDecision, KitVerification, TrustPolicy};
@@ -123,6 +124,9 @@ pub fn load(data: &[u8], policy: &TrustPolicy) -> Result<PnkKit, PnkError> {
     for (path, bytes) in &container.entries {
         if path.starts_with("content/") && path.ends_with(".toml") {
             content_recipes.push(parse_content_recipe(path, bytes)?);
+        }
+        if path.starts_with("readers/") && path.ends_with(".toml") {
+            let _ = parse_reader_spec_with_capabilities(bytes, &manifest.capabilities)?;
         }
     }
 

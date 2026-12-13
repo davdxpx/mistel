@@ -1,0 +1,13 @@
+[package]
+name = "pnk-content"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Display configuration (pnk-display/1) and content recipe (mistel-content-patch/1) contract validator for .pnk kits"
+repository = "https://github.com/davdxpx/mistel"
+publish = false
+
+[dependencies]
+mncf = { path = "../../../../format/lib/rust" }
+pnk-format = { path = "../pnk-format" }
