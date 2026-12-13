@@ -3467,18 +3467,14 @@ fn paths_refer_to_same_file(input: &Path, output: &Path) -> Result<bool> {
     Ok(false)
 }
 
+#[cfg(windows)]
 fn same_canonical_path(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+    a == b || a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+#[cfg(not(windows))]
+fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    a == b
 }
 
 /// Applies 1..N recipe files against `--input` and writes the merged overlay atomically to `--output`.
