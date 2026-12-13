@@ -854,7 +854,11 @@ pub fn run() {
             studio::studio_dump_link_set,
             studio::studio_dump_link_clear,
             studio::studio_read_image,
-            studio::studio_compat_add_report
+            studio::studio_compat_add_report,
+            studio::studio_runtime_load,
+            studio::studio_runtime_save,
+            studio::studio_patches_check,
+            studio::studio_patches_save
         ])
         .build(tauri::generate_context!())
         .expect("the Mistel window could not start")

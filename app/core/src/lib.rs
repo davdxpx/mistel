@@ -24,6 +24,7 @@ pub mod library;
 pub mod pack;
 pub mod port;
 pub mod problem;
+pub mod profile_edit;
 pub mod project;
 pub mod release;
 pub mod targets;

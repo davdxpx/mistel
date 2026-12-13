@@ -17,6 +17,7 @@ use mistel_core::dump::DumpReport;
 use mistel_core::kit_export::KitExportReport;
 use mistel_core::kit_verify::{KitDiffReport, KitVerifyReport};
 use mistel_core::lab::{LabDiscoveryReport, LabPullReport, LabPushReport, SmokeReport};
+use mistel_core::profile_edit::PatchesCheckReport;
 use mistel_core::project::ProjectInitReport;
 use mistel_core::targets::{TargetInfo, UniversalExportReport, UniversalVerifyReport};
 use serde_json::{json, Value};
@@ -42,6 +43,7 @@ Usage:
   mistel-cli content list <file> [--inner <member>] [--json]
   mistel-cli content preview --target <orig-file> --recipe <r1.toml> [--recipe <r2.toml> ...] [--feature <name> ...] [--locale <lang>] [--json]
   mistel-cli content apply --input <orig-file> --output <overlay-out> --recipe <r1.toml> [--recipe <r2.toml> ...] [--feature <name> ...] [--locale <lang>] [--json]
+  mistel-cli check-patches <project-dir> [--dump <dir>] [--json]
   mistel-cli mcp
   mistel-cli --help
   mistel-cli --version";
@@ -51,6 +53,32 @@ fn print_json(value: &Value) {
         "{}",
         serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
     );
+}
+
+fn print_patches_check_text(report: &PatchesCheckReport) {
+    println!(
+        "patches: {} | valid: {} | ops: {} | raw_cuts: {}",
+        if report.present { "present" } else { "missing" },
+        if report.valid { "yes" } else { "no" },
+        report.typed_op_count,
+        report.raw_cut_count
+    );
+    if let Some(err) = &report.parse_error {
+        println!("parse_error: {err}");
+    }
+    if report.dump_checked {
+        println!(
+            "dump_match: {} ok, {} failed",
+            report.matched_count, report.failed_count
+        );
+    }
+    for item in &report.items {
+        let label = item.id.as_deref().unwrap_or(&item.op_name);
+        println!(
+            "  [{}] {} ({}) {} {}: {}",
+            item.status, label, item.kind, item.module, item.site_desc, item.detail
+        );
+    }
 }
 
 fn print_dump_text(report: &DumpReport) {
@@ -1576,6 +1604,60 @@ fn run(args: &[String]) -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("mistel-cli content apply: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        ["check-patches", rest @ ..] => {
+            let mut project_dir: Option<&str> = None;
+            let mut dump_dir: Option<&str> = None;
+            let mut as_json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if arg == "--json" {
+                    as_json = true;
+                    i += 1;
+                } else if arg == "--dump" {
+                    if i + 1 >= rest.len() {
+                        eprintln!("mistel-cli check-patches: --dump requires <dir>");
+                        return ExitCode::from(2);
+                    }
+                    dump_dir = Some(rest[i + 1]);
+                    i += 2;
+                } else if arg.starts_with('-') || project_dir.is_some() {
+                    eprintln!("mistel-cli check-patches: unexpected argument {arg:?}");
+                    return ExitCode::from(2);
+                } else {
+                    project_dir = Some(arg);
+                    i += 1;
+                }
+            }
+            let Some(project_dir) = project_dir else {
+                eprintln!("mistel-cli check-patches: missing <project-dir>");
+                return ExitCode::from(2);
+            };
+            let mut params = serde_json::Map::new();
+            params.insert("project_dir".to_string(), json!(project_dir));
+            if let Some(d) = dump_dir {
+                params.insert("dump_dir".to_string(), json!(d));
+            }
+            match call_tool(&ctx, "profile.check_patches", Value::Object(params)) {
+                Ok(val) => {
+                    let valid = val.get("valid").and_then(Value::as_bool).unwrap_or(false);
+                    if as_json {
+                        print_json(&val);
+                    } else if let Ok(rep) = serde_json::from_value::<PatchesCheckReport>(val) {
+                        print_patches_check_text(&rep);
+                    }
+                    if valid {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(e) => {
+                    eprintln!("mistel-cli check-patches: {e}");
                     ExitCode::from(1)
                 }
             }

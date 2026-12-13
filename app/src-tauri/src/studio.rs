@@ -23,6 +23,10 @@ use mistel_core::lab::{
     LabPullReport, LabPushReport, LabRegistry, LabTarget, SmokeOptions, SmokeReport,
     TargetValidation,
 };
+use mistel_core::profile_edit::{
+    load_and_check_patches, load_runtime_profile, save_patches_toml, save_runtime_profile,
+    PatchesCheckReport, RuntimeConfigDoc, RuntimeSaveReport,
+};
 use mistel_core::project::{
     append_device_report, init_from_dump, load_project, validate_project_tree, DeviceReportDraft,
     ProjectInitOptions, ProjectInitReport,
@@ -910,6 +914,36 @@ pub async fn studio_compat_add_report(
     report: DeviceReportDraft,
 ) -> CoreResult<String> {
     blocking_core(move || append_device_report(&project_dir, &report)).await
+}
+
+#[tauri::command]
+pub async fn studio_runtime_load(project_dir: PathBuf) -> CoreResult<RuntimeConfigDoc> {
+    blocking_core(move || load_runtime_profile(&project_dir)).await
+}
+
+#[tauri::command]
+pub async fn studio_runtime_save(
+    project_dir: PathBuf,
+    config: RuntimeConfigDoc,
+) -> CoreResult<RuntimeSaveReport> {
+    blocking_core(move || save_runtime_profile(&project_dir, &config)).await
+}
+
+#[tauri::command]
+pub async fn studio_patches_check(
+    project_dir: PathBuf,
+    dump_dir: Option<PathBuf>,
+) -> CoreResult<PatchesCheckReport> {
+    blocking_core(move || load_and_check_patches(&project_dir, dump_dir.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn studio_patches_save(
+    project_dir: PathBuf,
+    toml_text: String,
+    dump_dir: Option<PathBuf>,
+) -> CoreResult<PatchesCheckReport> {
+    blocking_core(move || save_patches_toml(&project_dir, &toml_text, dump_dir.as_deref())).await
 }
 
 #[cfg(test)]

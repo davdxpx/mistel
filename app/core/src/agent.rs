@@ -5,7 +5,7 @@
 //!   and allowlisted test-sandbox lab bridge tools only
 //!   (`dump.inspect`, `lab.targets`, `lab.push_artifact`, `lab.pull_seeds`, `lab.run_smoke`, `check.file`,
 //!   `kit.verify`, `kit.export`, `kit.diff`, `targets.list`, `project.init`, `project.export`,
-//!   `artifact.verify`, `display.plan`, `content.list`, `content.preview`).
+//!   `artifact.verify`, `display.plan`, `content.list`, `content.preview`, `profile.check_patches`).
 //! - No signing tools, no private-key or OS keychain access, no dump mutation, and no release-package push.
 
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ use crate::dump;
 use crate::kit_export::{self, ExportOptions};
 use crate::kit_verify;
 use crate::lab::{LabRegistry, SmokeOptions};
+use crate::profile_edit;
 use crate::project::{self, ProjectInitOptions};
 use crate::targets::TargetRegistry;
 
@@ -475,6 +476,25 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "profile.check_patches".to_string(),
+            description: "Validate profile/patches.toml (patch-ops/1) and optionally verify every offset/pattern rule and expect byte sequence against an untouched local game dump.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Path to the Mistel or kit project directory containing mistel.toml or kit.toml."
+                    },
+                    "dump_dir": {
+                        "type": "string",
+                        "description": "Optional untouched local game dump directory to verify expect bytes against exefs modules."
+                    }
+                },
+                "required": ["project_dir"],
+                "additionalProperties": false
+            }),
+        },
     ];
     debug_assert!(tools.iter().all(|t| !is_forbidden_tool_name(&t.name)));
     tools
@@ -790,6 +810,13 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
                 .map_err(|e| ToolError::Execution(e.to_string()))?;
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
         }
+        "profile.check_patches" => {
+            let project_dir = required_string(&args, "project_dir")?;
+            let dump_dir = optional_string(&args, "dump_dir")?;
+            let report = profile_edit::load_and_check_patches(Path::new(project_dir), dump_dir.map(Path::new))
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
         _ => Err(ToolError::UnknownTool(format!("unknown tool {name:?}"))),
     }
 }
@@ -821,6 +848,7 @@ mod tests {
                 "display.plan",
                 "content.list",
                 "content.preview",
+                "profile.check_patches",
             ]
         );
         for name in &names {

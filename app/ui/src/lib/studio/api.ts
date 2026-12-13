@@ -11,9 +11,12 @@ import type {
   LabPullReport,
   LabPushReport,
   OperationMode,
+  PatchesCheckReport,
   ProjectInitReport,
   RecipeDraft,
   RecipeSaveReport,
+  RuntimeConfigDoc,
+  RuntimeSaveReport,
   SafeInsets,
   SmokeReport,
   StudioAdbStatus,
@@ -31,7 +34,7 @@ async function invoke<T>(cmd: string, args: Record<string, unknown> = {}): Promi
   return invoke<T>(cmd, args);
 }
 
-const STEPS: StudioSubView[] = ['init', 'content', 'display', 'lab', 'export'];
+const STEPS: StudioSubView[] = ['init', 'profile', 'content', 'display', 'lab', 'export', 'verify'];
 
 /**
  * The problem for a failed Studio command. The core sends one with every error (`problem`); an error from elsewhere
@@ -148,4 +151,9 @@ export const tauriStudio: StudioBackend = {
       outDir,
       dryRun,
     }),
+  runtimeLoad: (projectDir) => invoke<RuntimeConfigDoc>('studio_runtime_load', { projectDir }),
+  runtimeSave: (projectDir, config) => invoke<RuntimeSaveReport>('studio_runtime_save', { projectDir, config }),
+  patchesCheck: (projectDir, dumpDir) => invoke<PatchesCheckReport>('studio_patches_check', { projectDir, dumpDir }),
+  patchesSave: (projectDir, tomlText, dumpDir) =>
+    invoke<PatchesCheckReport>('studio_patches_save', { projectDir, tomlText, dumpDir }),
 };

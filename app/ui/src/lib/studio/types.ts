@@ -1,4 +1,62 @@
-export type StudioSubView = 'init' | 'content' | 'display' | 'lab' | 'export';
+export type StudioSubView = 'init' | 'profile' | 'content' | 'display' | 'lab' | 'export' | 'verify';
+
+export interface EngineHoldSpec {
+  gate: string;
+  reason: string;
+}
+
+export interface RuntimeConfigDoc {
+  present: boolean;
+  engineFamily: string;
+  enginePreset: string | null;
+  memMode: string | null;
+  appPoolBytes: number | null;
+  heapSizeBytes: number | null;
+  stackSizeKb: number | null;
+  spinBudgetUs: number | null;
+  policiesGpu: Record<string, string>;
+  policiesNvn: Record<string, string>;
+  policiesHost: Record<string, string>;
+  policiesPower: Record<string, string>;
+  driverOverrides: Record<string, Record<string, string>>;
+  legacyEnv: Record<string, string>;
+  engineBaseline: number | null;
+  engineHolds: EngineHoldSpec[];
+}
+
+export interface RuntimeSaveReport {
+  ok: boolean;
+  runtimePath: string;
+  manifestPath: string;
+  manifestUpdated: boolean;
+  toml: string;
+}
+
+export interface PatchCheckItem {
+  id: string | null;
+  kind: string;
+  opName: string;
+  module: string;
+  siteDesc: string;
+  resolvedOffset: number | null;
+  status: string;
+  expectedHex: string | null;
+  actualHex: string | null;
+  detail: string;
+}
+
+export interface PatchesCheckReport {
+  present: boolean;
+  valid: boolean;
+  parseError: string | null;
+  typedOpCount: number;
+  rawCutCount: number;
+  dumpChecked: boolean;
+  matchedCount: number;
+  failedCount: number;
+  items: PatchCheckItem[];
+  rawToml: string;
+}
 
 export interface TargetInfo {
   id: string;
@@ -463,6 +521,10 @@ export interface StudioBackend {
   dumpLinkClear(projectDir: string): Promise<StudioProjectInfo>;
   readImage(path: string): Promise<string>;
   compatAddReport(projectDir: string, report: DeviceReportDraft): Promise<string>;
+  runtimeLoad(projectDir: string): Promise<RuntimeConfigDoc>;
+  runtimeSave(projectDir: string, config: RuntimeConfigDoc): Promise<RuntimeSaveReport>;
+  patchesCheck(projectDir: string, dumpDir: string | null): Promise<PatchesCheckReport>;
+  patchesSave(projectDir: string, tomlText: string, dumpDir: string | null): Promise<PatchesCheckReport>;
 }
 
 /** One button of a problem: a stable id the screen wires to an action, and its label. */

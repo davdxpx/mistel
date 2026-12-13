@@ -27,9 +27,12 @@ import type {
   LabPushReport,
   LabTarget,
   OperationMode,
+  PatchesCheckReport,
   ProjectInitReport,
   RecipeLayer,
   RecipeSaveReport,
+  RuntimeConfigDoc,
+  RuntimeSaveReport,
   SmokeReport,
   StudioAdbStatus,
   StudioBackend,
@@ -63,6 +66,8 @@ export class StudioStore {
   #validateSeq = 0;
   #pushSeq = 0;
   #smokeSeq = 0;
+  #profileSeq = 0;
+  #patchesSeq = 0;
   #pullSeq = 0;
 
   subView = $state<StudioSubView>('init');
@@ -206,6 +211,17 @@ export class StudioStore {
   displayReport = $state<DisplayPlanReport | null>(null);
   displayError = $state<string | null>(null);
 
+  // Profile sub-view: Runtime config, engine baseline, and typed patches
+  runtimeDoc = $state<RuntimeConfigDoc | null>(null);
+  runtimeBusy = $state(false);
+  runtimeSaved = $state<RuntimeSaveReport | null>(null);
+  runtimeError = $state<string | null>(null);
+
+  patchesToml = $state('format = "patch-ops/1"\n');
+  patchesReport = $state<PatchesCheckReport | null>(null);
+  patchesBusy = $state(false);
+  patchesError = $state<string | null>(null);
+
   constructor(api: StudioBackend = tauriStudio) {
     this.#api = api;
   }
@@ -254,7 +270,7 @@ export class StudioStore {
       if (seq !== this.#verifySeq) return null;
       this.verifyReport = null;
       this.verifyError = studioError(e);
-      this.#noteProblem(e, 'export');
+      this.#noteProblem(e, 'verify');
       return null;
     } finally {
       if (seq === this.#verifySeq) this.verifying = false;
@@ -701,6 +717,7 @@ export class StudioStore {
       const info = await this.#api.openProject(targetDir);
       if (seq !== this.#openSeq) return null;
       this.#applyProjectContext(info);
+      void this.loadProfile();
       toasts.show(`Loaded kit project ${info.name} (${info.titleId})`, 'ok');
       return info;
     } catch (e) {
@@ -750,7 +767,10 @@ export class StudioStore {
       this.labSeedsOut = joinPath(resolvedProj, 'seeds');
       try {
         const info = await this.#api.openProject(resolvedProj);
-        if (seq === this.#initSeq) this.#applyProjectContext(info);
+        if (seq === this.#initSeq) {
+          this.#applyProjectContext(info);
+          void this.loadProfile();
+        }
       } catch {
         // Fallback context fields are already populated above.
       }
@@ -776,7 +796,150 @@ export class StudioStore {
   sendArtifactToVerify(path: string): void {
     const clean = path.trim();
     if (clean) this.verifyPath = clean;
-    this.subView = 'export';
+    this.subView = 'verify';
+    if (this.verifyPath.trim()) {
+      void this.verify();
+    }
+  }
+
+  async loadProfile(): Promise<void> {
+    const projectDir = (this.activeProject?.projectDir ?? this.projectDir).trim();
+    if (!projectDir) return;
+    const dumpDir = optText(this.dumpLink?.path ?? this.initDumpDir);
+    const pSeq = ++this.#profileSeq;
+    const tSeq = ++this.#patchesSeq;
+    this.runtimeBusy = true;
+    this.patchesBusy = true;
+    this.runtimeError = null;
+    this.patchesError = null;
+    try {
+      const [rt, pat] = await Promise.all([
+        this.#api.runtimeLoad(projectDir),
+        this.#api.patchesCheck(projectDir, dumpDir),
+      ]);
+      if (pSeq === this.#profileSeq) {
+        this.runtimeDoc = rt;
+        this.clearProblem('profile');
+      }
+      if (tSeq === this.#patchesSeq) {
+        this.patchesReport = pat;
+        this.patchesToml = pat.rawToml || 'format = "patch-ops/1"\n';
+      }
+    } catch (e) {
+      if (pSeq === this.#profileSeq) this.runtimeError = studioError(e);
+      if (tSeq === this.#patchesSeq) this.patchesError = studioError(e);
+      this.#noteProblem(e, 'profile');
+    } finally {
+      if (pSeq === this.#profileSeq) this.runtimeBusy = false;
+      if (tSeq === this.#patchesSeq) this.patchesBusy = false;
+    }
+  }
+
+  async saveRuntime(config?: RuntimeConfigDoc): Promise<RuntimeSaveReport | null> {
+    const projectDir = (this.activeProject?.projectDir ?? this.projectDir).trim();
+    const doc = config ?? this.runtimeDoc;
+    if (!projectDir) {
+      this.runtimeError = 'Open or create a kit project first.';
+      return null;
+    }
+    if (!doc) {
+      this.runtimeError = 'Load a runtime profile before saving.';
+      return null;
+    }
+    const seq = ++this.#profileSeq;
+    this.runtimeBusy = true;
+    this.runtimeError = null;
+    try {
+      const report = await this.#api.runtimeSave(projectDir, doc);
+      if (seq !== this.#profileSeq) return null;
+      this.runtimeSaved = report;
+      this.runtimeDoc = { ...doc, present: true };
+      this.clearProblem('profile');
+      toasts.show(
+        report.manifestUpdated ? 'Saved runtime profile and kit baseline' : 'Saved runtime profile',
+        'ok',
+      );
+      return report;
+    } catch (e) {
+      if (seq !== this.#profileSeq) return null;
+      this.runtimeError = studioError(e);
+      this.#noteProblem(e, 'profile');
+      return null;
+    } finally {
+      if (seq === this.#profileSeq) this.runtimeBusy = false;
+    }
+  }
+
+  async checkPatches(): Promise<PatchesCheckReport | null> {
+    const projectDir = (this.activeProject?.projectDir ?? this.projectDir).trim();
+    if (!projectDir) {
+      this.patchesError = 'Open or create a kit project first.';
+      return null;
+    }
+    const dumpDir = optText(this.dumpLink?.path ?? this.initDumpDir);
+    const seq = ++this.#patchesSeq;
+    this.patchesBusy = true;
+    this.patchesError = null;
+    try {
+      const report = await this.#api.patchesCheck(projectDir, dumpDir);
+      if (seq !== this.#patchesSeq) return null;
+      this.patchesReport = report;
+      if (report.valid) {
+        this.clearProblem('profile');
+        toasts.show(
+          report.dumpChecked
+            ? `Patches valid (${report.matchedCount} matched against dump)`
+            : 'Patches syntax valid',
+          'ok',
+        );
+      } else {
+        toasts.show(
+          report.parseError ? 'Patches parse failed' : `${report.failedCount} patch check(s) failed`,
+          'warn',
+        );
+      }
+      return report;
+    } catch (e) {
+      if (seq !== this.#patchesSeq) return null;
+      this.patchesError = studioError(e);
+      this.#noteProblem(e, 'profile');
+      return null;
+    } finally {
+      if (seq === this.#patchesSeq) this.patchesBusy = false;
+    }
+  }
+
+  async savePatches(tomlText?: string): Promise<PatchesCheckReport | null> {
+    const projectDir = (this.activeProject?.projectDir ?? this.projectDir).trim();
+    if (!projectDir) {
+      this.patchesError = 'Open or create a kit project first.';
+      return null;
+    }
+    const dumpDir = optText(this.dumpLink?.path ?? this.initDumpDir);
+    const seq = ++this.#patchesSeq;
+    this.patchesBusy = true;
+    this.patchesError = null;
+    try {
+      const report = await this.#api.patchesSave(projectDir, tomlText ?? this.patchesToml, dumpDir);
+      if (seq !== this.#patchesSeq) return null;
+      this.patchesReport = report;
+      this.patchesToml = report.rawToml;
+      this.clearProblem('profile');
+      toasts.show(
+        report.valid
+          ? `Saved patches.toml (${report.typedOpCount} ops, ${report.rawCutCount} cuts)`
+          : `Saved patches.toml (${report.failedCount} expect check warning(s))`,
+        report.valid ? 'ok' : 'warn',
+      );
+      return report;
+    } catch (e) {
+      if (seq !== this.#patchesSeq) return null;
+      this.patchesError = studioError(e);
+      this.#noteProblem(e, 'profile');
+      return null;
+    } finally {
+      if (seq === this.#patchesSeq) this.patchesBusy = false;
+    }
   }
 
   async refreshAdbStatus(adbOverride: string | null = null): Promise<StudioAdbStatus | null> {

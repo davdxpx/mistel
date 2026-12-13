@@ -407,6 +407,68 @@ function makeBackend(over: Partial<StudioBackend> = {}): StudioBackend {
     })),
     readImage: vi.fn(async (path) => `data:image/png;base64,${path.length}`),
     compatAddReport: vi.fn(async () => 'format = "pnk-compat/1"\n'),
+    runtimeLoad: vi.fn(async () => ({
+      present: true,
+      engineFamily: 'ue4',
+      enginePreset: 'ue4_v1',
+      memMode: 'standard',
+      appPoolBytes: null,
+      heapSizeBytes: null,
+      stackSizeKb: null,
+      spinBudgetUs: 500,
+      policiesGpu: { tex_residency: 'balanced' },
+      policiesNvn: {},
+      policiesHost: {},
+      policiesPower: {},
+      driverOverrides: { turnip: { pso_prewarm: 'true' } },
+      legacyEnv: {},
+      engineBaseline: 14,
+      engineHolds: [{ gate: 'audio_pacing', reason: 'Wait for tick' }],
+    })),
+    runtimeSave: vi.fn(async (projectDir, _config) => ({
+      ok: true,
+      runtimePath: `${projectDir}/profile/runtime.toml`,
+      manifestPath: `${projectDir}/mistel.toml`,
+      manifestUpdated: true,
+      toml: 'format = "pnk-runtime/1"\nengine_family = "ue4"\n',
+    })),
+    patchesCheck: vi.fn(async (_projectDir, dumpDir) => ({
+      present: true,
+      valid: true,
+      parseError: null,
+      typedOpCount: 1,
+      rawCutCount: 0,
+      dumpChecked: dumpDir !== null,
+      matchedCount: dumpDir ? 1 : 0,
+      failedCount: 0,
+      items: [
+        {
+          id: 'ok-offset',
+          kind: 'op',
+          opName: 'fps_interval',
+          module: 'main',
+          siteDesc: '0x0',
+          resolvedOffset: dumpDir ? 0 : null,
+          status: dumpDir ? 'ok' : 'no_dump',
+          expectedHex: '1F 20 03 D5',
+          actualHex: dumpDir ? '1F 20 03 D5' : null,
+          detail: dumpDir ? 'Matched expect bytes at 0x0.' : 'Link a game dump to verify expect bytes.',
+        },
+      ],
+      rawToml: 'format = "patch-ops/1"\n',
+    })),
+    patchesSave: vi.fn(async (_projectDir, tomlText, dumpDir) => ({
+      present: true,
+      valid: true,
+      parseError: null,
+      typedOpCount: 1,
+      rawCutCount: 0,
+      dumpChecked: dumpDir !== null,
+      matchedCount: dumpDir ? 1 : 0,
+      failedCount: 0,
+      items: [],
+      rawToml: tomlText,
+    })),
     ...over,
   };
 }
@@ -781,5 +843,31 @@ describe('Kit Studio next steps', () => {
     expect(s.insetsText).toBe('0.035,0,0,0');
     s.setInsets({ left: 0, top: 0, right: 0, bottom: 0 });
     expect(s.insetsText).toBe('');
+  });
+
+  it('loads runtime profile and patch checks on project open, saves edits, and opens verify view', async () => {
+    const api = makeBackend();
+    const s = new StudioStore(api);
+    await s.openProject('proj');
+    await Promise.resolve();
+    expect(api.runtimeLoad).toHaveBeenCalledWith('proj');
+    expect(api.patchesCheck).toHaveBeenCalled();
+    expect(s.runtimeDoc?.engineBaseline).toBe(14);
+    expect(s.patchesReport?.valid).toBe(true);
+
+    const saved = await s.saveRuntime();
+    expect(saved?.manifestUpdated).toBe(true);
+    expect(api.runtimeSave).toHaveBeenCalledTimes(1);
+
+    await s.linkDump('dumps/0100000000ABC000');
+    const checked = await s.savePatches('format = "patch-ops/1"\n');
+    expect(checked?.dumpChecked).toBe(true);
+    expect(api.patchesSave).toHaveBeenCalledWith('proj', 'format = "patch-ops/1"\n', 'dumps/0100000000ABC000');
+
+    s.sendArtifactToVerify('dist/game.pnk');
+    expect(s.subView).toBe('verify');
+    expect(s.verifyPath).toBe('dist/game.pnk');
+    await Promise.resolve();
+    expect(api.verify).toHaveBeenCalled();
   });
 });

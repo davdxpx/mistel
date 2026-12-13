@@ -17,6 +17,8 @@
   import ExportStep from './studio/ExportStep.svelte';
   import InitStep from './studio/InitStep.svelte';
   import LabStep from './studio/LabStep.svelte';
+  import ProfileStep from './studio/ProfileStep.svelte';
+  import VerifyStep from './studio/VerifyStep.svelte';
   import { pickFolder, pickSave } from './studio/pick';
   import './studio/studio.css';
 
@@ -27,12 +29,14 @@
    */
   const TITLES: Record<StudioSubView, string> = {
     init: 'Kit Studio',
+    profile: 'Profile',
     content: 'Content',
     display: 'Screen Fill',
     lab: 'Device Lab',
     export: 'Export and sign',
+    verify: 'Verify',
   };
-  const ORDER: StudioSubView[] = ['init', 'content', 'display', 'lab', 'export'];
+  const ORDER: StudioSubView[] = ['init', 'profile', 'content', 'display', 'lab', 'export', 'verify'];
 
   const project = $derived(studio.activeProject);
   const step = $derived(studio.subView);
@@ -51,6 +55,18 @@
     const p = studio.problems[s];
     if (p) return p.severity === 'warn' ? 'warn' : 'bad';
     switch (s) {
+      case 'profile':
+        return studio.patchesReport
+          ? !studio.patchesReport.valid
+            ? 'bad'
+            : studio.patchesReport.dumpChecked || studio.runtimeDoc?.present
+              ? 'ok'
+              : 'off'
+          : studio.runtimeDoc?.present
+            ? 'ok'
+            : 'off';
+      case 'verify':
+        return studio.verifyReport ? (studio.verifyReport.ok ? 'ok' : 'bad') : 'off';
       case 'init':
         return project ? 'ok' : 'off';
       case 'content':
@@ -137,6 +153,9 @@
     return commands.add(
       { id: 'kit.open', label: 'Kit Studio: Open project', keys: 'Ctrl O', when: () => here() && step === 'init', run: () => void openProject() },
       { id: 'kit.create', label: 'Kit Studio: Create kit project', keys: 'Ctrl Enter', when: () => here() && step === 'init', run: () => void studio.initProject() },
+      { id: 'kit.profile.check', label: 'Kit Studio: Check patches against dump', when: () => here() && step === 'profile', run: () => void studio.checkPatches() },
+      { id: 'kit.profile.save', label: 'Kit Studio: Save typed patches', keys: 'Ctrl S', when: () => here() && step === 'profile', run: () => void studio.savePatches() },
+      { id: 'kit.verify.run', label: 'Kit Studio: Verify package archive', keys: 'Ctrl Enter', when: () => here() && step === 'verify', run: () => void studio.verify() },
       { id: 'kit.save', label: 'Kit Studio: Save recipe', keys: 'Ctrl S', when: () => here() && step === 'content', run: () => void studio.saveRecipeToProject() },
       { id: 'kit.run', label: 'Kit Studio: Run on every shape', keys: 'F5', when: () => here() && (step === 'lab' || step === 'display'), run: () => (step === 'display' ? (studio.subView = 'lab') : void studio.runLabSmoke(device.adb)) },
       { id: 'kit.seeds', label: 'Kit Studio: Pull seeds', keys: 'Ctrl P', when: () => here() && step === 'lab', run: () => void studio.pullLabSeeds(device.adb) },
@@ -153,6 +172,11 @@
       <Button variant="pri" keys="Ctrl Enter" disabled={studio.initBusy || !studio.dumpReport} onclick={() => void studio.initProject()}>
         {studio.initBusy ? 'Creating' : 'Create kit project'}
       </Button>
+    {:else if step === 'profile'}
+      <Button disabled={studio.patchesBusy} onclick={() => void studio.checkPatches()}>Check patches</Button>
+      <Button variant="pri" keys="Ctrl S" disabled={studio.patchesBusy} onclick={() => void studio.savePatches()}>
+        {studio.patchesBusy ? 'Saving' : 'Save patches'}
+      </Button>
     {:else if step === 'content'}
       <Button disabled={!studio.recipePreview.changedCount} onclick={() => studio.resetAllEdits()}>Reset</Button>
       <Button variant="pri" keys="Ctrl S" disabled={studio.saveBusy || !studio.recipePreview.draft} onclick={() => void studio.saveRecipeToProject()}>Save recipe</Button>
@@ -165,6 +189,15 @@
       </Button>
       <Button variant="pri" keys="F5" disabled={studio.labSmoking || !studio.labSelectedTargetId} onclick={() => void studio.runLabSmoke(device.adb)}>
         {studio.labSmoking ? 'Running' : live ? 'Run on device' : 'Plan the run'}
+      </Button>
+    {:else if step === 'verify'}
+      <Button
+        variant="pri"
+        keys="Ctrl Enter"
+        disabled={studio.verifying || !studio.verifyPath.trim()}
+        onclick={() => void studio.verify()}
+      >
+        {studio.verifying ? 'Verifying' : 'Verify archive'}
       </Button>
     {:else}
       <Button keys="Ctrl Shift C" disabled={studio.exporting} onclick={() => void studio.exportKit(true)}>Check</Button>
@@ -185,10 +218,12 @@
   {/if}
 
   {#if step === 'init'}<InitStep />
+  {:else if step === 'profile'}<ProfileStep />
   {:else if step === 'content'}<ContentStep />
   {:else if step === 'display'}<DisplayStep />
   {:else if step === 'lab'}<LabStep />
-  {:else}<ExportStep />{/if}
+  {:else if step === 'export'}<ExportStep />
+  {:else}<VerifyStep />{/if}
 
   {#if studio.pendingConfirm === 'live'}
     <ConfirmDialog

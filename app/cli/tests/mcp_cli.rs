@@ -491,7 +491,8 @@ fn mcp_stdio_roundtrip_and_guardrails() {
             "artifact.verify",
             "display.plan",
             "content.list",
-            "content.preview"
+            "content.preview",
+            "profile.check_patches"
         ]
     );
     for name in &names {
