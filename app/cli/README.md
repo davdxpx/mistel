@@ -7,11 +7,15 @@ The crate `mistel-cli`: command-line tool and local stdio Model Context Protocol
 ```bash
 mistel-cli init <dump-dir> -o <project-dir> [--name <name>] [--targets peanuts,mnmf] [--force] [--json]
 mistel-cli targets list [--json]
-mistel-cli export --target <peanuts|mnmf> <project-dir> -o <out> [--dry-run] [--json]
-mistel-cli export peanuts <project-dir> -o <out.pnk> [--dry-run] [--json]
-mistel-cli verify <file> [--dump <dir>] [--trust <file>] [--json]
-mistel-cli verify-kit <file.pnk> [--dump <dir>] [--trust <file>] [--json]
+mistel-cli export --target <peanuts|mnmf> <project-dir> -o <out> [--key <key_file>] [--cert <kit.cert>] [--dry-run] [--json]
+mistel-cli export peanuts <project-dir> -o <out.pnk> [--key <key_file>] [--cert <kit.cert>] [--dry-run] [--json]
+mistel-cli verify <file> [--dump <dir>] [--trust <file>] [--root-key <hex|file>] [--revoked <file>] [--date <YYYY-MM-DD>] [--json]
+mistel-cli verify-kit <file.pnk> [--dump <dir>] [--trust <file>] [--root-key <hex|file>] [--revoked <file>] [--date <YYYY-MM-DD>] [--json]
 mistel-cli diff-kit <old.pnk> <new.pnk> [--json]
+mistel-cli kit cert inspect <kit.cert> [--root-key <hex|file>] [--revoked <file>] [--date <YYYY-MM-DD>] [--json]
+mistel-cli kit cert issue --root-key-file <file> --subject-pubkey <hex|b64|pub> --role <official_catalog|trusted_ci|maintainer> [--scope <tid[,tid...]>] [--valid-from <YYYY-MM-DD>] [--expires-at <YYYY-MM-DD>] -o <kit.cert> [--json]
+mistel-cli kit compile-profile <project-dir> [-o <profile.bin>] [--json]
+mistel-cli check-patches <project-dir> [--dump <dir>] [--json]
 mistel-cli dump inspect <dir> [--json]
 mistel-cli lab targets [--json]
 mistel-cli lab push <artifact> --target <id> [--dry-run] [--json]
@@ -22,6 +26,7 @@ mistel-cli display plan <screen.toml> --aspect <ratio> [--mode handheld|docked] 
 mistel-cli content list <file> [--inner <member>] [--json]
 mistel-cli content preview --target <orig-file> --recipe <r1.toml> [--recipe <r2.toml> ...] [--feature <name> ...] [--locale <lang>] [--json]
 mistel-cli content apply --input <orig-file> --output <overlay-out> --recipe <r1.toml> [--recipe <r2.toml> ...] [--feature <name> ...] [--locale <lang>] [--json]
+mistel-cli recomp <engines|connect-engine|doctor|build-importer|probe|ingest|survey|pack|port-update|diagnose|next> [...]
 mistel-cli mcp
 ```
 

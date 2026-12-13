@@ -399,33 +399,7 @@ value = 1
               <Button class="sm" onclick={() => (showLegacy = !showLegacy)}>
                 {showLegacy ? 'Hide legacy env' : `Show legacy env (${legacyCount})`}
               </Button>
-              {#if studio.profileCompileReport || studio.profileCompileError}
-      {@const cp = studio.profileCompileReport}
-      <InspectorSection title="Compiled profile.bin" meta={cp ? (cp.ok ? formatBytes(cp.byteLen) : 'failed') : 'error'}>
-        {#if studio.profileCompileError}
-          <div class="errline">{studio.profileCompileError}</div>
-        {/if}
-        {#if cp}
-          <State fit={cp.ok ? 'ok' : 'bad'}>
-            {cp.ok ? `${cp.magic} v${cp.formatVersion} compiled` : 'Compilation failed'}
-          </State>
-          <div class="ks-mon">
-            <div><span class="meta">Size</span><div class="v">{cp.byteLen} B</div></div>
-            <div><span class="meta">Overrides</span><div class="v">{cp.driverOverrideCount}</div></div>
-            <div><span class="meta">Legacy env</span><div class="v">{cp.legacyEnvCount}</div></div>
-          </div>
-          <dl class="cp-kv">
-            <dt>SHA-256</dt><dd class="mono">{cp.sha256.slice(0, 16)}...</dd>
-            <dt>Format</dt><dd class="mono">{cp.magic} v{cp.formatVersion}</dd>
-            <dt>Engine family</dt><dd class="mono">{cp.engineFamily}</dd>
-            <dt>Memory mode</dt><dd class="mono">{cp.memMode || 'auto'}</dd>
-            <dt>Spin budget</dt><dd class="mono">{cp.spinBudgetUs} us</dd>
-          </dl>
-        {/if}
-      </InspectorSection>
-    {/if}
-
-    {#if studio.runtimeSaved}
+              {#if studio.runtimeSaved}
                 <span class="meta mono">Saved {studio.runtimeSaved.runtimePath}</span>
               {/if}
             </div>

@@ -439,6 +439,19 @@ pub fn export_signed_project_with_cert(
                 )));
             }
         }
+        if !info.scope_title_ids.is_empty() {
+            let proj = load_project(project_dir)?;
+            if !info
+                .scope_title_ids
+                .iter()
+                .any(|scoped| scoped.eq_ignore_ascii_case(&proj.title_id))
+            {
+                return Err(Error::Value(format!(
+                    "kit.cert does not authorize title_id {:?}",
+                    proj.title_id
+                )));
+            }
+        }
     }
     if dry_run {
         // A check never opens the private key: it builds and verifies the kit unsigned and says what signing adds.

@@ -33,13 +33,7 @@
       label: 'Runtime tuning (profile/runtime.toml)',
       detail: 'Typed GPU, memory, and power hints compiled safely into profile.bin.',
     },
-    seeds: {
-      tier: 'Green',
-      fit: 'ok',
-      label: 'Shader seeds index',
-      detail: 'Declarative cache hints referencing the single native shader chain.',
-    },
-    custom_screen_fill: {
+    native_screen_fill: {
       tier: 'Green',
       fit: 'ok',
       label: 'Native Screen Fill layout',
@@ -57,13 +51,19 @@
       label: 'Custom readers',
       detail: 'Declarative game-memory or file-format reader definitions.',
     },
+    anchors: {
+      tier: 'Yellow',
+      fit: 'warn',
+      label: 'Runtime anchors (profile/anchors.toml)',
+      detail: 'Named hook sites that runtime extensions and companions bind to.',
+    },
     typed_patches: {
       tier: 'Orange',
       fit: 'bad',
       label: 'Typed executable patches',
       detail: 'Structured patch-ops/1 rules verified by expect bytes before applying.',
     },
-    raw_cuts: {
+    raw_code_cuts: {
       tier: 'Orange',
       fit: 'bad',
       label: 'Raw code cuts',

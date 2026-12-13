@@ -2461,7 +2461,8 @@ fn run(args: &[String]) -> ExitCode {
                         return ExitCode::from(1);
                     }
                 };
-                let raw_seeds: Vec<[u8; 32]> = seeds.iter().map(|s| **s).collect();
+                let raw_seeds: mistel_core::Zeroizing<Vec<[u8; 32]>> =
+                    mistel_core::Zeroizing::new(seeds.iter().map(|s| **s).collect());
                 match export_signed_peanuts_kit_with_cert(
                     Path::new(project_dir),
                     Path::new(output_path),
@@ -2570,7 +2571,8 @@ fn run(args: &[String]) -> ExitCode {
                         return ExitCode::from(1);
                     }
                 };
-                let raw_seeds: Vec<[u8; 32]> = seeds.iter().map(|s| **s).collect();
+                let raw_seeds: mistel_core::Zeroizing<Vec<[u8; 32]>> =
+                    mistel_core::Zeroizing::new(seeds.iter().map(|s| **s).collect());
                 match PeanutsTarget::export_signed_with_cert(
                     Path::new(project_dir),
                     Path::new(output_path),

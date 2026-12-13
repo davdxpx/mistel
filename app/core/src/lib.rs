@@ -36,6 +36,7 @@ pub mod trust;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use error::{Error, Result};
+pub use zeroize::Zeroizing;
 
 /// A 32-byte Ed25519 secret key, wiped from memory when dropped.
 pub type Seed = zeroize::Zeroizing<[u8; 32]>;

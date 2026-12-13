@@ -63,7 +63,11 @@
     ),
   );
   const certTier = $derived<KitTier>(
-    !signing ? 'local' : certValid ? (cert?.role === 'official_catalog' ? 'official' : 'trusted') : 'trusted',
+    !signing
+      ? 'local'
+      : certValid && (cert?.role === 'official_catalog' || cert?.role === 'trusted_ci')
+        ? 'official'
+        : 'trusted',
   );
   const tier = $derived<KitTier>(
     signing && certValid
