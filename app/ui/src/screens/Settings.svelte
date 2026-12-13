@@ -5,6 +5,7 @@
   import PageHeader from '../components/PageHeader.svelte';
   import About from './settings/About.svelte';
   import Devices from './settings/Devices.svelte';
+  import Engines from './settings/Engines.svelte';
   import Folders from './settings/Folders.svelte';
   import General from './settings/General.svelte';
   import Keys from './settings/Keys.svelte';
@@ -52,7 +53,7 @@
     {#each shown as x (x.id)}
       <button type="button" class:on={s.section === x.id} aria-current={s.section === x.id ? 'page' : undefined} onclick={() => (s.section = x.id)}>
         <span class="label">{x.label}</span>
-        <span class="meta">{navHint(x.id, { settings: s.settings, keys: s.keys, devices, theme: look.current.theme, version: status.core })}</span>
+        <span class="meta">{navHint(x.id, { settings: s.settings, keys: s.keys, devices, theme: look.current.theme, version: status.core, activeEngine: status.activeEngine })}</span>
       </button>
     {:else}
       <p class="note none">No setting has these words.</p>
@@ -64,6 +65,7 @@
       <div class="sec" in:fade={{ duration: ms(FAST) }}>
         {#if s.section === 'general'}<General />
         {:else if s.section === 'folders'}<Folders />
+        {:else if s.section === 'engines'}<Engines />
         {:else if s.section === 'devices'}<Devices />
         {:else if s.section === 'keys'}<Keys />
         {:else if s.section === 'runtimes'}<Runtimes />

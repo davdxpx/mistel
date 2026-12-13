@@ -1419,3 +1419,133 @@ fn review_an_odd_byte_does_not_end_the_log() {
     assert_eq!(got[1].cheat.as_deref(), Some("Moon"));
     assert!(ended.into_inner());
 }
+
+#[test]
+fn discovery_populates_version_managed_and_retries_daemon() {
+    let fake = Fake::new(vec![
+        (
+            vec!["version"],
+            "Android Debug Bridge version 1.0.41\nVersion 35.0.2-12147458\n",
+        ),
+        (vec!["start-server"], "* daemon started successfully\n"),
+        (vec!["mdns"], "List of discovered mdns services\n"),
+    ])
+    .seq_outs(
+        vec!["devices", "-l"],
+        vec![
+            adb::Out {
+                ok: false,
+                stdout: Vec::new(),
+                stderr: "adb: cannot connect to daemon at tcp:5037\n".into(),
+            },
+            adb::Out {
+                ok: true,
+                stdout: b"List of devices attached\n".to_vec(),
+                stderr: String::new(),
+            },
+        ],
+    );
+    let d = discover_with(
+        &fake,
+        Path::new("/data/platform-tools/adb"),
+        true,
+        &Seen::default(),
+    );
+    assert!(d.adb.error.is_none());
+    assert!(d.adb.managed);
+    assert_eq!(d.adb.version.as_deref(), Some("35.0.2"));
+    assert!(fake.lines().iter().any(|l| l == "start-server"));
+    assert_eq!(
+        fake.lines().iter().filter(|l| *l == "devices -l").count(),
+        2
+    );
+}
+
+#[test]
+fn pair_accepts_separators_and_auto_connects_via_mdns() {
+    let fake = Fake::new(vec![
+        (
+            vec!["pair"],
+            "Successfully paired to thor.test:41231 [guid=adb-X]\n",
+        ),
+        (
+            vec!["mdns", "services"],
+            "List of discovered mdns services\nadb-THOR-1\t_adb-tls-pairing._tcp\tthor.test:41231\nadb-THOR-1\t_adb-tls-connect._tcp\tthor.test:37155\n",
+        ),
+        (vec!["connect"], "connected to thor.test:37155\n"),
+    ]);
+    let res = pair_with_wait(&fake, "thor.test:41231", "123 456", &no_wait).unwrap();
+    assert!(res.paired && res.connected);
+    assert_eq!(res.address.as_deref(), Some("thor.test:37155"));
+    assert!(fake
+        .lines()
+        .iter()
+        .any(|l| l == "pair thor.test:41231 123456"));
+
+    let hyphen = Fake::new(vec![
+        (
+            vec!["pair"],
+            "Successfully paired to thor.test:41231 [guid=adb-X]\n",
+        ),
+        (
+            vec!["mdns", "services"],
+            "List of discovered mdns services\n",
+        ),
+    ]);
+    let res2 = pair_with_wait(&hyphen, "thor.test:41231", "654-321", &no_wait).unwrap();
+    assert!(res2.paired && !res2.connected);
+    assert!(res2.address.is_none());
+    assert!(hyphen
+        .lines()
+        .iter()
+        .any(|l| l == "pair thor.test:41231 654321"));
+}
+
+#[test]
+fn server_management_and_wifi_handoff() {
+    let fake = Fake::new(vec![
+        (vec!["kill-server"], ""),
+        (vec!["start-server"], "* daemon started successfully\n"),
+        (vec!["reconnect", "offline"], ""),
+        (vec!["disconnect"], "disconnected thor.test:37155\n"),
+        (vec!["devices", "-l"], "List of devices attached\n"),
+        (vec!["mdns"], "List of discovered mdns services\n"),
+        (
+            vec!["ip -4 addr show wlan0"],
+            "24: wlan0: <UP> mtu 1500\n    inet 198.51.100.42/24 brd 198.51.100.255 scope global wlan0\n",
+        ),
+        (vec!["tcpip"], "restarting in TCP mode port: 5555\n"),
+        (vec!["connect"], "connected to 198.51.100.42\n"),
+    ]);
+    let seen = Seen::default();
+    seen.0
+        .lock()
+        .unwrap()
+        .insert("OLD".into(), (Instant::now(), adb::About::default(), 0));
+    let d1 = restart_server(&fake, Path::new("/sdk/adb"), false, &seen).unwrap();
+    assert!(d1.adb.error.is_none());
+    assert!(seen.0.lock().unwrap().is_empty());
+
+    let _ = reconnect_offline(&fake, Path::new("/sdk/adb"), false, &seen).unwrap();
+    let _ = disconnect(
+        &fake,
+        Path::new("/sdk/adb"),
+        false,
+        &seen,
+        "thor.test:37155",
+    )
+    .unwrap();
+    assert!(fake.lines().iter().any(|l| l == "reconnect offline"));
+    assert!(fake
+        .lines()
+        .iter()
+        .any(|l| l == "disconnect thor.test:37155"));
+
+    let wifi = enable_wifi_with_wait(&fake, "THOR0000TEST01", &no_wait).unwrap();
+    let expected = format!("198.51.100.42:{}", adb::TCPIP_PORT);
+    assert_eq!(wifi, expected);
+    assert!(fake
+        .lines()
+        .iter()
+        .any(|l| l == &format!("-s THOR0000TEST01 tcpip {}", adb::TCPIP_PORT)));
+}

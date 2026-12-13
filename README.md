@@ -1,22 +1,21 @@
 # Mistel
 
-Mistel is an open-source toolkit for modding Switch games that run natively on Android, through compatibility layers built on [nxnative](https://github.com/seedds/nxnative), such as Banana Native and [Peanuts Native](https://github.com/igawa6/peanuts-native). It makes cheats, mods and companions that reach into a game's own code easier to build, safer to run, and able to survive a game update.
+Mistel is an open-source toolkit for modding, tuning, and packaging Switch games that run natively on Android and compatible hosts through compatibility layers built on [nxnative](https://github.com/seedds/nxnative), such as [Peanuts Native](https://github.com/igawa6/peanuts-native). It covers portable `.mncf` cheats, modular `.pnk` game kits, `.mnmf` content mod archives, and local recompilation tooling, built to survive game updates and fail safely.
 
-A mistletoe grows into a host tree and lives from it. Mistel grows into a game's code in the same way: it never replaces the game, it attaches to it.
+A mistletoe grows into a host tree and lives from it. Mistel attaches to a game's code and assets in the same way: it never ships game data and never replaces the game.
 
 ## Parts
 
-The work goes into the cheat format and its tools first. Muninn, the adapters, the SDK and the lab come after them.
-
 | Part | Folder | What it does | Status | License |
 |---|---|---|---|---|
-| Mistel Native Cheat Format (`.mncf`) | [`format/`](format/) | One cheat file per game for all its versions and every way it runs, made for native recompilations and native runtimes on any platform: guest memory and native code as separate address spaces, byte patterns instead of fixed addresses, a check of the original bytes before every write, typed values, groups, presets, extensions and signatures | [Spec `mncf/1`](format/spec/mncf-1.md) (draft) with packs, signatures and new versions of a file; libraries in Python and Java to read, write and convert (Atmosphère cheats and IPS, IPS32 and IPSwitch patch files); a C library to read, evaluate and run; conformance suite | MIT |
-| Tools | [`tools/`](tools/) | The `mistel` command for authors: check a file, convert cheats from other formats, make patterns, port cheats to a new version, sign and pack, release new versions of a file | [Version 1](tools/README.md); porting covers places in code so far | GPL-3.0 |
-| App | [`app/`](app/) | Mistel as a desktop app for Windows and Linux, for players and cheat authors: the library of games and their cheat files, the editor, import and convert, port, release and sign, tests on a device, packs and Muninn, each open file or run in its own tab | In work: [the window, the tabs and the components](app/README.md) | GPL-3.0 |
-| Muninn | [`muninn/`](muninn/) | Analysis: memory scans, pointer paths, call traces and watchpoints, the ground work for cheats, signatures and adapters | Later | GPL-3.0 |
-| Adapters | [`adapters/`](adapters/) | What Mistel knows about a game engine, so that one finding holds for every game on it. Unreal Engine 4.23 and later first | Later | GPL-3.0 |
-| SDK | [`sdk/`](sdk/) | Helper code in C for companions and code mods: hooks, a mailbox to the launcher, and guards (pointer and vtable checks, state gates, build gates, crash-loop quarantine) | Later | GPL-3.0 |
-| Lab | [`lab/`](lab/) | The test loop on a real Android handheld: start a test build, run a scenario, collect the log | Later | GPL-3.0 |
+| Mistel Native Cheat Format (`.mncf`) | [`format/`](format/) | One cheat file per game across versions and hosts: guest memory and native code as separate address spaces, byte patterns instead of fixed addresses, original-byte `expect` checks before every write, typed values, groups, presets, extensions, packs (`.mncp`), and Ed25519 signatures | Spec [`mncf/1`](format/spec/mncf-1.md) (draft); reader/writer/converter libraries in Python, Java, C, and Rust; cross-language conformance suite | MIT |
+| Target adapters (`.pnk`) | [`targets/`](targets/) | Runtime-specific target specs, verifiers, and integration crates kept separate from `format/`. [`targets/peanuts/`](targets/peanuts/) holds the Peanuts Native Kit (`pnk/1`) spec, `pnk-rust` (built on `pnk-format`, `pnk-profile`, and `pnk-patchops` from [pnk-crates](https://github.com/davdxpx/pnk-crates), plus `pnk-content` and `pnk-readers`), `pnk-java` (Java 8 / Android API 33), and a Rust/Java conformance suite | Draft `pnk/1` spec, 3-tier trust + `kit.cert` delegation, `patch-ops/1`, `pnk-runtime/1`, `pnk-display/1`, `mistel-content-patch/1`, conformance suite | GPL-3.0-only |
+| App and CLI (`mistel`, `mistel-cli`) | [`app/`](app/) | Desktop app for Windows and Linux (`mistel`, Tauri 2 + Svelte 5 + Rust `mistel-core`) and standalone CLI / local stdio MCP server (`mistel-cli`, `mistel-cli mcp`): `.mncf` library, packs, editor, import/convert, release/sign, ADB device cheat testing, and **Kit Studio** (Recomp Workbench, `.pnk`/`.mnmf` kit authoring, runtime & patch editing, content recipe merging, Native Screen Fill planning, and save-isolated Device Lab smoke runs) | Version 0.2.0 ([app/README.md](app/README.md), [app/cli/README.md](app/cli/README.md)) | GPL-3.0-only |
+| Tools | [`tools/`](tools/) | The Python `mistel` CLI for `.mncf` authors: check a file, convert cheats from other formats, make patterns, port cheats to a new version, sign and pack, release new versions | [Version 1](tools/README.md) | GPL-3.0-only |
+| Muninn | [`muninn/`](muninn/) | Analysis: memory scans, pointer paths, call traces and watchpoints, the ground work for cheats, signatures and adapters | Planned | GPL-3.0-only |
+| Adapters | [`adapters/`](adapters/) | Engine-level findings shared across games on the same engine (Unreal Engine 4.23+ first) | Planned | GPL-3.0-only |
+| SDK | [`sdk/`](sdk/) | Helper code in C for companions and code mods: hooks, a mailbox to the launcher, and guards | Planned | GPL-3.0-only |
+| Lab | [`lab/`](lab/) | Standalone test loop on a real Android handheld (device cheat testing and Kit Studio Device Lab smoke runs currently live in [`app/`](app/)) | Integrated in `app/` | GPL-3.0-only |
 
 How the parts fit together: [docs/architecture.md](docs/architecture.md).
 
@@ -24,20 +23,20 @@ How the parts fit together: [docs/architecture.md](docs/architecture.md).
 
 - No game files, keys, firmware or anything extracted from a game, in this repository or in an issue. Mistel works on the dump folder that a player made from their own console and keeps everything it extracts there.
 - Nothing that asks for keys or explains how to obtain games.
-- No cheats for real games in this repository. Mistel's own cheat packs are signed with Mistel's key and published separately; an emulator that reads `.mncf` files only loads what the player brings.
+- No cheats or kits for real games in this repository. Signed packs and kits are published separately; an emulator or runtime only loads what the player brings.
 
 ## Used by
 
-- **[Peanuts Native](https://github.com/igawa6/peanuts-native)**, since version 0.1.10, with the Java library from [`format/lib/java/`](format/lib/java/). For each cheat file a player adds, it keeps check data: the file as Mistel's converter writes it with the game's own main module. After a game update it finds each cheat's place again and checks the code there before the cheat writes. The player's own files stay as they are.
+- **[Peanuts Native](https://github.com/igawa6/peanuts-native)**, since version 0.1.10, with the Java `.mncf` library from [`format/lib/java/`](format/lib/java/). For each cheat file a player adds, it keeps check data: the file as Mistel's converter writes it with the game's own main module. After a game update it finds each cheat's place again and checks the code there before the cheat writes. The player's own files stay as they are.
 
-Other projects are welcome to read `.mncf` too. That is why the format and its libraries are MIT.
+Other projects are welcome to read `.mncf` too. That is why [`format/`](format/) and its reader libraries are MIT.
 
 ## License
 
 Two licenses, by folder:
 
-- [`format/`](format/): the `.mncf` spec and the reader libraries, under the [MIT License](format/LICENSE), so that any emulator can read the format, whatever its own license.
-- Everything else: the [GNU General Public License v3.0](LICENSE).
+- [`format/`](format/): the `.mncf` spec and its reader/converter libraries, under the [MIT License](format/LICENSE), so any emulator can read `.mncf` files regardless of its own license.
+- [`targets/peanuts/`](targets/peanuts/), [`app/`](app/), and everything else: the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
 
 ## Contributing
 

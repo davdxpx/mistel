@@ -14,10 +14,13 @@
   --leafdk: #afbe33;
   --ok: #4f6a0e;
   --okbg: #eef3d3;
+  --okline: #b7d7ba;
   --warn: #9a5b00;
   --warnbg: #fbefd9;
+  --warnline: #ecd19e;
   --bad: #c2321a;
   --badbg: #fbe4de;
+  --badline: #e9b5aa;
   --cell-ok: #8da623;
   --cell-warn: #e0a43a;
   --cell-bad: #d9573f;
@@ -42,7 +45,7 @@
    stronger ones of the same set. Compact: shorter rows and tighter sections, for more on one screen. */
 :root[data-motion='reduced'] { --t-fast: 0ms; --t-mid: 0ms; }
 :root[data-motion='reduced'] *, :root[data-motion='reduced'] *::before, :root[data-motion='reduced'] *::after { animation-duration: 0ms !important; transition-duration: 0ms !important; }
-:root[data-theme='contrast'] { --ink3: #4a5043; --ink2: #171a12; --rule: #cdd1c3; --rule2: #687060; --cell-off: #b9beaf; }
+:root[data-theme='contrast'] { --ink3: #4a5043; --ink2: #171a12; --rule: #cdd1c3; --rule2: #687060; --cell-off: #b9beaf; --okline: #6d8f28; --warnline: #c4841d; --badline: #d46552; }
 :root[data-density='compact'] .row { min-height: 34px !important; }
 :root[data-density='compact'] .phead { padding: 12px 24px 10px; }
 :root[data-density='compact'] .sect { padding: 11px 20px; gap: 7px; }

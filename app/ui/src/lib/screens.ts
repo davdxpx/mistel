@@ -9,6 +9,7 @@ export type ScreenId =
   | 'port'
   | 'release'
   | 'test'
+  | 'studio'
   | 'muninn'
   | 'settings'
   | 'gallery';
@@ -26,6 +27,7 @@ export interface Screen {
 export const SCREENS: Screen[] = [
   { id: 'library', label: 'Library', icon: 'lib', group: 'Your games' },
   { id: 'packs', label: 'Packs', icon: 'pack', group: 'Your games' },
+  { id: 'studio', label: 'Kit Studio', icon: 'grid', group: 'Make kits' },
   { id: 'editor', label: 'Editor', icon: 'edit', group: 'Make cheats' },
   { id: 'convert', label: 'Import and convert', icon: 'conv', group: 'Make cheats' },
   { id: 'port', label: 'Port', icon: 'port', group: 'Make cheats' },

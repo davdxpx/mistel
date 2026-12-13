@@ -16,7 +16,11 @@ from pathlib import Path
 APP = Path(__file__).resolve().parent.parent
 SEMVER = re.compile(r'\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?')
 CARGO = re.compile(r'(\[workspace\.package\][^\[]*?\nversion = ")([^"]*)(")')
-LOCK = re.compile(r'(\[\[package\]\]\nname = "mistel-app"\nversion = ")([^"]*)(")')
+LOCK_PACKAGES = ('mistel-app', 'mistel-core', 'mistel-cli')
+
+
+def lock_rx(pkg):
+    return re.compile(rf'(\[\[package\]\]\nname = "{re.escape(pkg)}"\nversion = ")([^"]*)(")')
 
 
 def read(path):
@@ -38,16 +42,19 @@ def copies(app=APP):
     """Every place that carries the version, with what it says there."""
     pkg = json.loads(read(app / 'package.json'))
     lock = json.loads(read(app / 'package-lock.json'))
-    m = LOCK.search(read(app / 'Cargo.lock'))
+    lock_text = read(app / 'Cargo.lock')
     tauri = json.loads(read(app / 'src-tauri' / 'tauri.conf.json'))
-    return {
+    out = {
         'package.json': pkg.get('version'),
         'package-lock.json': lock.get('version'),
         'package-lock.json packages[""]': lock.get('packages', {}).get('', {}).get('version'),
-        'Cargo.lock mistel-app': m.group(2) if m else None,
         # Tauri reads Cargo's version while tauri.conf.json has none; a version there would be a second source.
         'src-tauri/tauri.conf.json': tauri.get('version', version(app)),
     }
+    for name in LOCK_PACKAGES:
+        m = lock_rx(name).search(lock_text)
+        out[f'Cargo.lock {name}'] = m.group(2) if m else None
+    return out
 
 
 def check(tag=None, app=APP):
@@ -64,11 +71,17 @@ def check(tag=None, app=APP):
 def set_version(new, app=APP):
     if not SEMVER.fullmatch(new):
         raise SystemExit(f'{new} is not a version of the form 1.2.3')
-    for name, rx in (('Cargo.toml', CARGO), ('Cargo.lock', LOCK)):
-        text = read(app / name)
-        if not rx.search(text):
-            raise SystemExit(f'app/{name}: the version line is missing')
-        write(app / name, rx.sub(lambda m: m.group(1) + new + m.group(3), text, count=1))
+    cargo_text = read(app / 'Cargo.toml')
+    if not CARGO.search(cargo_text):
+        raise SystemExit('app/Cargo.toml: the version line is missing')
+    write(app / 'Cargo.toml', CARGO.sub(lambda m: m.group(1) + new + m.group(3), cargo_text, count=1))
+    lock_text = read(app / 'Cargo.lock')
+    for pkg in LOCK_PACKAGES:
+        rx = lock_rx(pkg)
+        if not rx.search(lock_text):
+            raise SystemExit(f'app/Cargo.lock: the {pkg} version line is missing')
+        lock_text = rx.sub(lambda m: m.group(1) + new + m.group(3), lock_text, count=1)
+    write(app / 'Cargo.lock', lock_text)
     for name in ('package.json', 'package-lock.json'):
         data = json.loads(read(app / name))
         data['version'] = new

@@ -3,7 +3,7 @@ import { status } from '$lib/status.svelte';
 import { toasts } from '$lib/toasts.svelte';
 import { tauriDevice, type DeviceBackend } from './api';
 import { applyLog, deviceName, gate, isLoadLine, keep, runsHere, type Control, type Live } from './model';
-import type { CheatRow, Discovery, LogLine, SourceRef, Target, TestState } from './types';
+import type { CheatRow, Discovery, InstallProgress, LogLine, SourceRef, Target, TestState } from './types';
 
 const KEY = 'mistel.device';
 
@@ -32,7 +32,9 @@ export class DeviceStore {
   discovery = $state<Discovery | null>(null);
   test = $state<TestState | null>(null);
   error = $state<string | null>(null);
-  busy = $state<null | 'push' | 'start' | 'stop' | 'connect' | 'cheat'>(null);
+  busy = $state<null | 'push' | 'start' | 'stop' | 'connect' | 'cheat' | 'install-adb' | 'remove-adb' | 'restart-adb' | 'reconnect' | 'disconnect' | 'wifi'>(null);
+  installProgress = $state<InstallProgress | null>(null);
+  pairedHint = $state<string | null>(null);
   log = $state<LogLine[]>([]);
   live = new SvelteMap<string, Live>();
   fps = $state<number | null>(null);
@@ -95,14 +97,17 @@ export class DeviceStore {
     void this.discover();
   }
 
+  private applyDiscovery(d: Discovery): void {
+    this.discovery = d;
+    const ready = d.devices.find((x) => x.reach === 'ready');
+    status.device = ready ? deviceName(ready) : null;
+  }
+
   async discover(): Promise<void> {
     try {
-      const d = await this.api.discover(this.adb);
-      this.discovery = d;
-      const ready = d.devices.find((x) => x.reach === 'ready');
-      status.device = ready ? deviceName(ready) : null;
+      this.applyDiscovery(await this.api.discover(this.adb));
     } catch (e) {
-      this.discovery = { adb: { path: this.adb, looked: [], error: String(e) }, devices: [], found: [] };
+      this.discovery = { adb: { path: this.adb, version: null, managed: false, looked: [], error: String(e) }, devices: [], found: [] };
     }
   }
 
@@ -272,17 +277,126 @@ export class DeviceStore {
     }
   }
 
-  async connect(address: string, code?: string): Promise<boolean> {
-    if (this.busy) return false;
+  async connect(address: string, code?: string): Promise<'connected' | 'paired' | 'failed'> {
+    if (this.busy) return 'failed';
     this.busy = 'connect';
     try {
-      if (code) toasts.show(await this.api.pair(this.adb, address, code), 'ok');
-      else toasts.show(await this.api.connect(this.adb, address), 'ok');
+      if (code) {
+        const res = await this.api.pair(this.adb, address, code);
+        await this.discover();
+        if (res.connected) {
+          this.pairedHint = null;
+          toasts.show(res.message, 'ok');
+          return 'connected';
+        }
+        this.connectOpen = true;
+        this.pairedHint = res.message;
+        toasts.show(res.message, 'info');
+        return 'paired';
+      }
+      toasts.show(await this.api.connect(this.adb, address), 'ok');
+      this.pairedHint = null;
       await this.discover();
-      return true;
+      return 'connected';
     } catch (e) {
       toasts.show(String(e), 'bad');
+      return 'failed';
+    } finally {
+      this.busy = null;
+    }
+  }
+
+  async installAdb(): Promise<boolean> {
+    if (this.busy) return false;
+    this.busy = 'install-adb';
+    this.installProgress = { stage: 'downloading', doneBytes: 0, totalBytes: null };
+    try {
+      const res = await this.api.installAdb((p) => {
+        this.installProgress = p;
+      });
+      if (this.adb !== null) {
+        this.adb = null;
+        this.save();
+      }
+      await this.discover();
+      toasts.show(res.version ? `Installed adb ${res.version}` : 'Installed adb', 'ok');
+      return true;
+    } catch (e) {
+      const msg = String(e);
+      toasts.show(msg.toLowerCase().includes('cancelled') ? 'adb installation was cancelled' : `Could not install adb: ${msg}`, msg.toLowerCase().includes('cancelled') ? 'info' : 'bad');
       return false;
+    } finally {
+      this.busy = null;
+      this.installProgress = null;
+    }
+  }
+
+  async cancelInstallAdb(): Promise<void> {
+    await this.api.cancelInstallAdb().catch(() => false);
+  }
+
+  async removeAdb(): Promise<void> {
+    if (this.busy) return;
+    this.busy = 'remove-adb';
+    try {
+      await this.api.removeAdb();
+      await this.discover();
+      toasts.show("Removed Mistel's adb", 'info');
+    } catch (e) {
+      toasts.show(`Could not remove adb: ${e}`, 'bad');
+    } finally {
+      this.busy = null;
+    }
+  }
+
+  async restartAdb(): Promise<void> {
+    if (this.busy) return;
+    this.busy = 'restart-adb';
+    try {
+      this.applyDiscovery(await this.api.restartAdb(this.adb));
+      toasts.show('Restarted the adb server', 'ok');
+    } catch (e) {
+      toasts.show(`Could not restart adb server: ${e}`, 'bad');
+    } finally {
+      this.busy = null;
+    }
+  }
+
+  async reconnectOffline(): Promise<void> {
+    if (this.busy) return;
+    this.busy = 'reconnect';
+    try {
+      this.applyDiscovery(await this.api.reconnectOffline(this.adb));
+      toasts.show('Asked offline devices to reconnect', 'ok');
+    } catch (e) {
+      toasts.show(`Could not reconnect offline devices: ${e}`, 'bad');
+    } finally {
+      this.busy = null;
+    }
+  }
+
+  async disconnect(address: string): Promise<void> {
+    if (this.busy) return;
+    this.busy = 'disconnect';
+    try {
+      this.applyDiscovery(await this.api.disconnect(this.adb, address));
+      toasts.show(`Disconnected ${address}`, 'info');
+    } catch (e) {
+      toasts.show(`Could not disconnect ${address}: ${e}`, 'bad');
+    } finally {
+      this.busy = null;
+    }
+  }
+
+  async enableWifi(serial: string): Promise<void> {
+    if (this.busy) return;
+    this.busy = 'wifi';
+    try {
+      const addr = await this.api.enableWifi(this.adb, serial);
+      await this.discover();
+      toasts.show(`Connected over Wi-Fi at ${addr}`, 'ok');
+    } catch (e) {
+      toasts.show(`Could not switch to Wi-Fi: ${e}`, 'bad');
     } finally {
       this.busy = null;
     }

@@ -4,7 +4,7 @@ import { inTauri, status } from '../status.svelte';
 import { toasts } from '../toasts.svelte';
 import { workspace } from '../workspace.svelte';
 import { DEFAULT_SETTINGS, tauriSettings, type AppFolders, type Brought, type KeychainState, type KeyRow, type KeySource, type Settings, type SettingsBackend, type SettingsPatch, type Trusted, type TrustedKey } from './api';
-import type { SectionId } from './model';
+import { signable, type SectionId } from './model';
 
 type Folders = Pick<Settings, 'folders' | 'dumpFolders' | 'targets'>;
 
@@ -81,8 +81,24 @@ export class SettingsStore {
     }
     // the Library and Packs tell your own files by these keys
     library.keys = this.keys;
-    const key = [...this.keys].reverse().find((k) => k.state === 'active');
+    const current = status.signingKeyId
+      ? this.keys.find((k) => k.key_id === status.signingKeyId && signable(k))
+      : undefined;
+    const key = current ?? [...this.keys].reverse().find((k) => k.state === 'active');
     status.signingKey = key?.name ?? null;
+    status.signingKeyId = key?.key_id ?? null;
+  }
+
+  /** Selects the active signing key (or null for unsigned local tests) in status bar and callers. */
+  chooseSigningKey(keyId: string | null): void {
+    if (!keyId) {
+      status.signingKey = null;
+      status.signingKeyId = null;
+      return;
+    }
+    const row = this.keys.find((k) => k.key_id === keyId);
+    status.signingKey = row?.name ?? keyId;
+    status.signingKeyId = row?.key_id ?? keyId;
   }
 
   /** Changes some settings; the Rust side reads, changes and writes in one step, so folders written meanwhile stay. */

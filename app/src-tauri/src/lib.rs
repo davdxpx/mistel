@@ -9,6 +9,8 @@ pub mod library;
 pub mod port;
 pub mod release;
 pub mod settings;
+pub mod studio;
+pub mod toolchain;
 pub mod update;
 
 use std::path::PathBuf;
@@ -165,10 +167,25 @@ async fn mncf_save(path: PathBuf, text: String) -> Result<(), String> {
 
 // ---- Test on a device (device.rs): adb is called from here, never from the interface ----
 
-fn adb_program(adb: Option<PathBuf>) -> Result<device::adb::Program, String> {
-    device::find_adb(adb.as_deref())
-        .map(device::adb::Program)
+pub(crate) fn managed_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|d| device::install::managed_dir(&d))
+}
+
+fn find_adb_with_path(app: &AppHandle, adb: Option<&PathBuf>) -> Result<(PathBuf, bool), String> {
+    let mdir = managed_dir(app);
+    device::find_adb(adb.map(PathBuf::as_path), mdir.as_deref())
+        .map(|p| {
+            let managed = device::is_managed(&p, mdir.as_deref());
+            (p, managed)
+        })
         .map_err(|looked| format!("adb was not found. Looked in: {}", looked.join(", ")))
+}
+
+fn adb_program(app: &AppHandle, adb: Option<PathBuf>) -> Result<device::adb::Program, String> {
+    find_adb_with_path(app, adb.as_ref()).map(|(p, _)| device::adb::Program(p))
 }
 
 /// Every device adb knows, with its Peanuts builds; where adb is not found, where it was looked for.
@@ -178,12 +195,17 @@ async fn device_discover(
     adb: Option<PathBuf>,
 ) -> Result<device::Discovery, String> {
     blocking(move || {
-        Ok(match device::find_adb(adb.as_deref()) {
-            Ok(p) => device::discover(
-                &device::adb::Program(p.clone()),
-                &p,
-                &app.state::<device::Seen>(),
-            ),
+        let mdir = managed_dir(&app);
+        Ok(match device::find_adb(adb.as_deref(), mdir.as_deref()) {
+            Ok(p) => {
+                let managed = device::is_managed(&p, mdir.as_deref());
+                device::discover_with(
+                    &device::adb::Program(p.clone()),
+                    &p,
+                    managed,
+                    &app.state::<device::Seen>(),
+                )
+            }
             Err(looked) => device::Discovery {
                 adb: device::AdbInfo {
                     looked,
@@ -197,28 +219,123 @@ async fn device_discover(
 }
 
 #[tauri::command]
-async fn device_connect(adb: Option<PathBuf>, address: String) -> Result<String, String> {
-    blocking(move || device::connect(&adb_program(adb)?, &address)).await
+async fn device_connect(
+    app: AppHandle,
+    adb: Option<PathBuf>,
+    address: String,
+) -> Result<String, String> {
+    blocking(move || device::connect(&adb_program(&app, adb)?, &address)).await
 }
 
 #[tauri::command]
 async fn device_pair(
+    app: AppHandle,
     adb: Option<PathBuf>,
     address: String,
     code: String,
+) -> Result<device::PairOutcome, String> {
+    blocking(move || device::pair(&adb_program(&app, adb)?, &address, &code)).await
+}
+
+#[tauri::command]
+async fn device_adb_install(
+    app: AppHandle,
+    control: State<'_, Arc<device::install::InstallControl>>,
+) -> Result<device::install::InstallResult, String> {
+    let (_guard, cancel) = control.begin()?;
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    app.state::<device::log::Stream>().stop();
+    let emit_app = app.clone();
+    device::install::install_platform_tools(&data, &cancel, move |progress| {
+        let _ = emit_app.emit("adb-install-progress", progress);
+    })
+    .await
+}
+
+#[tauri::command]
+fn device_adb_install_cancel(control: State<'_, Arc<device::install::InstallControl>>) -> bool {
+    control.request_cancel()
+}
+
+#[tauri::command]
+async fn device_adb_remove(app: AppHandle) -> Result<(), String> {
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    app.state::<device::log::Stream>().stop();
+    blocking(move || device::install::uninstall_managed(&data)).await
+}
+
+#[tauri::command]
+async fn device_adb_restart(
+    app: AppHandle,
+    adb: Option<PathBuf>,
+) -> Result<device::Discovery, String> {
+    blocking(move || {
+        let (path, managed) = find_adb_with_path(&app, adb.as_ref())?;
+        device::restart_server(
+            &device::adb::Program(path.clone()),
+            &path,
+            managed,
+            &app.state::<device::Seen>(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn device_adb_reconnect(
+    app: AppHandle,
+    adb: Option<PathBuf>,
+) -> Result<device::Discovery, String> {
+    blocking(move || {
+        let (path, managed) = find_adb_with_path(&app, adb.as_ref())?;
+        device::reconnect_offline(
+            &device::adb::Program(path.clone()),
+            &path,
+            managed,
+            &app.state::<device::Seen>(),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn device_disconnect(
+    app: AppHandle,
+    adb: Option<PathBuf>,
+    address: String,
+) -> Result<device::Discovery, String> {
+    blocking(move || {
+        let (path, managed) = find_adb_with_path(&app, adb.as_ref())?;
+        device::disconnect(
+            &device::adb::Program(path.clone()),
+            &path,
+            managed,
+            &app.state::<device::Seen>(),
+            &address,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+async fn device_enable_wifi(
+    app: AppHandle,
+    adb: Option<PathBuf>,
+    serial: String,
 ) -> Result<String, String> {
-    blocking(move || device::pair(&adb_program(adb)?, &address, &code)).await
+    blocking(move || device::enable_wifi(&adb_program(&app, adb)?, &serial)).await
 }
 
 /// What the Test screen shows for a cheat file or pack on a device.
 #[tauri::command]
 async fn device_state(
+    app: AppHandle,
     adb: Option<PathBuf>,
     request: device::StateRequest,
 ) -> Result<device::TestState, String> {
     blocking(move || {
         let loaded = device::load(&request.source)?;
-        device::state(&adb_program(adb)?, &request, &loaded)
+        device::state(&adb_program(&app, adb)?, &request, &loaded)
     })
     .await
 }
@@ -226,13 +343,14 @@ async fn device_state(
 /// Puts the source into the game's cheats folder in Peanuts; the number of builds written.
 #[tauri::command]
 async fn device_push(
+    app: AppHandle,
     adb: Option<PathBuf>,
     request: device::StateRequest,
     replace_newer: bool,
 ) -> Result<usize, String> {
     blocking(move || {
         let loaded = device::load(&request.source)?;
-        device::push(&adb_program(adb)?, &request, &loaded, replace_newer)
+        device::push(&adb_program(&app, adb)?, &request, &loaded, replace_newer)
     })
     .await
 }
@@ -252,7 +370,7 @@ async fn device_hello(
     target: device::Target,
 ) -> Result<device::Said, String> {
     let journal = journal(&app)?;
-    blocking(move || device::hello(&adb_program(adb)?, &target, &journal)).await
+    blocking(move || device::hello(&adb_program(&app, adb)?, &target, &journal)).await
 }
 
 /// Starts (`start`) or ends the game on the device.
@@ -267,7 +385,7 @@ async fn device_game(
     let journal = journal(&app)?;
     blocking(move || {
         device::run_game(
-            &adb_program(adb)?,
+            &adb_program(&app, adb)?,
             &target,
             &title,
             start,
@@ -280,21 +398,23 @@ async fn device_game(
 
 #[tauri::command]
 async fn device_cheat(
+    app: AppHandle,
     adb: Option<PathBuf>,
     target: device::Target,
     title: String,
     key: String,
     on: bool,
 ) -> Result<device::Said, String> {
-    blocking(move || device::set_cheat(&adb_program(adb)?, &target, &title, &key, on)).await
+    blocking(move || device::set_cheat(&adb_program(&app, adb)?, &target, &title, &key, on)).await
 }
 
 #[tauri::command]
 async fn device_stats(
+    app: AppHandle,
     adb: Option<PathBuf>,
     target: device::Target,
 ) -> Result<device::Said, String> {
-    blocking(move || device::ask_stats(&adb_program(adb)?, &target)).await
+    blocking(move || device::ask_stats(&adb_program(&app, adb)?, &target)).await
 }
 
 /// Follows the device's log: `device-log` events, one a line about cheats, and `device-log-ended` with `tag` when the
@@ -307,7 +427,7 @@ fn device_log_start(
     serial: String,
     tag: u64,
 ) -> Result<(), String> {
-    let program = adb_program(adb)?;
+    let program = adb_program(&app, adb)?;
     let ended = app.clone();
     stream.start(
         &program,
@@ -375,7 +495,7 @@ fn app_folders(app: AppHandle) -> CoreResult<AppFolders> {
     })
 }
 
-fn data_dir(app: &AppHandle) -> CoreResult<PathBuf> {
+pub(crate) fn data_dir(app: &AppHandle) -> CoreResult<PathBuf> {
     app.path()
         .app_data_dir()
         .map_err(|e| Error::Io(e.to_string()))
@@ -636,6 +756,8 @@ pub fn run() {
         .manage(Arc::new(editor::EditorState::default()))
         .manage(device::log::Stream::default())
         .manage(device::Seen::default())
+        .manage(Arc::new(device::install::InstallControl::default()))
+        .manage(Arc::new(toolchain::ToolchainInstallControl::default()))
         .manage(launch::Opened::new(started_with))
         .manage(Arc::new(convert::ConvertState::default()))
         .manage(release::Shared::default())
@@ -650,6 +772,13 @@ pub fn run() {
             device_discover,
             device_connect,
             device_pair,
+            device_adb_install,
+            device_adb_install_cancel,
+            device_adb_remove,
+            device_adb_restart,
+            device_adb_reconnect,
+            device_disconnect,
+            device_enable_wifi,
             device_state,
             device_push,
             device_hello,
@@ -704,7 +833,52 @@ pub fn run() {
             port::port_stop,
             port::port_forget,
             port::port_target,
-            port::port_write
+            port::port_write,
+            studio::studio_targets,
+            studio::studio_verify,
+            studio::studio_inspect_cert,
+            studio::studio_compile_profile,
+            studio::studio_export,
+            studio::studio_export_signed,
+            studio::studio_project_open,
+            studio::studio_diff,
+            studio::studio_content_list,
+            studio::studio_content_preview,
+            studio::studio_content_apply,
+            studio::studio_content_save_recipe,
+            studio::studio_display_plan,
+            studio::studio_dump_inspect,
+            studio::studio_init_project,
+            studio::studio_adb_status,
+            studio::studio_lab_discover,
+            studio::studio_lab_validate_target,
+            studio::studio_lab_push,
+            studio::studio_lab_pull_seeds,
+            studio::studio_lab_smoke,
+            studio::studio_dump_link_set,
+            studio::studio_dump_link_clear,
+            studio::studio_read_image,
+            studio::studio_compat_add_report,
+            studio::studio_runtime_load,
+            studio::studio_runtime_save,
+            studio::studio_patches_check,
+            studio::studio_patches_save,
+            studio::studio_recomp_env_get,
+            studio::studio_recomp_env_set,
+            studio::studio_recomp_engines,
+            studio::studio_recomp_connect_engine,
+            studio::studio_toolchain_status,
+            studio::studio_toolchain_install,
+            studio::studio_toolchain_cancel,
+            studio::studio_recomp_doctor,
+            studio::studio_recomp_build_importer,
+            studio::studio_recomp_probe,
+            studio::studio_recomp_ingest,
+            studio::studio_recomp_survey,
+            studio::studio_recomp_pack,
+            studio::studio_recomp_port_update,
+            studio::studio_recomp_diagnose,
+            studio::studio_recomp_next
         ])
         .build(tauri::generate_context!())
         .expect("the Mistel window could not start")

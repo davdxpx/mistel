@@ -3,11 +3,11 @@ import { status } from '$lib/status.svelte';
 import { toasts } from '$lib/toasts.svelte';
 import type { DeviceBackend } from './api';
 import { DeviceStore } from './store.svelte';
-import type { CheatRow, Discovery, LogLine, Said, TestState } from './types';
+import type { CheatRow, Discovery, LogLine, PairOutcome, Said, TestState } from './types';
 
 // Made up: the device, the game, the cheats.
 const discovery: Discovery = {
-  adb: { path: '/sdk/adb', looked: [], error: null },
+  adb: { path: '/sdk/adb', version: '35.0.2', managed: false, looked: [], error: null },
   devices: [{
     serial: 'THOR0000TEST01', reach: 'ready', state: 'device', link: 'usb', maker: 'AYN', model: 'AYN Thor', android: '13',
     peanuts: [{ package: 'dev.nxnative.android.test.peanuts', label: 'Peanuts Native test build', version: '0.1.11', debuggable: true, usable: true }],
@@ -32,11 +32,29 @@ function test(running: boolean, on = false): TestState {
 
 const said = (over: Partial<Said> = {}): Said => ({ ok: true, error: null, message: null, missing: false, saveCopy: null, envLeft: null, ...over });
 
+const pairOutcome = (over: Partial<PairOutcome> = {}): PairOutcome => ({
+  paired: true,
+  connected: true,
+  address: 'thor.test:37155',
+  message: 'Paired and connected to thor.test:37155',
+  ...over,
+});
+
 function backend(over: Partial<DeviceBackend> = {}): DeviceBackend {
   return {
     discover: vi.fn(async () => discovery),
     connect: vi.fn(async () => 'connected to thor.test:40100'),
-    pair: vi.fn(async () => 'Successfully paired'),
+    pair: vi.fn(async () => pairOutcome()),
+    installAdb: vi.fn(async (onProgress) => {
+      onProgress({ stage: 'downloading', doneBytes: 100, totalBytes: 200 });
+      return { path: '/data/platform-tools/adb', version: '35.0.2' };
+    }),
+    cancelInstallAdb: vi.fn(async () => true),
+    removeAdb: vi.fn(async () => {}),
+    restartAdb: vi.fn(async () => discovery),
+    reconnectOffline: vi.fn(async () => discovery),
+    disconnect: vi.fn(async () => discovery),
+    enableWifi: vi.fn(async () => `198.51.100.42:${5555}`),
     state: vi.fn(async () => test(true)),
     push: vi.fn(async () => 2),
     hello: vi.fn(async () => said()),
@@ -216,5 +234,52 @@ describe('review: push and log', () => {
     end();
     expect(s.log.at(-1)?.text).toContain("log ended");
     stop();
+  });
+});
+
+describe('adb install, pairing, and server actions', () => {
+  it('keeps connect form open with hint when paired without auto-connect', async () => {
+    const api = backend({
+      pair: vi.fn(async () => pairOutcome({ connected: false, address: null, message: 'Paired. Enter the main Wireless debugging IP address and port to connect.' })),
+    });
+    const s = new DeviceStore(api);
+    const outcome = await s.connect('thor.test:41231', '123 456');
+    expect(outcome).toBe('paired');
+    expect(s.connectOpen).toBe(true);
+    expect(s.pairedHint).toContain('Wireless debugging');
+    expect(toasts.list.at(-1)?.kind).toBe('info');
+
+    const ok = await s.connect('thor.test:37155');
+    expect(ok).toBe('connected');
+    expect(s.pairedHint).toBeNull();
+  });
+
+  it('installs and removes managed adb with progress updates', async () => {
+    const api = backend();
+    const s = new DeviceStore(api);
+    s.chooseAdb('/missing/adb');
+    expect(await s.installAdb()).toBe(true);
+    expect(s.adb).toBeNull();
+    expect(s.installProgress).toBeNull();
+    expect(s.busy).toBeNull();
+    expect(toasts.list.at(-1)?.text).toBe('Installed adb 35.0.2');
+
+    await s.removeAdb();
+    expect(api.removeAdb).toHaveBeenCalledTimes(1);
+    expect(s.busy).toBeNull();
+  });
+
+  it('restarts adb server, reconnects offline, disconnects, and enables wifi', async () => {
+    const api = backend();
+    const s = new DeviceStore(api);
+    await s.restartAdb();
+    await s.reconnectOffline();
+    await s.disconnect('thor.test:37155');
+    await s.enableWifi('THOR0000TEST01');
+    expect(api.restartAdb).toHaveBeenCalledTimes(1);
+    expect(api.reconnectOffline).toHaveBeenCalledTimes(1);
+    expect(api.disconnect).toHaveBeenCalledWith(null, 'thor.test:37155');
+    expect(api.enableWifi).toHaveBeenCalledWith(null, 'THOR0000TEST01');
+    expect(s.busy).toBeNull();
   });
 });

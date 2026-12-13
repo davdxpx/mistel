@@ -23,8 +23,9 @@ const index = (files: FileEntry[], packs: PackEntry[] = []): Index => ({ games: 
 
 describe('settings model', () => {
   it('finds sections by any of their words', () => {
-    expect(findSections('')).toHaveLength(8);
+    expect(findSections('')).toHaveLength(9);
     expect(findSections('passphrase')).toEqual(['keys']);
+    expect(findSections('prod.keys')).toEqual(['engines']);
     expect(findSections('DUMPS')).toEqual(['folders']);
     expect(findSections('dumps keys')).toEqual([]);
     expect(findSections('  contrast  ')).toEqual(['look']);
@@ -86,6 +87,7 @@ describe('settings model', () => {
     expect(navHint('keys', c)).toBe('2');
     expect(navHint('devices', c)).toBe('1 connected');
     expect(navHint('folders', c)).toBe('none yet');
+    expect(navHint('engines', c)).toBe('peanuts');
     expect(navHint('folders', { ...c, settings: { ...DEFAULT_SETTINGS, folders: ['a'], dumpFolders: ['b'] } })).toBe('dumps, library');
     expect(navHint('about', c)).toBe('0.1.0');
   });

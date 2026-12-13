@@ -1,0 +1,14 @@
+[package]
+name = "pnk-readers"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+authors = ["davdxpx", "igawa6"]
+description = "Declarative archive and container reader schema types and validator (pnk-reader/1)"
+repository = "https://github.com/davdxpx/mistel"
+publish = false
+
+[dependencies]
+pnk-format = { git = "https://github.com/davdxpx/pnk-crates", rev = "a8f23da263db6c7f02c6d44d340259b2068c873c" }
+toml = "0.8"

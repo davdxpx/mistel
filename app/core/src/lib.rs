@@ -8,20 +8,35 @@
 
 #![deny(unsafe_code)]
 
+pub mod agent;
 pub mod check;
+pub mod content_patch;
+pub mod display_plan;
+pub mod dump;
+pub mod dump_link;
 pub mod error;
 pub mod keys;
 pub mod keystore;
+pub mod kit_cert;
+pub mod kit_export;
+pub mod kit_verify;
+pub mod lab;
 pub mod library;
 pub mod pack;
 pub mod port;
+pub mod problem;
+pub mod profile_edit;
+pub mod project;
+pub mod recomp;
 pub mod release;
+pub mod targets;
 pub mod text;
 pub mod trust;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use error::{Error, Result};
+pub use zeroize::Zeroizing;
 
 /// A 32-byte Ed25519 secret key, wiped from memory when dropped.
 pub type Seed = zeroize::Zeroizing<[u8; 32]>;
