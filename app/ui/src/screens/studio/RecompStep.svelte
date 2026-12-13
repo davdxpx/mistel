@@ -80,6 +80,20 @@
     if (p) studio.recompLogPath = p;
   }
 
+  async function pickOldExefs() {
+    const p = await pickFolder('Old ExeFS or dump folder');
+    if (p) studio.recompOldExefsDir = p;
+  }
+
+  async function pickNewExefs() {
+    const p = await pickFolder('New ExeFS or dump folder');
+    if (p) studio.recompNewExefsDir = p;
+  }
+
+  function fmtOffset(off: number | null): string {
+    return off === null ? '-' : `0x${off.toString(16).toUpperCase()}`;
+  }
+
   function stageFit(status: string): Fit {
     if (status === 'done') return 'ok';
     if (status === 'current') return 'warn';
@@ -88,13 +102,19 @@
   }
 
   const doc = $derived(studio.recompDoctorReport);
+  const importerBuild = $derived(studio.recompBuildImporterReport);
   const probe = $derived(studio.recompProbeReport);
   const ingest = $derived(studio.recompIngestReport);
   const survey = $derived(studio.recompSurveyReport);
   const pack = $derived(studio.recompPackReport);
+  const portReport = $derived(studio.recompPortReport);
   const diag = $derived(studio.recompDiagnoseReport);
   const guide = $derived(studio.recompGuide);
   const live = $derived(!studio.rehearseMode);
+  const nximportMissing = $derived(
+    Boolean(doc && doc.items.some((item) => item.id === 'nximport_cli' && !item.ok)),
+  );
+  const activeProjectDir = $derived((studio.activeProject?.projectDir ?? studio.projectDir).trim());
 </script>
 
 <div class="ks-work">
@@ -152,6 +172,30 @@
             {#if doc.hasTitleKeysBeside}
               <div class="meta">Detected title.keys beside prod.keys.</div>
             {/if}
+            {#if nximportMissing}
+              <div class="ks-line">
+                <span class="meta">nximport_cli binary is missing.</span>
+                <Button
+                  variant="pri"
+                  class="sm"
+                  disabled={studio.recompBusy}
+                  onclick={() => void studio.buildRecompImporter()}
+                >
+                  {live ? 'Build nximport_cli' : 'Plan nximport_cli build'}
+                </Button>
+              </div>
+            {/if}
+          {/if}
+          {#if importerBuild}
+            <div class="meta mono">
+              Build dir: {importerBuild.buildDir}
+              {#if importerBuild.generator} | generator: {importerBuild.generator}{/if}
+              {#if importerBuild.binaryPath} | binary: {importerBuild.binaryPath}{/if}
+            </div>
+            <pre class="ks-code">{importerBuild.plannedCommands.join('\n')}</pre>
+            {#each importerBuild.warnings as w, idx (`imp-w-${idx}`)}
+              <div class="meta">{w}</div>
+            {/each}
           {/if}
         </div>
       </div>
@@ -251,6 +295,9 @@
                 </div>
               {/each}
             </div>
+            {#if survey.profileGuessLines?.length}
+              <pre class="ks-code">{survey.profileGuessLines.join('\n')}</pre>
+            {/if}
           {/if}
           {#if pack}
             <div class="meta mono">
@@ -300,6 +347,60 @@
                 <span>{act.action}</span>
                 <span class="meta">{act.reason}</span>
               </div>
+            {/each}
+          {/if}
+        </div>
+      </div>
+
+      <div class="ks-box">
+        <div class="ks-bh">
+          <span class="h3">5. Update Porting (old ExeFS to new ExeFS)</span>
+          <span class="meta push">
+            {activeProjectDir ? `Project: ${activeProjectDir}` : 'Open or init a kit project first'}
+          </span>
+          <Button
+            variant="pri"
+            class="sm"
+            disabled={studio.recompBusy || !studio.recompOldExefsDir.trim() || !studio.recompNewExefsDir.trim() || !activeProjectDir}
+            onclick={() => void studio.runRecompPortUpdate()}
+          >
+            {live ? 'Port Update' : 'Plan Port Update'}
+          </Button>
+        </div>
+        <div class="ks-pad">
+          <div class="grid2">
+            <div class="ks-pick">
+              <Field label="Old ExeFS / dump folder" bind:value={studio.recompOldExefsDir} mono placeholder="work/v1.0.0/exefs" />
+              <Button onclick={pickOldExefs}>Browse</Button>
+            </div>
+            <div class="ks-pick">
+              <Field label="New ExeFS / dump folder" bind:value={studio.recompNewExefsDir} mono placeholder="work/v1.0.4/exefs" />
+              <Button onclick={pickNewExefs}>Browse</Button>
+            </div>
+          </div>
+          <Field label="Target version label (optional)" bind:value={studio.recompPortVersion} mono placeholder="1.0.4" />
+          {#if portReport}
+            <div class="meta mono">
+              Build IDs: {portReport.oldBuildId16 ?? 'unknown'} -> {portReport.newBuildId16 ?? 'unknown'}
+              | patches check: {portReport.patchesAfter.matchedCount} matched, {portReport.patchesAfter.failedCount} failed
+            </div>
+            <pre class="ks-code">{portReport.buildTomlSnippet}</pre>
+            {#if portReport.plannedCommands.length > 0}
+              <pre class="ks-code">{portReport.plannedCommands.join('\n')}</pre>
+            {/if}
+            {#if portReport.portedItems.length > 0}
+              <div class="ks-box">
+                {#each portReport.portedItems as item, idx (`${item.id}-${idx}`)}
+                  <div class="ks-bl checkrow">
+                    <span class="mono">{item.id} ({item.method})</span>
+                    <span class="mono">{fmtOffset(item.oldOffset)} -> {fmtOffset(item.newOffset)}</span>
+                    <span class="meta">{item.detail}</span>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+            {#each portReport.warnings as w, idx (`port-w-${idx}`)}
+              <div class="meta">{w}</div>
             {/each}
           {/if}
         </div>

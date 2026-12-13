@@ -98,7 +98,53 @@ export interface RecompSurveyReport {
   insnCounts: Record<string, number>;
   symsSummary: string[];
   loaderSummary: string[];
+  profileGuessLines: string[];
   checklist: SurveyChecklistItem[];
+  plannedCommands: string[];
+  warnings: string[];
+}
+
+export interface RecompBuildImporterOptions {
+  buildDir: string | null;
+  dryRun: boolean;
+}
+
+export interface RecompBuildImporterReport {
+  ok: boolean;
+  dryRun: boolean;
+  generator: string | null;
+  buildDir: string;
+  binaryPath: string | null;
+  plannedCommands: string[];
+  notes: string[];
+  warnings: string[];
+}
+
+export interface RecompPortUpdateOptions {
+  oldExefsDir: string;
+  newExefsDir: string;
+  projectDir: string;
+  versionLabel: string | null;
+  dryRun: boolean;
+}
+
+export interface PortedOffsetItem {
+  id: string;
+  kind: string;
+  oldOffset: number;
+  newOffset: number | null;
+  method: string;
+  detail: string;
+}
+
+export interface RecompPortUpdateReport {
+  ok: boolean;
+  dryRun: boolean;
+  oldBuildId16: string | null;
+  newBuildId16: string | null;
+  portedItems: PortedOffsetItem[];
+  patchesAfter: PatchesCheckReport;
+  buildTomlSnippet: string;
   plannedCommands: string[];
   warnings: string[];
 }
@@ -696,10 +742,12 @@ export interface StudioBackend {
   recompEnvGet(): Promise<RecompEnvConfig>;
   recompEnvSet(env: RecompEnvConfig): Promise<RecompEnvConfig>;
   recompDoctor(): Promise<RecompDoctorReport>;
+  recompBuildImporter(opts: RecompBuildImporterOptions): Promise<RecompBuildImporterReport>;
   recompProbe(inputs: string[]): Promise<RecompProbeReport>;
   recompIngest(opts: RecompIngestOptions): Promise<RecompIngestReport>;
   recompSurvey(opts: RecompSurveyOptions): Promise<RecompSurveyReport>;
   recompPack(opts: RecompPackOptions): Promise<RecompPackReport>;
+  recompPortUpdate(opts: RecompPortUpdateOptions): Promise<RecompPortUpdateReport>;
   recompDiagnose(opts: RecompDiagnoseOptions): Promise<RecompDiagnoseReport>;
   recompNext(projectDir: string | null, workDir: string | null): Promise<RecompGuideReport>;
 }

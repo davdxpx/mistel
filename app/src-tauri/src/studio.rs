@@ -32,11 +32,13 @@ use mistel_core::project::{
     ProjectInitOptions, ProjectInitReport,
 };
 use mistel_core::recomp::{
-    load_recomp_env, recomp_diagnose, recomp_doctor, recomp_ingest, recomp_next, recomp_pack,
-    recomp_probe, recomp_survey, save_recomp_env, RecompDiagnoseOptions, RecompDiagnoseReport,
-    RecompDoctorReport, RecompEnvConfig, RecompGuideReport, RecompIngestOptions,
-    RecompIngestReport, RecompPackOptions, RecompPackReport, RecompProbeReport,
-    RecompSurveyOptions, RecompSurveyReport, SystemRecompRunner,
+    load_recomp_env, recomp_build_importer, recomp_diagnose, recomp_doctor, recomp_ingest,
+    recomp_next, recomp_pack, recomp_port_update, recomp_probe, recomp_survey, save_recomp_env,
+    RecompBuildImporterOptions, RecompBuildImporterReport, RecompDiagnoseOptions,
+    RecompDiagnoseReport, RecompDoctorReport, RecompEnvConfig, RecompGuideReport,
+    RecompIngestOptions, RecompIngestReport, RecompPackOptions, RecompPackReport,
+    RecompPortUpdateOptions, RecompPortUpdateReport, RecompProbeReport, RecompSurveyOptions,
+    RecompSurveyReport, SystemRecompRunner,
 };
 use mistel_core::targets::{
     peanuts::PeanutsTarget, TargetInfo, TargetRegistry, UniversalExportReport,
@@ -975,6 +977,18 @@ pub async fn studio_recomp_doctor(app: AppHandle) -> CoreResult<RecompDoctorRepo
 }
 
 #[tauri::command]
+pub async fn studio_recomp_build_importer(
+    app: AppHandle,
+    opts: RecompBuildImporterOptions,
+) -> CoreResult<RecompBuildImporterReport> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || {
+        recomp_build_importer(&load_recomp_env(&dir)?, &opts, &SystemRecompRunner)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn studio_recomp_probe(
     app: AppHandle,
     inputs: Vec<PathBuf>,
@@ -1008,6 +1022,16 @@ pub async fn studio_recomp_pack(
 ) -> CoreResult<RecompPackReport> {
     let dir = config_dir(&app)?;
     blocking_core(move || recomp_pack(&load_recomp_env(&dir)?, &opts, &SystemRecompRunner)).await
+}
+
+#[tauri::command]
+pub async fn studio_recomp_port_update(
+    app: AppHandle,
+    opts: RecompPortUpdateOptions,
+) -> CoreResult<RecompPortUpdateReport> {
+    let dir = config_dir(&app)?;
+    blocking_core(move || recomp_port_update(&load_recomp_env(&dir)?, &opts, &SystemRecompRunner))
+        .await
 }
 
 #[tauri::command]
