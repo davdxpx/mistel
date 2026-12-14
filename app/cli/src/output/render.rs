@@ -144,12 +144,11 @@ fn compute_column_widths(columns: &[Column], rows: &[Vec<Cell>], max_width: usiz
             if calc_total(&widths) <= max_width {
                 break;
             }
-            let min_w = columns[idx]
-                .min_width
-                .min(display_len(&columns[idx].header));
+            let min_w = columns[idx].min_width;
             if widths[idx] > min_w {
                 widths[idx] -= 1;
                 shrank = true;
+                break;
             }
         }
         if !shrank {

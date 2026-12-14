@@ -286,6 +286,7 @@ impl OutputContext {
         }
     }
 
+    #[cfg(test)]
     pub fn plain() -> Self {
         Self {
             format: OutputFormat::Table,

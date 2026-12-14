@@ -7,7 +7,7 @@ pub mod help;
 pub mod helpers;
 pub mod spec;
 
-pub use args::{levenshtein, parse_global_args, suggest_commands, GlobalOpts};
+pub use args::{parse_global_args, suggest_commands};
 pub use completion::generate_completion;
 pub use exit::{exit_code, EXIT_FAIL, EXIT_OK, EXIT_POLICY, EXIT_PREREQ, EXIT_USAGE};
 pub use help::{render_command_help, render_group_help, render_root_help};

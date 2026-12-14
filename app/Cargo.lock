@@ -4122,6 +4122,7 @@ name = "mistel-cli"
 version = "0.2.0"
 dependencies = [
  "mistel-core",
+ "mistel-runtime",
  "mncf",
  "serde",
  "serde_json",
