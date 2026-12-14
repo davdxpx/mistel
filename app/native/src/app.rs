@@ -890,6 +890,7 @@ impl MistelApp {
                 return;
             }
             if self.state.screen == ScreenId::Projects
+                && !self.state.projects_ui.release_studio_open
                 && self.state.projects_ui.workspace_tab == WorkspaceTab::FilePreview
                 && self.state.projects_ui.project.is_some()
             {
@@ -963,28 +964,41 @@ impl MistelApp {
                 cx.notify();
                 return;
             }
+            if self.state.screen == ScreenId::Projects && self.state.projects_ui.release_studio_open
+            {
+                self.state.projects_ui.release_studio_open = false;
+                cx.notify();
+                return;
+            }
         }
 
+        let active_input = self.state.active_input;
         if let Some(field) = self.state.active_field_mut() {
-            if field.handle_key(event, cx) {
-                match self.state.active_input {
-                    Some(crate::state::InputId::EditorSource) => {
-                        if let Some(tab) = self
-                            .state
-                            .editor_ui
-                            .tabs
-                            .get_mut(self.state.editor_ui.active_tab)
-                        {
-                            tab.dirty = true;
-                            tab.parsed = Some(mistel_runtime::editor::parse(&tab.source.value));
+            match field.handle_key_edit(event, cx) {
+                crate::text_input::KeyOutcome::TextChanged => {
+                    match active_input {
+                        Some(crate::state::InputId::EditorSource) => {
+                            if let Some(tab) = self
+                                .state
+                                .editor_ui
+                                .tabs
+                                .get_mut(self.state.editor_ui.active_tab)
+                            {
+                                tab.dirty = true;
+                                tab.parsed = Some(mistel_runtime::editor::parse(&tab.source.value));
+                            }
                         }
+                        Some(crate::state::InputId::ProjectsFileEditor) => {
+                            self.state.projects_ui.file_dirty = true;
+                        }
+                        _ => {}
                     }
-                    Some(crate::state::InputId::ProjectsFileEditor) => {
-                        self.state.projects_ui.file_dirty = true;
-                    }
-                    _ => {}
+                    cx.notify();
                 }
-                cx.notify();
+                crate::text_input::KeyOutcome::CursorMoved => {
+                    cx.notify();
+                }
+                crate::text_input::KeyOutcome::None => {}
             }
             return;
         }

@@ -18,7 +18,7 @@ use crate::motion;
 use crate::screens::projects::refresh_export_preflight;
 use crate::setup::SegmentExt;
 use crate::state::{InputId, WorkspaceTab};
-use crate::text_input::render_text_field;
+use crate::text_input::{render_code_editor, render_text_field};
 use crate::theme::{DensityMetrics, Palette};
 
 const MAX_EDITABLE_BYTES: usize = 512 * 1024;
@@ -139,6 +139,25 @@ fn build_patch_op_block(
         _ => {}
     }
     block
+}
+
+fn lang_label_for_rel(rel: &str) -> &'static str {
+    let lower = rel.to_ascii_lowercase();
+    if lower.ends_with(".toml") {
+        "TOML"
+    } else if lower.ends_with(".py") {
+        "Python"
+    } else if lower.ends_with(".tsv") {
+        "TSV"
+    } else if lower.ends_with(".md") {
+        "Markdown"
+    } else if lower.ends_with(".json") {
+        "JSON"
+    } else if lower.ends_with(".mncf") {
+        "MNCF"
+    } else {
+        "Text"
+    }
 }
 
 /// Loads a project-relative text file into `projects_ui.file_preview` and `file_editor`.
@@ -336,7 +355,7 @@ pub fn render_tab_file(
     };
     let stats_chip = tag_chip(format!("{line_count} lines | {byte_len} B"), mono, p);
 
-    let open_rel_editor = full;
+    let open_rel_editor = full.clone();
     let pdir_revert = pdir.clone();
     let rel_revert = rel.clone();
     let pdir_reload = pdir;
@@ -515,18 +534,25 @@ pub fn render_tab_file(
         )
     });
 
-    let editor_field = render_text_field(
-        "proj-file-editor-fld",
+    let lang = lang_label_for_rel(&full.to_string_lossy());
+    let entity_click = cx.entity().downgrade();
+    let editor_view = render_code_editor(
+        "proj-file-editor",
         &app.state.projects_ui.file_editor,
         app.state.active_input == Some(InputId::ProjectsFileEditor),
-        Some(mono),
-        None,
+        mono,
+        lang,
         p,
-        focus_input(cx, InputId::ProjectsFileEditor),
-    )
-    .flex_1()
-    .min_h_0()
-    .overflow_y_scroll();
+        move |line, col, window, cx| {
+            let _ = entity_click.update(cx, |this, cx| {
+                let focus = this.focus_handle.clone();
+                window.focus(&focus, cx);
+                this.state.active_input = Some(InputId::ProjectsFileEditor);
+                this.state.projects_ui.file_editor.set_line_col(line, col);
+                cx.notify();
+            });
+        },
+    );
 
     div()
         .size_full()
@@ -535,16 +561,7 @@ pub fn render_tab_file(
         .flex_col()
         .child(toolbar)
         .when_some(conflict_banner, |d, banner| d.child(banner))
-        .child(
-            div()
-                .id("proj-file-editor-wrap")
-                .flex_1()
-                .min_h_0()
-                .p_4()
-                .flex()
-                .flex_col()
-                .child(editor_field),
-        )
+        .child(div().flex_1().min_h_0().w_full().child(editor_view))
 }
 
 /// Renders the Typed Patch Ops (`profile/patches.toml`) verification, builder, and inspector tab.

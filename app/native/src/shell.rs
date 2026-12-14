@@ -2525,6 +2525,8 @@ impl MistelApp {
             .unwrap_or_else(|| "project".to_string());
         let work_val = self.state.projects_ui.work_dir.value.trim().to_string();
         let pack_inputs = self.state.projects_ui.new_proj_inputs.clone();
+        let pack_updates = self.state.projects_ui.pack_update_inputs.clone();
+        let pack_any_ver = self.state.projects_ui.pack_any_version;
         let code_only = self.state.projects_ui.pack_code_only;
         let pack_dry = self.state.projects_ui.pack_dry_run;
         let smoke_dry = self.state.projects_ui.smoke_dry_run;
@@ -2646,123 +2648,269 @@ impl MistelApp {
             }
             ProjectDialogKind::BuildPack => {
                 let source_summary = if !pack_inputs.is_empty() {
-                    format!("{} game file(s) selected", pack_inputs.len())
+                    format!("{} base input file(s) selected", pack_inputs.len())
                 } else if !work_val.is_empty() {
                     work_val.clone()
                 } else if let Some(ref d) = linked_dump {
                     d.clone()
                 } else {
-                    "Pick .nsp/.xci/.nup files or a decrypted dump below".to_string()
+                    "Pick base .nsp/.xci/.nup file or a decrypted dump below".to_string()
+                };
+                let updates_summary = if pack_updates.is_empty() {
+                    "No update .nsp/.xci files added (add update NSP/XCI for multi-version compatibility).".to_string()
+                } else {
+                    format!(
+                        "{} update file(s) will be packed alongside base",
+                        pack_updates.len()
+                    )
                 };
                 let work_out = self.state.paths.data_dir.join("work").join(&proj_slug);
 
-                body = body.child(
-                    rule_box(p)
-                        .child(row_line_icon(
-                            Some(Icon::Folder),
-                            "Pack Input Source",
-                            source_summary,
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(btn_icon(
-                                    "dlg-pa-pick-files",
-                                    Some(Icon::Plus),
-                                    "Pick .nsp/.xci...",
-                                    BtnVariant::Secondary,
+                let mut box_card = rule_box(p)
+                    .child(row_line_icon(
+                        Some(Icon::Folder),
+                        "Base Game Source",
+                        source_summary,
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(btn_icon(
+                                "dlg-pa-pick-files",
+                                Some(Icon::Plus),
+                                "Pick Base (.nsp/.xci)...",
+                                BtnVariant::Secondary,
+                                None,
+                                false,
+                                p,
+                                dm,
+                                &mono,
+                                cx.listener(|this, _, _, cx| {
+                                    this.spawn_pick_files(
+                                        "Pick base .nsp, .xci, or .nup inputs",
+                                        "Switch Game Files",
+                                        &["nsp", "xci", "nup"],
+                                        cx,
+                                        |app, paths, _cx| {
+                                            app.state.projects_ui.new_proj_inputs = paths;
+                                        },
+                                    );
+                                }),
+                            ))
+                            .child(btn_icon(
+                                "dlg-pa-pick-dump",
+                                Some(Icon::Folder),
+                                "Dump...",
+                                BtnVariant::Secondary,
+                                None,
+                                false,
+                                p,
+                                dm,
+                                &mono,
+                                cx.listener(|this, _, _, cx| {
+                                    this.spawn_pick_folder(
+                                        "Choose dump or work folder",
+                                        cx,
+                                        |app, folder, _cx| {
+                                            app.state.projects_ui.new_proj_inputs.clear();
+                                            app.state
+                                                .projects_ui
+                                                .work_dir
+                                                .set_value(folder.display().to_string());
+                                        },
+                                    );
+                                }),
+                            ))
+                            .into_any_element(),
+                        p,
+                        dm,
+                    ))
+                    .child(row_line_icon(
+                        Some(Icon::Update),
+                        "Game Update File(s) (.nsp / .xci)",
+                        updates_summary,
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when(!pack_updates.is_empty(), |d| {
+                                d.child(btn_icon(
+                                    "dlg-pa-clear-updates",
+                                    None,
+                                    "Clear",
+                                    BtnVariant::Ghost,
                                     None,
                                     false,
                                     p,
                                     dm,
                                     &mono,
                                     cx.listener(|this, _, _, cx| {
-                                        this.spawn_pick_files(
-                                            "Pick .nsp, .xci, or .nup inputs",
-                                            "Switch Game Files",
-                                            &["nsp", "xci", "nup"],
-                                            cx,
-                                            |app, paths, _cx| {
-                                                app.state.projects_ui.new_proj_inputs = paths;
-                                            },
-                                        );
+                                        this.state.projects_ui.pack_update_inputs.clear();
+                                        cx.notify();
                                     }),
                                 ))
-                                .child(btn_icon(
-                                    "dlg-pa-pick-dump",
-                                    Some(Icon::Folder),
-                                    "Dump...",
-                                    BtnVariant::Secondary,
-                                    None,
-                                    false,
-                                    p,
-                                    dm,
-                                    &mono,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.spawn_pick_folder(
-                                            "Choose dump or work folder",
-                                            cx,
-                                            |app, folder, _cx| {
-                                                app.state.projects_ui.new_proj_inputs.clear();
-                                                app.state
+                            })
+                            .child(btn_icon(
+                                "dlg-pa-add-updates",
+                                Some(Icon::Plus),
+                                "Add Update...",
+                                BtnVariant::Secondary,
+                                None,
+                                false,
+                                p,
+                                dm,
+                                &mono,
+                                cx.listener(|this, _, _, cx| {
+                                    this.spawn_pick_files(
+                                        "Add Switch game update .nsp or .xci files",
+                                        "Switch Update Files",
+                                        &["nsp", "xci"],
+                                        cx,
+                                        |app, paths, _cx| {
+                                            for path in paths {
+                                                if !app
+                                                    .state
                                                     .projects_ui
-                                                    .work_dir
-                                                    .set_value(folder.display().to_string());
-                                            },
-                                        );
-                                    }),
-                                ))
-                                .into_any_element(),
-                            p,
-                            dm,
-                        ))
-                        .child(row_line_icon(
-                            Some(Icon::Shield),
-                            "Work & Cache Directory",
-                            work_out.display().to_string(),
-                            tag_chip("Local only", &mono, p).into_any_element(),
-                            p,
-                            dm,
-                        ))
-                        .child(row_line_icon(
-                            Some(Icon::Tools),
-                            "Code-only rewrite (--code-only)",
-                            "Skip full shader translation during quick code iteration.",
-                            toggle_switch(
-                                "dlg-pa-code-only",
-                                code_only,
-                                p,
-                                motion_mode,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.projects_ui.pack_code_only =
-                                        !this.state.projects_ui.pack_code_only;
-                                    cx.notify();
+                                                    .pack_update_inputs
+                                                    .contains(&path)
+                                                {
+                                                    app.state
+                                                        .projects_ui
+                                                        .pack_update_inputs
+                                                        .push(path);
+                                                }
+                                            }
+                                        },
+                                    );
                                 }),
-                            )
+                            ))
                             .into_any_element(),
+                        p,
+                        dm,
+                    ));
+
+                for (u_idx, up_path) in pack_updates.iter().enumerate() {
+                    let up_name = up_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("update.nsp")
+                        .to_string();
+                    let up_full = up_path.display().to_string();
+                    box_card = box_card.child(row_line_icon(
+                        Some(Icon::File),
+                        up_name,
+                        up_full,
+                        btn_icon(
+                            ("dlg-pa-rm-upd", u_idx),
+                            Some(Icon::WinClose),
+                            "",
+                            BtnVariant::Ghost,
+                            None,
+                            false,
                             p,
                             dm,
-                        ))
-                        .child(row_line_icon(
-                            Some(Icon::Eye),
-                            "Dry run (plan commands only)",
-                            "Validate toolchain invocation and print planned command in Console.",
-                            toggle_switch(
-                                "dlg-pa-pack-dry",
-                                pack_dry,
+                            &mono,
+                            cx.listener(move |this, _, _, cx| {
+                                if u_idx < this.state.projects_ui.pack_update_inputs.len() {
+                                    this.state.projects_ui.pack_update_inputs.remove(u_idx);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                        p,
+                        dm,
+                    ));
+                }
+
+                box_card = box_card
+                    .child(row_line_icon(
+                        Some(Icon::Shield),
+                        "Allow any 64-bit game version (--any-version)",
+                        "Pack without locking strictly to v0 so multi-version builds stay compatible.",
+                        toggle_switch(
+                            "dlg-pa-any-ver",
+                            pack_any_ver,
+                            p,
+                            motion_mode,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.projects_ui.pack_any_version =
+                                    !this.state.projects_ui.pack_any_version;
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                        p,
+                        dm,
+                    ))
+                    .child(row_line_icon(
+                        Some(Icon::Filter),
+                        "Target Update Version (--update, optional)",
+                        "Leave blank to auto-detect update version from added files.",
+                        div()
+                            .w(px(210.0))
+                            .child(render_text_field(
+                                "dlg-pa-upd-ver",
+                                &self.state.projects_ui.pack_update_version,
+                                self.state.active_input
+                                    == Some(InputId::ProjectsPackUpdateVersion),
+                                Some(&mono),
+                                None,
                                 p,
-                                motion_mode,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.projects_ui.pack_dry_run =
-                                        !this.state.projects_ui.pack_dry_run;
-                                    cx.notify();
-                                }),
-                            )
+                                focus_input(cx, InputId::ProjectsPackUpdateVersion),
+                            ))
                             .into_any_element(),
+                        p,
+                        dm,
+                    ))
+                    .child(row_line_icon(
+                        Some(Icon::Shield),
+                        "Work & Cache Directory",
+                        work_out.display().to_string(),
+                        tag_chip("Local only", &mono, p).into_any_element(),
+                        p,
+                        dm,
+                    ))
+                    .child(row_line_icon(
+                        Some(Icon::Tools),
+                        "Code-only rewrite (--code-only)",
+                        "Skip full shader translation during quick code iteration.",
+                        toggle_switch(
+                            "dlg-pa-code-only",
+                            code_only,
                             p,
-                            dm,
-                        )),
-                );
+                            motion_mode,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.projects_ui.pack_code_only =
+                                    !this.state.projects_ui.pack_code_only;
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                        p,
+                        dm,
+                    ))
+                    .child(row_line_icon(
+                        Some(Icon::Eye),
+                        "Dry run (plan commands only)",
+                        "Validate toolchain invocation and print planned command in Console.",
+                        toggle_switch(
+                            "dlg-pa-pack-dry",
+                            pack_dry,
+                            p,
+                            motion_mode,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.projects_ui.pack_dry_run =
+                                    !this.state.projects_ui.pack_dry_run;
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                        p,
+                        dm,
+                    ));
+
+                body = body.child(box_card);
             }
             ProjectDialogKind::SmokeTest => {
                 let sel_id = self.state.projects_ui.selected_target_id.clone();
@@ -2955,6 +3103,15 @@ impl MistelApp {
         let dump = self.state.projects_ui.dump_dir.value.trim().to_string();
         let linked = proj_snap.dump.path.clone().filter(|s| !s.trim().is_empty());
         let picked_inputs = self.state.projects_ui.new_proj_inputs.clone();
+        let pack_updates = self.state.projects_ui.pack_update_inputs.clone();
+        let pack_update_ver_raw = self
+            .state
+            .projects_ui
+            .pack_update_version
+            .value
+            .trim()
+            .to_string();
+        let pack_any_version = self.state.projects_ui.pack_any_version;
         let code_only = self.state.projects_ui.pack_code_only;
         let pack_dry_run = self.state.projects_ui.pack_dry_run;
         let smoke_dry_run = self.state.projects_ui.smoke_dry_run;
@@ -3065,7 +3222,16 @@ impl MistelApp {
                         }
                         ProjectDialogKind::BuildPack => {
                             let env = load_recomp_env(&cfg_dir).map_err(|e| e.to_string())?;
-                            let pack_in: Vec<PathBuf> = if !picked_inputs.is_empty() {
+                            let update_version = if pack_update_ver_raw.is_empty() {
+                                None
+                            } else {
+                                Some(
+                                    pack_update_ver_raw
+                                        .parse::<u32>()
+                                        .map_err(|_| format!("Invalid update version integer: {pack_update_ver_raw:?}"))?,
+                                )
+                            };
+                            let mut pack_in: Vec<PathBuf> = if !picked_inputs.is_empty() {
                                 picked_inputs
                             } else {
                                 let candidate = [
@@ -3077,10 +3243,15 @@ impl MistelApp {
                                 .flatten()
                                 .find(|p| p.exists())
                                 .ok_or_else(|| {
-                                    "No .nsp/.xci/.nup files or dump folder selected. Open Build and pick game inputs first.".to_string()
+                                    "No .nsp/.xci/.nup files or dump folder selected. Open Build and pick base game inputs first.".to_string()
                                 })?;
                                 vec![candidate]
                             };
+                            for up in pack_updates {
+                                if !pack_in.contains(&up) {
+                                    pack_in.push(up);
+                                }
+                            }
                             let work_out = data_dir.join("work").join(&slug);
                             std::fs::create_dir_all(&work_out).map_err(|e| e.to_string())?;
                             let nup_dest = work_out.join("pack.nup");
@@ -3089,8 +3260,8 @@ impl MistelApp {
                                 &RecompPackOptions {
                                     inputs: pack_in,
                                     nup_out: Some(nup_dest.clone()),
-                                    update_version: None,
-                                    any_version: false,
+                                    update_version,
+                                    any_version: pack_any_version,
                                     code_only,
                                     dry_run: pack_dry_run,
                                 },
@@ -3223,6 +3394,7 @@ impl MistelApp {
                         app.state.projects_ui.lab_targets = targets;
                         app.state.projects_ui.smoke_report = Some(report);
                         app.state.projects_ui.workspace_tab = WorkspaceTab::Lab;
+                        app.state.projects_ui.release_studio_open = false;
                         app.state.push_activity(Fit::Ok, "smoke", msg.clone());
                         app.state.set_toast(Fit::Ok, msg);
                     }

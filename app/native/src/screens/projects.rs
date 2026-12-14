@@ -327,7 +327,7 @@ fn render_workspace_bar(
     let dump_ok = proj.dump.state == DumpLinkState::Linked;
     let busy = app.state.projects_ui.busy || app.state.projects_ui.export_busy;
     let motion_mode = app.state.settings.motion;
-    let on_release = app.state.projects_ui.workspace_tab == WorkspaceTab::Release;
+    let on_release = app.state.projects_ui.release_studio_open;
 
     div()
         .w_full()
@@ -467,9 +467,9 @@ fn render_workspace_bar(
                     "wb-open-release",
                     Some(Icon::Release),
                     if on_release {
-                        "Release Studio"
+                        "Back to Editor"
                     } else {
-                        "Export"
+                        "Release Studio"
                     },
                     if on_release {
                         BtnVariant::Secondary
@@ -482,8 +482,12 @@ fn render_workspace_bar(
                     dm,
                     mono,
                     cx.listener(|this, _, _, cx| {
-                        this.state.projects_ui.workspace_tab = WorkspaceTab::Release;
-                        refresh_export_preflight(this);
+                        this.state.projects_ui.release_studio_open =
+                            !this.state.projects_ui.release_studio_open;
+                        if this.state.projects_ui.release_studio_open {
+                            this.state.projects_ui.export_target = "peanuts".to_string();
+                            refresh_export_preflight(this);
+                        }
                         cx.notify();
                     }),
                 ))
@@ -499,6 +503,7 @@ fn render_workspace_bar(
                     mono,
                     cx.listener(|this, _, _, cx| {
                         this.state.projects_ui.project = None;
+                        this.state.projects_ui.release_studio_open = false;
                         this.state.projects_ui.tree_files.clear();
                         this.state.projects_ui.file_snapshot.clear();
                         cx.notify();
@@ -589,6 +594,7 @@ fn render_file_explorer(
                     &rel,
                 );
                 this.state.projects_ui.workspace_tab = WorkspaceTab::FilePreview;
+                this.state.projects_ui.release_studio_open = false;
                 cx.notify();
             }));
         }
@@ -649,6 +655,75 @@ fn render_center_pane(
     motion_mode: mistel_runtime::settings::MotionMode,
     cx: &mut Context<MistelApp>,
 ) -> Div {
+    if app.state.projects_ui.release_studio_open {
+        let header = div()
+            .h(px(40.0))
+            .px_4()
+            .border_b_1()
+            .border_color(p.rule)
+            .bg(p.wash)
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon(Icon::Release, 15.0, p.ink))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.ink)
+                            .child("Release Studio"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.ink3)
+                            .child("Preflight, sign, and bundle your Peanuts Native Kit (.pnk)"),
+                    ),
+            )
+            .child(btn_icon(
+                "rel-back-to-ws",
+                Some(Icon::ArrowLeft),
+                "Back to Workspace",
+                BtnVariant::Secondary,
+                Some("Esc"),
+                false,
+                p,
+                dm,
+                mono,
+                cx.listener(|this, _, _, cx| {
+                    this.state.projects_ui.release_studio_open = false;
+                    cx.notify();
+                }),
+            ));
+
+        let release_body = motion::reveal(
+            div()
+                .id("ws-release-body")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(render_tab_release(app, proj, p, dm, mono, motion_mode, cx)),
+            "ws-release-anim",
+            motion_mode,
+        );
+
+        return div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .bg(p.paper)
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(release_body);
+    }
+
     let tab = app.state.projects_ui.workspace_tab;
     let tab_bar = segment(
         "proj-ws-tabs",
@@ -659,16 +734,12 @@ fn render_center_pane(
             (WorkspaceTab::Display, "Display"),
             (WorkspaceTab::Content, "Content"),
             (WorkspaceTab::Lab, "Lab"),
-            (WorkspaceTab::Release, "Export"),
         ],
         tab,
         p,
         motion_mode,
         cx.listener_val(|this, val: WorkspaceTab, _, cx| {
             this.state.projects_ui.workspace_tab = val;
-            if val == WorkspaceTab::Release {
-                refresh_export_preflight(this);
-            }
             cx.notify();
         }),
     );
@@ -690,7 +761,6 @@ fn render_center_pane(
         WorkspaceTab::Lab => {
             crate::screens::projects_lab::render_tab_lab(app, proj, p, dm, mono, cx)
         }
-        WorkspaceTab::Release => render_tab_release(app, proj, p, dm, mono, motion_mode, cx),
     };
 
     let revealed = motion::reveal(
@@ -1002,6 +1072,8 @@ pub fn sync_after_project_loaded(app: &mut MistelApp) {
     app.state.projects_ui.export_preview = None;
     app.state.projects_ui.export_verify = None;
     app.state.projects_ui.export_busy = false;
+    app.state.projects_ui.release_studio_open = false;
+    app.state.projects_ui.export_target = "peanuts".to_string();
     app.state.projects_ui.export_out_path.set_value("");
     let default_rel = if pdir.join("mistel.toml").is_file() {
         "mistel.toml"
@@ -1154,12 +1226,7 @@ fn render_tab_release(
     motion_mode: mistel_runtime::settings::MotionMode,
     cx: &mut Context<MistelApp>,
 ) -> Div {
-    let target = app.state.projects_ui.export_target.as_str();
-    let target_val: &'static str = if target.eq_ignore_ascii_case("mnmf") {
-        "mnmf"
-    } else {
-        "peanuts"
-    };
+    let target = "peanuts";
     let active_kid = app.state.active_signing_key.clone();
     let key_rows = app.state.settings_ui.key_rows.clone();
     let cert_path = app.state.projects_ui.export_cert_path.clone();
@@ -1182,7 +1249,7 @@ fn render_tab_release(
         .collect();
 
     for (idx, k) in non_revoked.iter().enumerate() {
-        let is_sel = active_kid.as_ref() == Some(&k.info.key_id) && target_val == "peanuts";
+        let is_sel = active_kid.as_ref() == Some(&k.info.key_id);
         let kid = k.info.key_id.clone();
         signing_box = signing_box.child(
             list_row(
@@ -1214,83 +1281,82 @@ fn render_tab_release(
         );
     }
 
-    let unsigned_sel = active_kid.is_none() || target_val == "mnmf";
-    signing_box =
-        signing_box
-            .child(
-                list_row(
-                    "rel-key-unsigned",
-                    unsigned_sel,
-                    p,
-                    dm,
-                    cx.listener(|this, _, _, cx| {
-                        this.state.active_signing_key = None;
-                        cx.notify();
-                    }),
-                )
-                .child(icon(Icon::Shield, 14.0, p.ink3))
-                .child(div().flex_1().text_xs().text_color(p.ink2).child(
-                    if target_val == "mnmf" {
-                        "Unsigned mod package (.mnmf exports unsigned)"
-                    } else {
-                        "Unsigned export (local testing only)"
-                    },
-                )),
+    let unsigned_sel = active_kid.is_none();
+    signing_box = signing_box
+        .child(
+            list_row(
+                "rel-key-unsigned",
+                unsigned_sel,
+                p,
+                dm,
+                cx.listener(|this, _, _, cx| {
+                    this.state.active_signing_key = None;
+                    cx.notify();
+                }),
             )
-            .child(row_line_icon(
-                Some(Icon::Shield),
-                "Delegation Certificate (optional kit.cert)",
-                cert_path
-                    .as_ref()
-                    .map(|c| c.display().to_string())
-                    .unwrap_or_else(|| "None attached".to_string()),
+            .child(icon(Icon::Shield, 14.0, p.ink3))
+            .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .when(cert_path.is_some(), |d| {
-                        d.child(btn_icon(
-                            "rel-cert-clear",
-                            None,
-                            "Clear",
-                            BtnVariant::Ghost,
-                            None,
-                            false,
-                            p,
-                            dm,
-                            mono,
-                            cx.listener(|this, _, _, cx| {
-                                this.state.projects_ui.export_cert_path = None;
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .child(btn_icon(
-                        "rel-cert-pick",
-                        Some(Icon::Folder),
-                        "Select...",
-                        BtnVariant::Secondary,
+                    .flex_1()
+                    .text_xs()
+                    .text_color(p.ink2)
+                    .child("Unsigned export (local testing only)"),
+            ),
+        )
+        .child(row_line_icon(
+            Some(Icon::Shield),
+            "Delegation Certificate (optional kit.cert)",
+            cert_path
+                .as_ref()
+                .map(|c| c.display().to_string())
+                .unwrap_or_else(|| "None attached".to_string()),
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .when(cert_path.is_some(), |d| {
+                    d.child(btn_icon(
+                        "rel-cert-clear",
                         None,
-                        target_val != "peanuts",
+                        "Clear",
+                        BtnVariant::Ghost,
+                        None,
+                        false,
                         p,
                         dm,
                         mono,
                         cx.listener(|this, _, _, cx| {
-                            this.spawn_pick_file(
-                                "Select delegation certificate (kit.cert)",
-                                "Mistel Cert",
-                                &["cert", "toml"],
-                                cx,
-                                |app, path, _cx| {
-                                    app.state.projects_ui.export_cert_path = Some(path);
-                                },
-                            );
+                            this.state.projects_ui.export_cert_path = None;
+                            cx.notify();
                         }),
                     ))
-                    .into_any_element(),
-                p,
-                dm,
-            ));
+                })
+                .child(btn_icon(
+                    "rel-cert-pick",
+                    Some(Icon::Folder),
+                    "Select...",
+                    BtnVariant::Secondary,
+                    None,
+                    false,
+                    p,
+                    dm,
+                    mono,
+                    cx.listener(|this, _, _, cx| {
+                        this.spawn_pick_file(
+                            "Select delegation certificate (kit.cert)",
+                            "Mistel Cert",
+                            &["cert", "toml"],
+                            cx,
+                            |app, path, _cx| {
+                                app.state.projects_ui.export_cert_path = Some(path);
+                            },
+                        );
+                    }),
+                ))
+                .into_any_element(),
+            p,
+            dm,
+        ));
 
     let mut preflight_box = rule_box(p);
     if let Some(pf) = preflight {
@@ -1517,7 +1583,7 @@ fn render_tab_release(
                     div()
                         .text_xs()
                         .text_color(p.ink2)
-                        .child("Use Dry-Run Preview to compute deterministic module digests and verify the archive tree without writing to disk, or click Export & Verify to emit a clean .pnk / .mnmf bundle."),
+                        .child("Use Dry-Run Preview to compute deterministic module digests and verify the archive tree without writing to disk, or click Export & Verify to emit a clean signed or unsigned .pnk bundle."),
                 ),
         );
     }
@@ -1531,32 +1597,8 @@ fn render_tab_release(
         .gap_4()
         .child(section_head_icon(
             Some(Icon::Release),
-            "Target & Archive Path",
-            Some(
-                segment(
-                    "rel-target-seg",
-                    &[
-                        ("peanuts", "Peanuts Kit (.pnk)"),
-                        ("mnmf", "Mod Archive (.mnmf)"),
-                    ],
-                    target_val,
-                    p,
-                    motion_mode,
-                    cx.listener_val(|this, val: &'static str, _, cx| {
-                        this.state.projects_ui.export_target = val.to_string();
-                        if let Some(proj) = this.state.projects_ui.project.clone() {
-                            let def = default_export_path_for(&proj, val);
-                            this.state
-                                .projects_ui
-                                .export_out_path
-                                .set_value(def.display().to_string());
-                        }
-                        refresh_export_preflight(this);
-                        cx.notify();
-                    }),
-                )
-                .into_any_element(),
-            ),
+            "Peanuts Kit Archive (.pnk)",
+            Some(tag_chip("Peanuts Kit (.pnk)", mono, p).into_any_element()),
             p,
         ))
         .child(
@@ -1584,26 +1626,16 @@ fn render_tab_release(
                     dm,
                     mono,
                     cx.listener(move |this, _, _, cx| {
-                        let (ext, exts): (&str, &'static [&'static str]) = if this
-                            .state
-                            .projects_ui
-                            .export_target
-                            .eq_ignore_ascii_case("mnmf")
-                        {
-                            ("mnmf", &["mnmf"])
-                        } else {
-                            ("pnk", &["pnk"])
-                        };
-                        let default_name = default_export_path_for(&proj_browse, ext)
+                        let default_name = default_export_path_for(&proj_browse, target)
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("bundle.pnk")
                             .to_string();
                         this.spawn_save_file(
-                            "Choose export archive destination",
+                            "Choose Peanuts Kit destination (.pnk)",
                             default_name,
-                            "Mistel Archive",
-                            exts,
+                            "Peanuts Kit Archive",
+                            &["pnk"],
                             cx,
                             |app, dest, _cx| {
                                 app.state

@@ -13,7 +13,7 @@ use crate::icons::Icon;
 use crate::motion;
 use crate::setup::SegmentExt;
 use crate::state::{EditorTab, InputId, ResizeDrag};
-use crate::text_input::render_text_field;
+use crate::text_input::{render_code_editor, render_text_field};
 use crate::theme::{DensityMetrics, Palette};
 
 /// Saves the currently active editor tab to disk, prompting with an async save dialog if untitled.
@@ -685,17 +685,38 @@ fn render_main_pane(
             _ => state_badge(Fit::Off, format!("{line_count} lines"), p),
         };
 
-        let src_field = render_text_field(
-            "editor-src",
-            &tab.source,
-            app.state.active_input == Some(InputId::EditorSource),
-            Some(mono),
-            Some(460.0),
-            p,
-            focus_input(cx, InputId::EditorSource),
-        )
-        .items_start()
-        .overflow_y_scroll();
+        let entity_click = cx.entity().downgrade();
+        let src_field = div()
+            .w_full()
+            .h(px(460.0))
+            .rounded(px(6.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(p.rule)
+            .child(render_code_editor(
+                "editor-src",
+                &tab.source,
+                app.state.active_input == Some(InputId::EditorSource),
+                mono,
+                "MNCF",
+                p,
+                move |line, col, window, cx| {
+                    let _ = entity_click.update(cx, |this, cx| {
+                        let focus = this.focus_handle.clone();
+                        window.focus(&focus, cx);
+                        this.state.active_input = Some(InputId::EditorSource);
+                        if let Some(t) = this
+                            .state
+                            .editor_ui
+                            .tabs
+                            .get_mut(this.state.editor_ui.active_tab)
+                        {
+                            t.source.set_line_col(line, col);
+                        }
+                        cx.notify();
+                    });
+                },
+            ));
 
         return div()
             .flex_1()
