@@ -21,14 +21,13 @@ use mistel_runtime::updater::{self, UpdateCheckResult};
 use mistel_runtime::AppPaths;
 
 use crate::assets::FontSet;
-use crate::components::{icon_segment, toast_banner, Fit};
+use crate::components::{icon_segment, kbd_chip, toast_banner, Fit};
 use crate::icons::{icon, mistel_mark, Icon};
 use crate::motion;
 use crate::setup::SegmentExt;
 use crate::state::{
-    collect_project_snapshot, filter_palette_actions, AppDialog, AppStage, DrawerTab,
-    LastConsoleAction, MistelState, ResizeDrag, ScreenId, SettingsSection, StatusPopover,
-    WorkspaceTab,
+    collect_project_snapshot, AppDialog, AppStage, DrawerTab, LastConsoleAction, MistelState,
+    PaletteTarget, ResizeDrag, ScreenId, SettingsSection, StatusPopover, WorkspaceTab,
 };
 use crate::streaming::StreamingRecompRunner;
 use crate::theme::{DensityMetrics, Palette};
@@ -226,6 +225,30 @@ impl MistelApp {
                 if !ok {
                     break;
                 }
+            }
+        })
+        .detach();
+
+        // Lightweight caret blink driver: solid for 530ms on activity, blinks at 530ms when idle.
+        cx.spawn(async move |this, cx| {
+            let mut last_vis = true;
+            loop {
+                let res = this.update(cx, |app, cx| {
+                    let focused = app.state.active_input.is_some() || app.state.palette_open;
+                    let vis = app.state.caret_visible();
+                    if focused && vis != last_vis {
+                        cx.notify();
+                    }
+                    (focused, vis)
+                });
+                let Ok((focused, vis)) = res else {
+                    break;
+                };
+                last_vis = if focused { vis } else { false };
+                let sleep_ms = if focused { 100 } else { 400 };
+                cx.background_executor()
+                    .timer(Duration::from_millis(sleep_ms))
+                    .await;
             }
         })
         .detach();
@@ -816,6 +839,85 @@ impl MistelApp {
         cx.notify();
     }
 
+    pub fn run_palette_target(&mut self, target: PaletteTarget, cx: &mut Context<Self>) {
+        self.state.close_palette();
+        self.state.palette_selected = 0;
+        match target {
+            PaletteTarget::ProjectFile(rel) => {
+                if let Some(pdir) = self
+                    .state
+                    .projects_ui
+                    .project
+                    .as_ref()
+                    .map(|p| PathBuf::from(&p.project_dir))
+                {
+                    crate::screens::projects_code::load_project_file_into_editor(
+                        self,
+                        pdir.as_path(),
+                        &rel,
+                    );
+                    self.state.projects_ui.workspace_tab = WorkspaceTab::FilePreview;
+                    self.state.projects_ui.release_studio_open = false;
+                    self.state.set_mode(AppMode::Studio);
+                    self.state.go_screen(ScreenId::Projects);
+                }
+            }
+            PaletteTarget::EditorTab(idx) => {
+                if idx < self.state.editor_ui.tabs.len() {
+                    self.state.editor_ui.active_tab = idx;
+                    self.state.editor_ui.disasm_lines.clear();
+                    self.state.set_mode(AppMode::Studio);
+                    self.state.go_screen(ScreenId::Editor);
+                    crate::screens::editor::sync_form_name(self);
+                }
+            }
+            PaletteTarget::LibraryFile(idx) => {
+                if self
+                    .state
+                    .library_ui
+                    .index
+                    .as_ref()
+                    .is_some_and(|l| idx < l.files.len())
+                {
+                    self.state.library_ui.selected_idx = Some(idx);
+                    self.state.go_screen(ScreenId::Library);
+                }
+            }
+            PaletteTarget::Screen(scr) => {
+                match scr {
+                    ScreenId::Projects | ScreenId::Editor | ScreenId::Tools => {
+                        self.state.set_mode(AppMode::Studio);
+                    }
+                    ScreenId::Packs => {
+                        self.state.set_mode(AppMode::Player);
+                    }
+                    _ => {}
+                }
+                self.state.go_screen(scr);
+            }
+            PaletteTarget::Command(id) => match id {
+                "toggle-console" => self.state.toggle_drawer(),
+                "toggle-sidebar" => self.state.sidebar_collapsed = !self.state.sidebar_collapsed,
+                "open-release-studio" => {
+                    if self.state.projects_ui.project.is_some() {
+                        self.state.set_mode(AppMode::Studio);
+                        self.state.go_screen(ScreenId::Projects);
+                        self.state.projects_ui.release_studio_open = true;
+                        self.state.projects_ui.export_target = "peanuts".to_string();
+                        if matches!(self.state.active_drag, Some(ResizeDrag::Explorer { .. })) {
+                            self.state.active_drag = None;
+                        }
+                    }
+                }
+                other => {
+                    self.run_palette_action(other, cx);
+                    return;
+                }
+            },
+        }
+        cx.notify();
+    }
+
     fn handle_mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
@@ -907,12 +1009,17 @@ impl MistelApp {
                     cx.notify();
                 }
                 "backspace" => {
-                    self.state.palette_query.pop();
+                    if ctrl {
+                        self.state.palette_query.clear();
+                    } else {
+                        self.state.palette_query.pop();
+                    }
                     self.state.palette_selected = 0;
+                    self.state.reset_caret_blink();
                     cx.notify();
                 }
                 "up" => {
-                    let count = filter_palette_actions(&self.state.palette_query).len();
+                    let count = self.state.palette_entries().len();
                     if count > 0 {
                         self.state.palette_selected = self
                             .state
@@ -923,16 +1030,27 @@ impl MistelApp {
                     }
                 }
                 "down" => {
-                    let count = filter_palette_actions(&self.state.palette_query).len();
+                    let count = self.state.palette_entries().len();
                     if count > 0 {
                         self.state.palette_selected = (self.state.palette_selected + 1) % count;
                         cx.notify();
                     }
                 }
                 "enter" => {
-                    let items = filter_palette_actions(&self.state.palette_query);
-                    if let Some(act) = items.get(self.state.palette_selected) {
-                        self.run_palette_action(act.id, cx);
+                    let entries = self.state.palette_entries();
+                    if let Some(entry) = entries.get(self.state.palette_selected).cloned() {
+                        self.run_palette_target(entry.target, cx);
+                    }
+                }
+                _ if ctrl && key.eq_ignore_ascii_case("v") => {
+                    if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        let clean: String = clip.chars().filter(|c| !c.is_control()).collect();
+                        if !clean.is_empty() {
+                            self.state.palette_query.push_str(&clean);
+                            self.state.palette_selected = 0;
+                            self.state.reset_caret_blink();
+                            cx.notify();
+                        }
                     }
                 }
                 _ => {
@@ -940,6 +1058,7 @@ impl MistelApp {
                         if !ctrl && !ch.chars().any(char::is_control) {
                             self.state.palette_query.push_str(ch);
                             self.state.palette_selected = 0;
+                            self.state.reset_caret_blink();
                             cx.notify();
                         }
                     }
@@ -993,9 +1112,11 @@ impl MistelApp {
                         }
                         _ => {}
                     }
+                    self.state.reset_caret_blink();
                     cx.notify();
                 }
                 crate::text_input::KeyOutcome::CursorMoved => {
+                    self.state.reset_caret_blink();
                     cx.notify();
                 }
                 crate::text_input::KeyOutcome::None => {}
@@ -1179,21 +1300,24 @@ impl MistelApp {
                 d.child(
                     div()
                         .id("titlebar-search")
-                        .w(px(340.0))
+                        .w(px(390.0))
                         .h(px(26.0))
-                        .px_2p5()
+                        .pl_2p5()
+                        .pr_1()
                         .rounded(px(5.0))
                         .border_1()
-                        .border_color(p.rule)
+                        .border_color(p.rule2)
                         .bg(p.wash)
                         .flex()
                         .flex_none()
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(p.rule2).bg(p.paper))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .cursor_text()
+                        .hover(|s| s.border_color(p.ink3).bg(p.paper))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let focus = this.focus_handle.clone();
+                            window.focus(&focus, cx);
                             this.state.open_palette();
                             cx.notify();
                         }))
@@ -1210,13 +1334,7 @@ impl MistelApp {
                                         .child("Search games, cheats or run a command"),
                                 ),
                         )
-                        .child(
-                            div()
-                                .font_family(self.state.fonts.mono.clone())
-                                .text_xs()
-                                .text_color(p.ink2)
-                                .child("Ctrl K"),
-                        ),
+                        .child(kbd_chip("Ctrl K", &self.state.fonts.mono, p)),
                 )
             })
             .child(
@@ -1553,6 +1671,7 @@ pub struct ClosingFrames {
 
 impl Render for MistelApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::text_input::set_caret_blink_visible(self.state.caret_visible());
         let p = self.palette(window);
         let morph_t = self.advance_morph(window, cx);
         let closing = self.advance_closing_animations(window, cx);

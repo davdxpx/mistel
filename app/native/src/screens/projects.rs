@@ -260,22 +260,8 @@ fn render_workbench(
         .clone()
         .expect("project checked above");
 
+    let release_open = app.state.projects_ui.release_studio_open;
     let top_bar = render_workspace_bar(app, &proj, p, dm, &mono, cx);
-    let left_explorer = render_file_explorer(app, &proj, p, dm, &mono, cx);
-    let exp_dragging = matches!(app.state.active_drag, Some(ResizeDrag::Explorer { .. }));
-    let left_handle = resize_handle_v(
-        "proj-exp-resize",
-        exp_dragging,
-        p,
-        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
-            this.state.active_drag = Some(ResizeDrag::Explorer {
-                start_x: f32::from(ev.position.x),
-                start_w: this.state.explorer_width,
-            });
-            cx.notify();
-        }),
-    );
-
     let center_pane = render_center_pane(app, &proj, p, dm, &mono, motion_mode, cx);
 
     let insp_dragging = matches!(app.state.active_drag, Some(ResizeDrag::Inspector { .. }));
@@ -293,6 +279,26 @@ fn render_workbench(
     );
     let right_inspector = render_project_inspector(app, &proj, p, dm, &mono, cx);
 
+    let mut body = div().flex_1().min_h_0().min_w_0().w_full().flex();
+
+    if !release_open {
+        let left_explorer = render_file_explorer(app, &proj, p, dm, &mono, cx);
+        let exp_dragging = matches!(app.state.active_drag, Some(ResizeDrag::Explorer { .. }));
+        let left_handle = resize_handle_v(
+            "proj-exp-resize",
+            exp_dragging,
+            p,
+            cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                this.state.active_drag = Some(ResizeDrag::Explorer {
+                    start_x: f32::from(ev.position.x),
+                    start_w: this.state.explorer_width,
+                });
+                cx.notify();
+            }),
+        );
+        body = body.child(left_explorer).child(left_handle);
+    }
+
     div()
         .size_full()
         .min_h_0()
@@ -301,15 +307,7 @@ fn render_workbench(
         .flex_col()
         .child(top_bar)
         .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .w_full()
-                .flex()
-                .child(left_explorer)
-                .child(left_handle)
-                .child(center_pane)
+            body.child(center_pane)
                 .child(right_handle)
                 .child(right_inspector),
         )
@@ -485,6 +483,9 @@ fn render_workspace_bar(
                         this.state.projects_ui.release_studio_open =
                             !this.state.projects_ui.release_studio_open;
                         if this.state.projects_ui.release_studio_open {
+                            if matches!(this.state.active_drag, Some(ResizeDrag::Explorer { .. })) {
+                                this.state.active_drag = None;
+                            }
                             this.state.projects_ui.export_target = "peanuts".to_string();
                             refresh_export_preflight(this);
                         }

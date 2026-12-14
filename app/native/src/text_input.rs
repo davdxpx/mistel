@@ -1,6 +1,7 @@
 //! Keyboard-editable single-line inputs and line-numbered code editor for GPUI.
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
     div, prelude::*, px, App, ClipboardItem, Div, ElementId, KeyDownEvent, SharedString, Stateful,
@@ -11,6 +12,62 @@ use crate::theme::Palette;
 
 const MAX_RENDERED_LINES: usize = 1500;
 const PAGE_JUMP_LINES: usize = 16;
+
+static CARET_BLINK_VISIBLE: AtomicBool = AtomicBool::new(true);
+
+pub fn set_caret_blink_visible(visible: bool) {
+    CARET_BLINK_VISIBLE.store(visible, Ordering::Relaxed);
+}
+
+pub fn caret_blink_visible() -> bool {
+    CARET_BLINK_VISIBLE.load(Ordering::Relaxed)
+}
+
+/// Zero-width caret anchor so blinking never shifts text or opens a 2px gap between glyphs.
+pub fn render_caret(visible: bool, height_px: f32, p: &Palette) -> Div {
+    div()
+        .w(px(0.0))
+        .h(px(height_px))
+        .flex_none()
+        .relative()
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left(px(-0.5))
+                .w(px(2.0))
+                .h(px(height_px))
+                .bg(if visible {
+                    p.leaf
+                } else {
+                    gpui::transparent_black()
+                }),
+        )
+}
+
+pub fn expand_tabs(s: &str) -> String {
+    if !s.contains('\t') {
+        s.to_string()
+    } else {
+        s.replace('\t', "    ")
+    }
+}
+
+fn expand_tabs_chars(chars: &[char]) -> String {
+    let mut out = String::with_capacity(chars.len());
+    for &c in chars {
+        if c == '\t' {
+            out.push_str("    ");
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
 
 /// Outcome of handling a key event inside [`TextField`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +203,38 @@ impl TextField {
         self.preferred_col = None;
     }
 
+    pub fn move_word_left(&mut self) {
+        self.select_all = false;
+        self.preferred_col = None;
+        if self.cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.value.chars().collect();
+        let mut idx = self.cursor.min(chars.len());
+        while idx > 0 && !is_word_char(chars[idx - 1]) {
+            idx -= 1;
+        }
+        while idx > 0 && is_word_char(chars[idx - 1]) {
+            idx -= 1;
+        }
+        self.cursor = idx;
+    }
+
+    pub fn move_word_right(&mut self) {
+        self.select_all = false;
+        self.preferred_col = None;
+        let chars: Vec<char> = self.value.chars().collect();
+        let len = chars.len();
+        let mut idx = self.cursor.min(len);
+        while idx < len && is_word_char(chars[idx]) {
+            idx += 1;
+        }
+        while idx < len && !is_word_char(chars[idx]) {
+            idx += 1;
+        }
+        self.cursor = idx;
+    }
+
     /// Handles a key event and reports whether cursor moved or text mutated.
     pub fn handle_key_edit(&mut self, event: &KeyDownEvent, cx: &mut App) -> KeyOutcome {
         let key = event.keystroke.key.as_str();
@@ -181,6 +270,14 @@ impl TextField {
                     return KeyOutcome::TextChanged;
                 }
                 return KeyOutcome::None;
+            }
+            if key == "left" {
+                self.move_word_left();
+                return KeyOutcome::CursorMoved;
+            }
+            if key == "right" {
+                self.move_word_right();
+                return KeyOutcome::CursorMoved;
             }
             if key == "home" {
                 self.select_all = false;
@@ -397,15 +494,18 @@ pub fn render_text_field(
         box_div = box_div.font_family(font.clone());
     }
 
+    let caret_on = focused && caret_blink_visible();
+
     if field.value.is_empty() {
         let mut inner = div()
             .flex()
             .items_center()
             .gap_1()
             .text_xs()
-            .text_color(p.ink3);
+            .text_color(p.ink3)
+            .whitespace_nowrap();
         if focused {
-            inner = inner.child(div().w(px(2.0)).h(px(14.0)).bg(p.leaf));
+            inner = inner.child(render_caret(caret_on, 14.0, p));
         }
         inner = inner.child(field.placeholder.clone());
         return box_div.child(inner);
@@ -424,20 +524,19 @@ pub fn render_text_field(
         div()
             .w_full()
             .overflow_hidden()
+            .whitespace_nowrap()
             .flex()
             .items_center()
             .text_xs()
             .text_color(p.ink)
-            .child(before)
-            .when(focused, |d| {
-                d.child(div().w(px(2.0)).h(px(14.0)).flex_none().bg(p.leaf))
-            })
-            .child(after),
+            .when(!before.is_empty(), |d| d.child(before))
+            .when(focused, |d| d.child(render_caret(caret_on, 14.0, p)))
+            .when(!after.is_empty(), |d| d.child(after)),
     )
 }
 
-/// Renders a clean, edge-to-edge line-numbered code editor with visible cursor, active-line
-/// highlight, subtle syntax tinting, click-to-jump lines, and `Ln / Col` status footer.
+/// Renders a clean, edge-to-edge line-numbered code editor with pinned gutter, horizontal
+/// scroll for long non-wrapping lines, blinking caret, active-line highlight, and `Ln / Col` bar.
 #[allow(clippy::too_many_arguments)]
 pub fn render_code_editor(
     id_prefix: &'static str,
@@ -454,25 +553,30 @@ pub fn render_code_editor(
     let total_lines = raw_lines.len().max(1);
     let shown_lines = total_lines.min(MAX_RENDERED_LINES);
     let select_all = field.select_all && focused;
+    let caret_on = focused && caret_blink_visible();
+    let is_markdown = lang_label == "Markdown";
 
-    let mut rows_col = div()
-        .id((id_prefix, 0usize))
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .bg(p.paper)
-        .overflow_y_scroll()
+    let mut gutter_col = div()
+        .w(px(50.0))
+        .flex_none()
+        .bg(p.wash)
+        .border_r_1()
+        .border_color(p.rule)
         .flex()
-        .flex_col()
-        .font_family(mono_font.clone());
+        .flex_col();
+
+    let mut code_inner = div().min_w_full().flex_none().flex().flex_col().bg(p.paper);
 
     for (idx, line_str) in raw_lines.iter().take(shown_lines).enumerate() {
         let is_active = idx == cur_line;
         let line_chars: Vec<char> = line_str.chars().collect();
         let line_len = line_chars.len();
         let trimmed = line_str.trim_start();
-        let is_comment = trimmed.starts_with('#') || trimmed.starts_with("//");
-        let is_header = trimmed.starts_with('[') && trimmed.ends_with(']');
+        let is_md_heading = is_markdown && trimmed.starts_with('#');
+        let is_comment = (!is_markdown && trimmed.starts_with('#'))
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("<!--");
+        let is_header = is_md_heading || (trimmed.starts_with('[') && trimmed.ends_with(']'));
 
         let text_color = if is_comment {
             p.ink3
@@ -491,111 +595,78 @@ pub fn render_code_editor(
         let gutter_bg = if is_active { p.sel } else { p.wash };
         let gutter_ink = if is_active { p.ink } else { p.ink3 };
 
-        let content_el: Div = if is_active {
-            let split = cur_col.min(line_len);
-            let before: String = line_chars[..split].iter().collect();
-            let after: String = line_chars[split..].iter().collect();
-            let caret =
-                div()
-                    .w(px(2.0))
-                    .h(px(15.0))
-                    .flex_none()
-                    .bg(if focused { p.leaf } else { p.ink3 });
-
-            let mut row_txt = div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
+        let cb_gutter = Rc::clone(&cb);
+        gutter_col = gutter_col.child(
+            div()
+                .id((id_prefix, 500_000usize + idx))
+                .w_full()
+                .h(px(22.0))
+                .flex_none()
+                .pr_2p5()
+                .bg(gutter_bg)
                 .flex()
                 .items_center()
+                .justify_end()
                 .text_xs()
-                .text_color(text_color)
-                .when(is_header, |d| d.font_weight(gpui::FontWeight::SEMIBOLD));
-
-            if line_str.is_empty() && total_lines == 1 && !field.placeholder.is_empty() && !focused
-            {
-                row_txt = row_txt.text_color(p.ink3).child(field.placeholder.clone());
-            } else {
-                row_txt = row_txt.child(before).child(caret).child(after);
-            }
-            row_txt
-        } else {
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .text_xs()
-                .text_color(text_color)
-                .when(is_header, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                .child(if line_str.is_empty() {
-                    " ".to_string()
-                } else {
-                    (*line_str).to_string()
-                })
-        };
+                .when(is_active, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                .text_color(gutter_ink)
+                .cursor_pointer()
+                .on_click(move |_, window, cx| cb_gutter(idx, line_len, window, cx))
+                .child(format!("{}", idx + 1)),
+        );
 
         let cb_line = Rc::clone(&cb);
-        let row = div()
+        let mut code_row = div()
             .id((id_prefix, idx + 1))
             .w_full()
             .h(px(22.0))
             .flex_none()
+            .px_3()
             .bg(row_bg)
             .flex()
             .items_center()
+            .whitespace_nowrap()
+            .text_xs()
+            .text_color(text_color)
+            .when(is_header, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
             .cursor_text()
-            .on_click(move |_, window, cx| cb_line(idx, line_len, window, cx))
-            .child(
-                div()
-                    .w(px(46.0))
-                    .h_full()
-                    .flex_none()
-                    .pr_2p5()
-                    .bg(gutter_bg)
-                    .border_r_1()
-                    .border_color(p.rule)
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .text_xs()
-                    .when(is_active, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                    .text_color(gutter_ink)
-                    .child(format!("{}", idx + 1)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .child(content_el),
-            );
+            .on_click(move |_, window, cx| cb_line(idx, line_len, window, cx));
 
-        rows_col = rows_col.child(row);
-    }
+        if is_active {
+            let split = cur_col.min(line_len);
+            let before = expand_tabs_chars(&line_chars[..split]);
+            let after = expand_tabs_chars(&line_chars[split..]);
+            if line_str.is_empty() && total_lines == 1 && !field.placeholder.is_empty() && !focused
+            {
+                code_row = code_row.text_color(p.ink3).child(field.placeholder.clone());
+            } else {
+                if !before.is_empty() {
+                    code_row = code_row.child(div().whitespace_nowrap().child(before));
+                }
+                if focused {
+                    code_row = code_row.child(render_caret(caret_on, 15.0, p));
+                }
+                if !after.is_empty() {
+                    code_row = code_row.child(div().whitespace_nowrap().child(after));
+                }
+            }
+        } else {
+            let display_line = if line_str.is_empty() {
+                " ".to_string()
+            } else {
+                expand_tabs(line_str)
+            };
+            code_row = code_row.child(display_line);
+        }
 
-    if total_lines > shown_lines {
-        rows_col = rows_col.child(
-            div()
-                .px_4()
-                .py_2()
-                .bg(p.warn_bg)
-                .border_t_1()
-                .border_color(p.warn_line)
-                .text_xs()
-                .text_color(p.warn)
-                .child(format!(
-                    "Showing first {shown_lines} of {total_lines} lines in editor view."
-                )),
-        );
+        code_inner = code_inner.child(code_row);
     }
 
     let tail_line = total_lines.saturating_sub(1);
     let tail_col = raw_lines.last().map_or(0, |l| l.chars().count());
     let cb_tail = Rc::clone(&cb);
-    rows_col = rows_col.child(
+    gutter_col = gutter_col.child(div().flex_1().min_h(px(36.0)).w_full().bg(p.wash));
+    code_inner = code_inner.child(
         div()
             .id((id_prefix, shown_lines + 10))
             .flex_1()
@@ -604,6 +675,55 @@ pub fn render_code_editor(
             .cursor_text()
             .on_click(move |_, window, cx| cb_tail(tail_line, tail_col, window, cx)),
     );
+
+    let rows_scroll = div()
+        .id((id_prefix, 0usize))
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .bg(p.paper)
+        .overflow_y_scroll()
+        .font_family(mono_font.clone())
+        .child(
+            div()
+                .w_full()
+                .min_h_full()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .child(gutter_col)
+                .child(
+                    div()
+                        .id((id_prefix, 900_000usize))
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .flex()
+                        .flex_row()
+                        .child(code_inner),
+                ),
+        );
+
+    let trunc_banner = if total_lines > shown_lines {
+        Some(
+            div()
+                .w_full()
+                .flex_none()
+                .px_4()
+                .py_1p5()
+                .bg(p.warn_bg)
+                .border_t_1()
+                .border_color(p.warn_line)
+                .font_family(mono_font.clone())
+                .text_xs()
+                .text_color(p.warn)
+                .child(format!(
+                    "Showing first {shown_lines} of {total_lines} lines in editor view."
+                )),
+        )
+    } else {
+        None
+    };
 
     let status_bar = div()
         .h(px(24.0))
@@ -643,7 +763,8 @@ pub fn render_code_editor(
         .flex()
         .flex_col()
         .bg(p.paper)
-        .child(rows_col)
+        .child(rows_scroll)
+        .when_some(trunc_banner, |d, b| d.child(b))
         .child(status_bar)
 }
 
@@ -691,5 +812,18 @@ mod tests {
         assert_eq!(ml.line_col(), (0, 5));
         ml.set_line_col(9, 1);
         assert_eq!(ml.line_col(), (2, 1));
+    }
+
+    #[test]
+    fn expand_tabs_and_word_jumps_work() {
+        assert_eq!(expand_tabs("a\tb\tc"), "a    b    c");
+        let mut f = TextField::new("words").with_value("alpha beta_1 gamma");
+        assert_eq!(f.cursor, 18);
+        f.move_word_left();
+        assert_eq!(f.cursor, 13);
+        f.move_word_left();
+        assert_eq!(f.cursor, 6);
+        f.move_word_right();
+        assert_eq!(f.cursor, 13);
     }
 }

@@ -1304,3 +1304,22 @@ pub fn collapsible_section(
     }
     out
 }
+
+/// Editorial keycap shortcut chip (`Ctrl K`, `Esc`, etc.) matching Mistel's `.kbd` styling.
+pub fn kbd_chip(keys: impl Into<SharedString>, mono: &SharedString, p: &Palette) -> Div {
+    div()
+        .px_1p5()
+        .h(px(18.0))
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(p.rule2)
+        .bg(p.paper)
+        .font_family(mono.clone())
+        .text_xs()
+        .text_color(p.ink2)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .child(keys.into())
+}

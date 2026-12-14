@@ -817,6 +817,7 @@ impl Default for SettingsUiState {
 
 /// Command action surfaced in the `Ctrl+K` palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct PaletteAction {
     pub id: &'static str,
     pub label: &'static str,
@@ -824,6 +825,7 @@ pub struct PaletteAction {
     pub shortcut: Option<&'static str>,
 }
 
+#[allow(dead_code)]
 pub fn palette_actions() -> Vec<PaletteAction> {
     vec![
         PaletteAction {
@@ -901,6 +903,7 @@ pub fn palette_actions() -> Vec<PaletteAction> {
     ]
 }
 
+#[allow(dead_code)]
 pub fn filter_palette_actions(query: &str) -> Vec<PaletteAction> {
     let q = query.trim().to_ascii_lowercase();
     let all = palette_actions();
@@ -913,6 +916,122 @@ pub fn filter_palette_actions(query: &str) -> Vec<PaletteAction> {
                 || a.category.to_ascii_lowercase().contains(&q)
         })
         .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaletteGroup {
+    ProjectFiles,
+    OpenTabs,
+    Library,
+    Screens,
+    Commands,
+}
+
+impl PaletteGroup {
+    pub fn label(self) -> &'static str {
+        match self {
+            PaletteGroup::ProjectFiles => "Project files",
+            PaletteGroup::OpenTabs => "Open tabs",
+            PaletteGroup::Library => "Library",
+            PaletteGroup::Screens => "Screens",
+            PaletteGroup::Commands => "Commands",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteTarget {
+    ProjectFile(String),
+    EditorTab(usize),
+    LibraryFile(usize),
+    Screen(ScreenId),
+    Command(&'static str),
+}
+
+#[derive(Debug, Clone)]
+pub struct PaletteEntry {
+    pub group: PaletteGroup,
+    pub label: String,
+    pub subtitle: Option<String>,
+    pub icon: crate::icons::Icon,
+    pub shortcut: Option<&'static str>,
+    pub target: PaletteTarget,
+    pub match_indices: Vec<usize>,
+}
+
+fn is_match_boundary(chars: &[char], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    matches!(
+        chars[idx - 1],
+        ' ' | '/' | '\\' | '_' | '-' | '.' | ':' | '&'
+    )
+}
+
+/// Case-insensitive fuzzy match returning `(score, 0-based char indices into text)`.
+pub fn fuzzy_match(query: &str, text: &str) -> Option<(i32, Vec<usize>)> {
+    let q_chars: Vec<char> = query
+        .trim()
+        .chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect();
+    if q_chars.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let text_chars: Vec<char> = text.chars().collect();
+    let text_lower: Vec<char> = text_chars
+        .iter()
+        .map(|&c| c.to_lowercase().next().unwrap_or(c))
+        .collect();
+
+    if q_chars.len() > text_lower.len() {
+        return None;
+    }
+
+    if let Some(pos) = text_lower.windows(q_chars.len()).position(|w| w == q_chars) {
+        let bonus = if pos == 0 {
+            300
+        } else if is_match_boundary(&text_chars, pos) {
+            180
+        } else {
+            80
+        };
+        let score = 1000 + bonus - (text_chars.len() as i32);
+        return Some((score, (pos..pos + q_chars.len()).collect()));
+    }
+
+    let mut hits = Vec::with_capacity(q_chars.len());
+    let mut qi = 0usize;
+    let mut prev_hit: Option<usize> = None;
+    let mut score = 200i32;
+
+    for (ti, &tc) in text_lower.iter().enumerate() {
+        if qi < q_chars.len() && tc == q_chars[qi] {
+            if let Some(prev) = prev_hit {
+                if ti == prev + 1 {
+                    score += 32;
+                } else {
+                    score -= ((ti - prev - 1) as i32) * 2;
+                }
+            } else if ti == 0 {
+                score += 25;
+            }
+            if is_match_boundary(&text_chars, ti) {
+                score += 20;
+            }
+            hits.push(ti);
+            prev_hit = Some(ti);
+            qi += 1;
+        }
+    }
+
+    if qi == q_chars.len() {
+        score -= text_chars.len() as i32;
+        Some((score, hits))
+    } else {
+        None
+    }
 }
 
 /// Root Mistel desktop state held inside the main GPUI entity.
@@ -938,6 +1057,7 @@ pub struct MistelState {
     pub palette_query: String,
     pub palette_selected: usize,
     pub active_input: Option<InputId>,
+    pub caret_last_activity: Instant,
     pub toast: Option<ToastState>,
     pub toast_seq: u64,
     pub sidebar_collapsed: bool,
@@ -1036,6 +1156,7 @@ impl MistelState {
             palette_query: String::new(),
             palette_selected: 0,
             active_input: None,
+            caret_last_activity: Instant::now(),
             toast: None,
             toast_seq: 0,
             sidebar_collapsed: false,
@@ -1543,13 +1664,221 @@ impl MistelState {
         }
     }
 
+    pub fn reset_caret_blink(&mut self) {
+        self.caret_last_activity = Instant::now();
+    }
+
+    pub fn caret_visible(&self) -> bool {
+        if self.active_input.is_none() && !self.palette_open {
+            return false;
+        }
+        (self.caret_last_activity.elapsed().as_millis() / 530).is_multiple_of(2)
+    }
+
     pub fn open_palette(&mut self) {
         self.closing_palette = None;
         self.palette_open = true;
         self.palette_query.clear();
         self.palette_selected = 0;
         self.active_input = None;
+        self.reset_caret_blink();
         self.close_popover();
+    }
+
+    pub fn palette_entries(&self) -> Vec<PaletteEntry> {
+        use crate::icons::Icon;
+
+        let mut candidates: Vec<(PaletteEntry, Option<String>)> = Vec::new();
+        let querying = !self.palette_query.trim().is_empty();
+
+        if self.projects_ui.project.is_some() {
+            let mut file_count = 0usize;
+            for node in &self.projects_ui.tree_files {
+                if node.is_dir {
+                    continue;
+                }
+                if !querying && file_count >= 6 {
+                    break;
+                }
+                file_count += 1;
+                candidates.push((
+                    PaletteEntry {
+                        group: PaletteGroup::ProjectFiles,
+                        label: node.rel_path.clone(),
+                        subtitle: None,
+                        icon: Icon::File,
+                        shortcut: None,
+                        target: PaletteTarget::ProjectFile(node.rel_path.clone()),
+                        match_indices: Vec::new(),
+                    },
+                    None,
+                ));
+            }
+        }
+
+        for (i, tab) in self.editor_ui.tabs.iter().enumerate() {
+            let sub = tab
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned());
+            candidates.push((
+                PaletteEntry {
+                    group: PaletteGroup::OpenTabs,
+                    label: tab.title.clone(),
+                    subtitle: sub,
+                    icon: Icon::Editor,
+                    shortcut: None,
+                    target: PaletteTarget::EditorTab(i),
+                    match_indices: Vec::new(),
+                },
+                None,
+            ));
+        }
+
+        if querying {
+            if let Some(idx) = &self.library_ui.index {
+                for (i, f) in idx.files.iter().enumerate() {
+                    let fname = f
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| f.path.display().to_string());
+                    let gname = idx
+                        .games
+                        .iter()
+                        .find(|g| g.game_id == f.game_id)
+                        .and_then(|g| g.name.as_deref())
+                        .or(f.game_name.as_deref());
+                    let (label, subtitle) = match gname {
+                        Some(name) if !name.trim().is_empty() => {
+                            let sub = if f.game_id.is_empty() {
+                                fname.clone()
+                            } else {
+                                format!("{} | {fname}", f.game_id)
+                            };
+                            (name.to_string(), Some(sub))
+                        }
+                        _ => (
+                            fname.clone(),
+                            (!f.game_id.is_empty()).then(|| f.game_id.clone()),
+                        ),
+                    };
+                    let extra = format!("{} {}", f.game_id, f.path.display());
+                    candidates.push((
+                        PaletteEntry {
+                            group: PaletteGroup::Library,
+                            label,
+                            subtitle,
+                            icon: Icon::Library,
+                            shortcut: None,
+                            target: PaletteTarget::LibraryFile(i),
+                            match_indices: Vec::new(),
+                        },
+                        Some(extra),
+                    ));
+                }
+            }
+        }
+
+        let screens = [
+            (ScreenId::Projects, Icon::Projects),
+            (ScreenId::Library, Icon::Library),
+            (ScreenId::Packs, Icon::Packs),
+            (ScreenId::Editor, Icon::Editor),
+            (ScreenId::Tools, Icon::Tools),
+            (ScreenId::Devices, Icon::Devices),
+            (ScreenId::Settings, Icon::Settings),
+        ];
+        for (scr, ic) in screens {
+            candidates.push((
+                PaletteEntry {
+                    group: PaletteGroup::Screens,
+                    label: scr.label().to_string(),
+                    subtitle: None,
+                    icon: ic,
+                    shortcut: None,
+                    target: PaletteTarget::Screen(scr),
+                    match_indices: Vec::new(),
+                },
+                None,
+            ));
+        }
+
+        let mut cmds = vec![
+            (
+                "toggle-console",
+                "Toggle diagnostic console",
+                Some("Ctrl J"),
+            ),
+            ("toggle-sidebar", "Toggle sidebar", Some("Ctrl B")),
+        ];
+        if self.projects_ui.project.is_some() {
+            cmds.push(("open-release-studio", "Open Release Studio", None));
+        }
+        cmds.extend_from_slice(&[
+            ("scan-library", "Scan library folders", None),
+            ("mode-toggle", "Switch Player / Studio mode", None),
+            (
+                "theme-toggle",
+                "Toggle Light (Paper) / Dark (Deep Olive)",
+                None,
+            ),
+            ("check-updates", "Check for Mistel updates", None),
+            ("rerun-setup", "Run setup assistant again", None),
+        ]);
+        for (cid, label, shortcut) in cmds {
+            candidates.push((
+                PaletteEntry {
+                    group: PaletteGroup::Commands,
+                    label: label.to_string(),
+                    subtitle: None,
+                    icon: Icon::Terminal,
+                    shortcut,
+                    target: PaletteTarget::Command(cid),
+                    match_indices: Vec::new(),
+                },
+                None,
+            ));
+        }
+
+        if !querying {
+            return candidates.into_iter().map(|(e, _)| e).collect();
+        }
+
+        let q = self.palette_query.trim();
+        let mut ranked: Vec<(PaletteEntry, i32)> = Vec::new();
+        for (mut entry, extra) in candidates {
+            if let Some((score, hits)) = fuzzy_match(q, &entry.label) {
+                entry.match_indices = hits;
+                ranked.push((entry, score));
+            } else if let Some(sub) = entry.subtitle.as_deref() {
+                if let Some((score, _)) = fuzzy_match(q, sub) {
+                    ranked.push((entry, score - 80));
+                }
+            } else if let Some(ext) = extra.as_deref() {
+                if let Some((score, _)) = fuzzy_match(q, ext) {
+                    ranked.push((entry, score - 120));
+                }
+            }
+        }
+
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.label.cmp(&b.0.label)));
+        ranked.truncate(50);
+
+        let mut group_order: Vec<PaletteGroup> = Vec::new();
+        for (entry, _) in &ranked {
+            if !group_order.contains(&entry.group) {
+                group_order.push(entry.group);
+            }
+        }
+        ranked.sort_by_key(|(entry, _)| {
+            group_order
+                .iter()
+                .position(|g| *g == entry.group)
+                .unwrap_or(usize::MAX)
+        });
+        ranked.into_iter().map(|(e, _)| e).collect()
     }
 
     pub fn close_palette(&mut self) {
@@ -1806,6 +2135,26 @@ mod tests {
         let hits = filter_palette_actions("olive");
         assert!(hits.iter().any(|a| a.id == "theme-toggle"));
         assert!(filter_palette_actions("zzzz-missing").is_empty());
+    }
+
+    #[test]
+    fn fuzzy_match_and_palette_entries_group_cleanly() {
+        let (pref_score, pref_hits) = fuzzy_match("proj", "Projects").unwrap();
+        assert_eq!(pref_hits, vec![0, 1, 2, 3]);
+        let (sub_score, sub_hits) = fuzzy_match("pjs", "Projects").unwrap();
+        assert_eq!(sub_hits, vec![0, 3, 7]);
+        assert!(pref_score > sub_score);
+        assert!(fuzzy_match("xyz", "Projects").is_none());
+
+        let root = std::env::temp_dir().join(format!("mistel-pal-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = MistelState::load(AppPaths::from_root(&root), test_fonts());
+        assert!(!st.palette_entries().is_empty());
+        st.palette_query = "console".to_string();
+        let hits = st.palette_entries();
+        assert_eq!(hits[0].group, PaletteGroup::Commands);
+        assert!(hits[0].label.contains("console"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

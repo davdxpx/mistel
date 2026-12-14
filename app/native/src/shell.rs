@@ -22,20 +22,20 @@ use mistel_runtime::studio;
 
 use crate::app::MistelApp;
 use crate::components::{
-    btn_icon, btn_icon_spin, copy_btn, modal_dialog, resize_handle_h, row_line_icon, rule_box,
-    segment, state_badge, status_popover, tab_strip, tag_chip, toggle_switch, BtnVariant, Fit,
-    TabItemView,
+    btn_icon, btn_icon_spin, copy_btn, kbd_chip, modal_dialog, resize_handle_h, row_line_icon,
+    rule_box, segment, state_badge, status_popover, tab_strip, tag_chip, toggle_switch, BtnVariant,
+    Fit, TabItemView,
 };
 use crate::icons::{icon, mistel_mark, Icon};
 use crate::motion;
 use crate::screens;
 use crate::setup::SegmentExt;
 use crate::state::{
-    filter_palette_actions, AppDialog, DrawerTab, InputId, LastConsoleAction, LogLevelFilter,
-    NewProjectSource, ProjectDialogKind, ResizeDrag, ScreenId, SettingsSection, StatusPopover,
+    AppDialog, DrawerTab, InputId, LastConsoleAction, LogLevelFilter, NewProjectSource,
+    PaletteGroup, ProjectDialogKind, ResizeDrag, ScreenId, SettingsSection, StatusPopover,
     WorkspaceTab,
 };
-use crate::text_input::render_text_field;
+use crate::text_input::{caret_blink_visible, render_caret, render_text_field};
 use crate::theme::{DensityMetrics, Palette};
 
 fn focus_input(
@@ -48,6 +48,7 @@ fn focus_input(
             let focus = this.focus_handle.clone();
             window.focus(&focus, cx);
             this.state.active_input = Some(id);
+            this.state.reset_caret_blink();
             cx.notify();
         });
     }
@@ -3415,72 +3416,131 @@ impl MistelApp {
         closing_t: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let actions = filter_palette_actions(&self.state.palette_query);
+        let entries = self.state.palette_entries();
         let selected = self
             .state
             .palette_selected
-            .min(actions.len().saturating_sub(1));
-        let dm = self.density();
+            .min(entries.len().saturating_sub(1));
         let mono = self.state.fonts.mono.clone();
         let motion_mode = self.state.settings.motion;
+        let caret_on = caret_blink_visible();
 
         let mut list = div().flex().flex_col();
-        for (idx, act) in actions.iter().enumerate() {
+        let mut last_group: Option<PaletteGroup> = None;
+
+        for (idx, entry) in entries.into_iter().enumerate() {
+            if last_group != Some(entry.group) {
+                last_group = Some(entry.group);
+                list = list.child(
+                    div()
+                        .px_3p5()
+                        .pt_2p5()
+                        .pb_1()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(p.ink3)
+                        .child(entry.group.label()),
+                );
+            }
+
             let is_sel = idx == selected;
-            let id = act.id;
-            list = list.child(
-                div()
-                    .id(("pal-item", idx))
-                    .w_full()
-                    .px_3p5()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(p.rule)
-                    .bg(if is_sel { p.sel } else { p.paper })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p.wash))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.run_palette_action(id, cx);
-                    }))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(if is_sel {
-                                gpui::FontWeight::MEDIUM
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .text_color(p.ink)
-                            .child(act.label),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(p.ink3)
-                            .child(act.category),
-                    ),
-            );
+            let target = entry.target.clone();
+            let hover_bg = if is_sel { p.sel } else { p.wash };
+            let label_el = render_highlighted_label(&entry.label, &entry.match_indices, p);
+
+            let mut row = div()
+                .id(("pal-item", idx))
+                .w_full()
+                .h(px(36.0))
+                .px_3p5()
+                .bg(if is_sel {
+                    p.sel
+                } else {
+                    gpui::transparent_black()
+                })
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.run_palette_target(target.clone(), cx);
+                }))
+                .child(icon(entry.icon, 14.0, if is_sel { p.ink } else { p.ink2 }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(label_el)
+                        .when_some(entry.subtitle, |d, sub| {
+                            d.child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(p.ink3)
+                                    .whitespace_nowrap()
+                                    .child(sub),
+                            )
+                        }),
+                );
+
+            if let Some(sc) = entry.shortcut {
+                row = row.child(kbd_chip(sc, &mono, p));
+            }
+            list = list.child(row);
         }
-        if actions.is_empty() {
+
+        if last_group.is_none() {
             list = list.child(
                 div()
                     .px_4()
                     .py_5()
                     .text_xs()
                     .text_color(p.ink3)
-                    .child("No matching command."),
+                    .child(format!(
+                        "Nothing found for \"{}\"",
+                        self.state.palette_query
+                    )),
             );
         }
+
+        let query_empty = self.state.palette_query.is_empty();
+        let query_el = if query_empty {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .text_sm()
+                .text_color(p.ink3)
+                .whitespace_nowrap()
+                .child(render_caret(caret_on, 16.0, p))
+                .child("Search games, files, cheats or run a command")
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .text_sm()
+                .text_color(p.ink)
+                .whitespace_nowrap()
+                .child(self.state.palette_query.clone())
+                .child(render_caret(caret_on, 16.0, p))
+        };
 
         let card = motion::dialog_card_frame(
             div()
                 .id("palette-modal-card")
                 .occlude()
-                .w(px(540.0))
+                .w(px(600.0))
+                .max_h(px(500.0))
+                .overflow_hidden()
                 .rounded(px(5.0))
                 .border_1()
                 .border_color(p.rule2)
@@ -3491,57 +3551,43 @@ impl MistelApp {
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
+                        .h(px(46.0))
                         .px_3p5()
-                        .py_2p5()
+                        .flex_none()
                         .border_b_1()
                         .border_color(p.rule)
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_2()
+                        .gap_2p5()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
-                                .gap_2()
-                                .child(icon(Icon::Search, 14.0, p.ink3))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(if self.state.palette_query.is_empty() {
-                                            p.ink3
-                                        } else {
-                                            p.ink
-                                        })
-                                        .child(if self.state.palette_query.is_empty() {
-                                            "Type a command or destination...".to_string()
-                                        } else {
-                                            self.state.palette_query.clone()
-                                        }),
-                                ),
+                                .gap_2p5()
+                                .child(icon(Icon::Search, 15.0, p.ink3))
+                                .child(query_el),
                         )
-                        .child(btn_icon(
-                            "pal-close",
-                            None,
-                            "Esc",
-                            BtnVariant::Secondary,
-                            None,
-                            false,
-                            p,
-                            &dm,
-                            &mono,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.state.close_palette();
-                                cx.notify();
-                            }),
-                        )),
+                        .child(
+                            div()
+                                .id("pal-close")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.close_palette();
+                                    cx.notify();
+                                }))
+                                .child(kbd_chip("Esc", &mono, p)),
+                        ),
                 )
                 .child(
                     div()
                         .id("pal-scroll")
-                        .max_h(px(340.0))
+                        .max_h(px(420.0))
                         .overflow_y_scroll()
+                        .py_1()
                         .child(list),
                 ),
             "palette-reveal",
@@ -3549,16 +3595,23 @@ impl MistelApp {
             motion_mode,
         );
 
+        let scrim = if p.is_dark {
+            gpui::hsla(0.0, 0.0, 0.03, 0.45)
+        } else {
+            gpui::hsla(0.24, 0.18, 0.09, 0.18)
+        };
+
         motion::dialog_backdrop_frame(
             div()
                 .id("palette-backdrop")
                 .occlude()
                 .absolute()
                 .inset_0()
-                .bg(gpui::hsla(0.0, 0.0, 0.05, 0.42))
+                .bg(scrim)
                 .flex()
+                .items_start()
                 .justify_center()
-                .pt(px(72.0))
+                .pt(px(64.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
@@ -3571,4 +3624,50 @@ impl MistelApp {
             motion_mode,
         )
     }
+}
+
+fn render_highlighted_label(label: &str, match_indices: &[usize], p: &Palette) -> Div {
+    let mut row = div()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .text_sm();
+
+    if match_indices.is_empty() {
+        return row.text_color(p.ink).child(label.to_string());
+    }
+
+    let mut run = String::new();
+    let mut cur_hit = false;
+    for (idx, ch) in label.chars().enumerate() {
+        let is_hit = match_indices.contains(&idx);
+        if idx == 0 {
+            cur_hit = is_hit;
+        } else if is_hit != cur_hit && !run.is_empty() {
+            let chunk = std::mem::take(&mut run);
+            row = row.child(if cur_hit {
+                div()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(p.leaf)
+                    .child(chunk)
+            } else {
+                div().text_color(p.ink).child(chunk)
+            });
+            cur_hit = is_hit;
+        }
+        run.push(ch);
+    }
+    if !run.is_empty() {
+        row = row.child(if cur_hit {
+            div()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(p.leaf)
+                .child(run)
+        } else {
+            div().text_color(p.ink).child(run)
+        });
+    }
+    row
 }

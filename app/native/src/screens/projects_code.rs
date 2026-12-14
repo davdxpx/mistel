@@ -549,6 +549,7 @@ pub fn render_tab_file(
                 window.focus(&focus, cx);
                 this.state.active_input = Some(InputId::ProjectsFileEditor);
                 this.state.projects_ui.file_editor.set_line_col(line, col);
+                this.state.reset_caret_blink();
                 cx.notify();
             });
         },

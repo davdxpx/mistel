@@ -705,6 +705,7 @@ fn render_main_pane(
                         let focus = this.focus_handle.clone();
                         window.focus(&focus, cx);
                         this.state.active_input = Some(InputId::EditorSource);
+                        this.state.reset_caret_blink();
                         if let Some(t) = this
                             .state
                             .editor_ui
