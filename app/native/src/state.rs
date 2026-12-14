@@ -293,7 +293,14 @@ impl Default for PacksUiState {
     }
 }
 
+static NEXT_EDITOR_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn next_editor_tab_id() -> u64 {
+    NEXT_EDITOR_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct EditorTab {
+    pub id: u64,
     pub path: Option<PathBuf>,
     pub title: String,
     pub dirty: bool,
@@ -305,9 +312,28 @@ pub struct EditorTab {
 
 impl EditorTab {
     pub fn new_untitled() -> Self {
-        let sample = "format = \"mncf/1\"\n\n[game]\nid = \"0100000000010000\"\nname = \"Untitled Game\"\n\n[builds.\"1.0.0\"]\n\n[[cheats]]\nid = \"example-cheat\"\nname = \"Example Cheat\"\nrun = \"frame\"\n";
+        let sample = concat!(
+            "format = \"mncf/1\"\n",
+            "name = \"Untitled cheats\"\n\n",
+            "[game]\n",
+            "platform = \"switch\"\n",
+            "id = \"0100000000010000\"\n",
+            "name = \"Untitled Game\"\n\n",
+            "[builds.\"1.0.0\"]\n",
+            "modules = { main = \"0000000000000000\" }\n\n",
+            "[[cheat]]\n",
+            "id = \"example-cheat\"\n",
+            "name = \"Example Cheat\"\n",
+            "group = \"Player\"\n",
+            "run = \"on\"\n\n",
+            "  [[cheat.write]]\n",
+            "  at = { module = \"main\", offsets = { \"1.0.0\" = 0x1000 } }\n",
+            "  type = \"u32\"\n",
+            "  value = 1\n",
+        );
         let parsed = Some(editor::parse(sample));
         Self {
+            id: next_editor_tab_id(),
             path: None,
             title: "untitled.mncf".to_string(),
             dirty: false,
@@ -338,7 +364,7 @@ impl Default for EditorUiState {
             tabs: vec![EditorTab::new_untitled()],
             active_tab: 0,
             form_mode: true,
-            form_name: TextField::new("Cheat display name"),
+            form_name: TextField::new("Cheat display name").with_value("Example Cheat"),
             disasm_addr: TextField::new("0x0").with_value("0x0"),
             disasm_lines: Vec::new(),
             checking: false,
@@ -959,11 +985,36 @@ impl MistelState {
             projects_ui: ProjectsUiState::default(),
             settings_ui: SettingsUiState::default(),
         };
+        st.projects_ui.recent_projects = st
+            .settings
+            .recent_projects
+            .iter()
+            .filter(|p| p.is_dir())
+            .cloned()
+            .collect();
         st.refresh_environment();
         st
     }
 
     pub fn refresh_environment(&mut self) {
+        if let Ok(mut env) = load_recomp_env(&self.paths.config_dir) {
+            if let Some(raw_active) = env
+                .active_engine
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let has_peanuts = env.engines.contains_key("peanuts")
+                    || env
+                        .peanuts_repo
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                if raw_active != "peanuts" && !env.engines.contains_key(raw_active) && has_peanuts {
+                    env.active_engine = Some("peanuts".to_string());
+                    let _ = mistel_core::recomp::save_recomp_env(&self.paths.config_dir, &env);
+                }
+            }
+        }
         self.engines = list_engines(&self.paths.config_dir);
         self.toolchain = inspect_status(&self.paths.config_dir, &self.paths.data_dir);
         let managed_adb = device::install::managed_dir(&self.paths.data_dir);
@@ -1155,6 +1206,9 @@ impl MistelState {
     }
 
     pub fn select_engine(&mut self, engine_id: &str) {
+        if !self.engines.iter().any(|e| e.id == engine_id) {
+            return;
+        }
         self.settings.active_engine_id = Some(engine_id.to_string());
         if let Ok(mut env) = load_recomp_env(&self.paths.config_dir) {
             env.active_engine = Some(engine_id.to_string());
@@ -1162,6 +1216,60 @@ impl MistelState {
         }
         self.persist_settings();
         self.refresh_environment();
+    }
+
+    pub fn record_recent_project(&mut self, folder: PathBuf) {
+        self.projects_ui.recent_projects.retain(|p| p != &folder);
+        self.projects_ui.recent_projects.insert(0, folder);
+        self.projects_ui.recent_projects.truncate(10);
+        self.settings.recent_projects = self.projects_ui.recent_projects.clone();
+        self.persist_settings();
+    }
+
+    pub fn reorder_editor_tab(
+        &mut self,
+        dragged_tab_id: u64,
+        target_idx: usize,
+        after_mid: Option<bool>,
+    ) -> bool {
+        let Some(from_idx) = self
+            .editor_ui
+            .tabs
+            .iter()
+            .position(|t| t.id == dragged_tab_id)
+        else {
+            return false;
+        };
+        if target_idx >= self.editor_ui.tabs.len() || from_idx == target_idx {
+            return false;
+        }
+        if let Some(after) = after_mid {
+            if (from_idx < target_idx && !after) || (from_idx > target_idx && after) {
+                return false;
+            }
+        }
+        let active_id = self
+            .editor_ui
+            .tabs
+            .get(self.editor_ui.active_tab)
+            .map(|t| t.id);
+        let tab = self.editor_ui.tabs.remove(from_idx);
+        let insert_at = target_idx.min(self.editor_ui.tabs.len());
+        self.editor_ui.tabs.insert(insert_at, tab);
+        if let Some(aid) = active_id {
+            if let Some(new_active) = self.editor_ui.tabs.iter().position(|t| t.id == aid) {
+                self.editor_ui.active_tab = new_active;
+            }
+        }
+        true
+    }
+
+    pub fn move_editor_tab_to_end(&mut self, dragged_tab_id: u64) -> bool {
+        let len = self.editor_ui.tabs.len();
+        if len < 2 {
+            return false;
+        }
+        self.reorder_editor_tab(dragged_tab_id, len - 1, None)
     }
 
     pub fn set_update_channel(&mut self, channel: UpdateChannel) {
@@ -1203,6 +1311,7 @@ impl MistelState {
                     .unwrap_or("cheat.mncf")
                     .to_string();
                 self.editor_ui.tabs.push(EditorTab {
+                    id: next_editor_tab_id(),
                     path: Some(path),
                     title,
                     dirty: false,
@@ -1565,5 +1674,61 @@ mod tests {
         let hits = filter_palette_actions("olive");
         assert!(hits.iter().any(|a| a.id == "theme-toggle"));
         assert!(filter_palette_actions("zzzz-missing").is_empty());
+    }
+
+    #[test]
+    fn untitled_editor_tab_parses_cleanly_without_errors() {
+        let tab = EditorTab::new_untitled();
+        let parsed = tab.parsed.expect("initial tab should be parsed");
+        assert!(
+            parsed.error.is_none(),
+            "unexpected parse error: {:?}",
+            parsed.error
+        );
+        let model = parsed.model.expect("initial tab should produce a model");
+        assert_eq!(model.cheats.len(), 1);
+        assert_eq!(model.cheats[0].name, "Example Cheat");
+    }
+
+    #[test]
+    fn reorder_editor_tab_moves_preserves_active_and_respects_midpoint() {
+        let root = std::env::temp_dir().join(format!("mistel-tab-reorder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut st = MistelState::load(AppPaths::from_root(&root), test_fonts());
+        st.editor_ui.tabs.push(EditorTab::new_untitled());
+        st.editor_ui.tabs.push(EditorTab::new_untitled());
+        let id0 = st.editor_ui.tabs[0].id;
+        let id1 = st.editor_ui.tabs[1].id;
+        let id2 = st.editor_ui.tabs[2].id;
+        st.editor_ui.active_tab = 0;
+
+        // Midpoint guard rejects premature move
+        assert!(!st.reorder_editor_tab(id0, 1, Some(false)));
+        // Past midpoint swaps 0 -> 1 and tracks active_tab on id0
+        assert!(st.reorder_editor_tab(id0, 1, Some(true)));
+        assert_eq!(
+            st.editor_ui.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![id1, id0, id2]
+        );
+        assert_eq!(st.editor_ui.active_tab, 1);
+
+        // Move active id0 to end via drop zone
+        assert!(st.move_editor_tab_to_end(id0));
+        assert_eq!(
+            st.editor_ui.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![id1, id2, id0]
+        );
+        assert_eq!(st.editor_ui.active_tab, 2);
+
+        // Dragging right-to-left past midpoint moves id0 -> 0
+        assert!(!st.reorder_editor_tab(id0, 0, Some(true)));
+        assert!(st.reorder_editor_tab(id0, 0, Some(false)));
+        assert_eq!(
+            st.editor_ui.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![id0, id1, id2]
+        );
+        assert_eq!(st.editor_ui.active_tab, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

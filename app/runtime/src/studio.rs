@@ -28,8 +28,9 @@ use mistel_core::lab::{
     TargetValidation,
 };
 use mistel_core::project::{
-    init_blank, init_from_dump, load_project, validate_project_tree, ProjectInitOptions,
-    ProjectInitReport,
+    init_blank, init_from_dump, load_project, parse_legacy_kit_project_bytes,
+    parse_mistel_project_bytes, MistelProject, ProjectInitOptions, ProjectInitReport,
+    MAX_MANIFEST_BYTES,
 };
 use mistel_core::targets::{
     peanuts::PeanutsTarget, verify_artifact_with_options, TargetInfo, TargetRegistry,
@@ -191,12 +192,58 @@ pub fn write_dump_link(
     mistel_core::error::write_atomic(&config_dir.join(KIT_DUMPS_FILE), &bytes)
 }
 
+/// Reads just the project manifest (`mistel.toml` or legacy `kit.toml`) so Studio can open
+/// workspaces that contain extra folders (such as build artifacts or VCS metadata), while export
+/// still enforces strict `validate_project_tree`.
+fn read_project_manifest(project_dir: &Path) -> CoreResult<MistelProject> {
+    let dir_meta = std::fs::symlink_metadata(project_dir)
+        .map_err(|e| mistel_core::error::io_error(project_dir, &e))?;
+    if !dir_meta.is_dir() {
+        return Err(Error::Value(format!(
+            "{} is not a directory",
+            project_dir.display()
+        )));
+    }
+    let read_checked = |path: &Path| -> CoreResult<Vec<u8>> {
+        let meta =
+            std::fs::symlink_metadata(path).map_err(|e| mistel_core::error::io_error(path, &e))?;
+        if meta.file_type().is_symlink() {
+            return Err(Error::Value(format!(
+                "symbolic links are not allowed in Mistel projects: {}",
+                path.display()
+            )));
+        }
+        if meta.len() > MAX_MANIFEST_BYTES as u64 {
+            return Err(Error::Value(format!(
+                "{}: size {} bytes exceeds limit of {MAX_MANIFEST_BYTES} bytes",
+                path.display(),
+                meta.len()
+            )));
+        }
+        mistel_core::error::read(path)
+    };
+    let mistel_path = project_dir.join("mistel.toml");
+    if mistel_path.is_file() {
+        let bytes = read_checked(&mistel_path)?;
+        return parse_mistel_project_bytes(&bytes);
+    }
+    let kit_path = project_dir.join("kit.toml");
+    if kit_path.is_file() {
+        let bytes = read_checked(&kit_path)?;
+        return parse_legacy_kit_project_bytes(&bytes);
+    }
+    Err(Error::Value(format!(
+        "Mistel project {} is missing mistel.toml (or legacy kit.toml)",
+        project_dir.display()
+    )))
+}
+
 /// Opens a project and checks its dump link from this computer's settings.
 pub fn open_project_with_links(
     project_dir: &Path,
     config_dir: &Path,
 ) -> CoreResult<StudioProjectInfo> {
-    let id = load_project(project_dir)?.id;
+    let id = read_project_manifest(project_dir)?.id;
     let links = read_dump_links(config_dir);
     let dump = links.get(&id).map(PathBuf::from);
     open_studio_project_with_dump(project_dir, dump.as_deref())
@@ -210,7 +257,7 @@ pub fn link_project_dump(
     dump_dir: &Path,
     config_dir: &Path,
 ) -> CoreResult<StudioProjectInfo> {
-    let project = load_project(project_dir)?;
+    let project = read_project_manifest(project_dir)?;
     inspect_dump_dir(dump_dir)?;
     let link = check_dump_link(&project, Some(dump_dir));
     match link.state {
@@ -334,26 +381,37 @@ pub fn open_studio_project_with_dump(
     project_dir: &Path,
     dump_dir: Option<&Path>,
 ) -> CoreResult<StudioProjectInfo> {
-    let tree = validate_project_tree(project_dir)?;
-    let proj = &tree.project;
+    let proj = read_project_manifest(project_dir)?;
     let manifest_path = if project_dir.join("mistel.toml").is_file() {
         project_dir.join("mistel.toml")
     } else {
         project_dir.join("kit.toml")
     };
-    let has_display_config = tree.files.contains_key("display/screen.toml");
+    let has_display_config = project_dir.join("display/screen.toml").is_file();
     let display_config_path = has_display_config.then(|| {
         project_dir
             .join("display/screen.toml")
             .display()
             .to_string()
     });
-    let content_recipes: Vec<String> = tree
-        .files
-        .keys()
-        .filter(|rel| rel.starts_with("content/") && rel.ends_with(".toml"))
-        .map(|rel| project_dir.join(rel).display().to_string())
-        .collect();
+    let mut content_recipes = Vec::new();
+    let content_dir = project_dir.join("content");
+    if content_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&content_dir) {
+            let mut found: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+                })
+                .collect();
+            found.sort();
+            content_recipes = found.into_iter().map(|p| p.display().to_string()).collect();
+        }
+    }
 
     Ok(StudioProjectInfo {
         project_dir: project_dir.display().to_string(),
@@ -370,7 +428,7 @@ pub fn open_studio_project_with_dump(
         display_config_path,
         seeds_dir: project_dir.join("seeds").display().to_string(),
         content_recipes,
-        dump: check_dump_link(proj, dump_dir),
+        dump: check_dump_link(&proj, dump_dir),
     })
 }
 
@@ -1580,6 +1638,33 @@ expect_format = "json"
         assert_eq!(info.name, "Blank Studio Kit");
         assert_eq!(info.title_id, "0100ABCDEF123456");
         assert!(matches!(info.dump.state, DumpLinkState::Unlinked));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn studio_reopens_project_with_extra_dist_dir() {
+        let root = std::env::temp_dir().join(format!("mistel-rt-dist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg_dir = root.join("cfg");
+        let proj_dir = root.join("proj");
+
+        init_blank_project(
+            &proj_dir,
+            Some("Dist Reopen Kit".into()),
+            Some("010051f0207b2000".into()),
+            vec!["peanuts".into()],
+            None,
+            false,
+        )
+        .unwrap();
+        std::fs::create_dir_all(proj_dir.join("dist")).unwrap();
+
+        let opened = open_studio_project(&proj_dir).unwrap();
+        assert_eq!(opened.name, "Dist Reopen Kit");
+        let reopened = open_project_with_links(&proj_dir, &cfg_dir).unwrap();
+        assert_eq!(reopened.name, "Dist Reopen Kit");
+        assert!(mistel_core::project::validate_project_tree(&proj_dir).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -159,6 +159,7 @@ impl MistelApp {
             .iter()
             .enumerate()
             .map(|(i, tab)| TabItemView {
+                tab_id: tab.id,
                 title: tab.title.clone().into(),
                 tab_icon: if tab.path.is_some() {
                     Icon::Editor
@@ -202,6 +203,8 @@ impl MistelApp {
 
         let entity_sel = cx.entity().downgrade();
         let entity_cls = cx.entity().downgrade();
+        let entity_reord = cx.entity().downgrade();
+        let entity_end = cx.entity().downgrade();
 
         tab_strip(
             "global-shell-tabs",
@@ -247,6 +250,23 @@ impl MistelApp {
                             this.state.active_input = None;
                         }
                         crate::screens::editor::sync_form_name(this);
+                        cx.notify();
+                    }
+                });
+            },
+            move |drag_id, target_idx, after_mid, _, cx| {
+                let _ = entity_reord.update(cx, |this, cx| {
+                    if this
+                        .state
+                        .reorder_editor_tab(drag_id, target_idx, after_mid)
+                    {
+                        cx.notify();
+                    }
+                });
+            },
+            move |drag_id, _, cx| {
+                let _ = entity_end.update(cx, |this, cx| {
+                    if this.state.move_editor_tab_to_end(drag_id) {
                         cx.notify();
                     }
                 });
@@ -2251,9 +2271,7 @@ impl MistelApp {
                                 match res {
                                     Ok((info, maybe_work)) => {
                                         let pdir = PathBuf::from(&info.project_dir);
-                                        if !app.state.projects_ui.recent_projects.contains(&pdir) {
-                                            app.state.projects_ui.recent_projects.insert(0, pdir);
-                                        }
+                                        app.state.record_recent_project(pdir);
                                         if let Some(wdir) = maybe_work {
                                             app.state
                                                 .projects_ui

@@ -120,6 +120,7 @@ pub struct Settings {
     pub update_channel: UpdateChannel,
     pub update_schedule: UpdateSchedule,
     pub adb_path: Option<PathBuf>,
+    pub recent_projects: Vec<PathBuf>,
 }
 
 impl Default for Settings {
@@ -144,6 +145,7 @@ impl Default for Settings {
             update_channel: UpdateChannel::Stable,
             update_schedule: UpdateSchedule::OnStart,
             adb_path: None,
+            recent_projects: Vec::new(),
         }
     }
 }

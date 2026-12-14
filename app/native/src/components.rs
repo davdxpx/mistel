@@ -924,10 +924,47 @@ pub fn status_popover(
 
 /// View model for one tab inside Mistel's global 38px `tab_strip` (`TabStrip.svelte` geometry).
 pub struct TabItemView {
+    pub tab_id: u64,
     pub title: SharedString,
     pub tab_icon: Icon,
     pub dirty: bool,
     pub active: bool,
+}
+
+#[derive(Clone)]
+struct TabDragPayload {
+    strip_id: &'static str,
+    tab_id: u64,
+    title: SharedString,
+    tab_icon: Icon,
+    bg: Hsla,
+    fg: Hsla,
+    accent: Hsla,
+    border: Hsla,
+}
+
+struct TabDragGhost(TabDragPayload);
+
+impl gpui::Render for TabDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        div()
+            .h(px(32.0))
+            .px_3()
+            .rounded(px(6.0))
+            .bg(self.0.bg)
+            .border_1()
+            .border_color(self.0.border)
+            .text_color(self.0.fg)
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .shadow_md()
+            .opacity(0.92)
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(icon(self.0.tab_icon, 13.0, self.0.accent))
+            .child(self.0.title.clone())
+    }
 }
 
 /// Authentic Mistel `TabStrip` bar (`38px` `wash` bar, active `paper` tab fusing down via `-1px` bottom margin).
@@ -940,6 +977,8 @@ pub fn tab_strip(
     motion_mode: MotionMode,
     on_select: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
     on_close: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
+    on_reorder: impl Fn(u64, usize, Option<bool>, &mut Window, &mut App) + Clone + 'static,
+    on_drop_end: impl Fn(u64, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     let mut row = div()
         .h(px(38.0))
@@ -964,6 +1003,8 @@ pub fn tab_strip(
         let on_sel = on_select.clone();
         let on_cls_mid = on_close.clone();
         let on_cls_btn = on_close.clone();
+        let on_reord_move = on_reorder.clone();
+        let on_reord_drop = on_reorder.clone();
 
         let tab_bg = if t.active {
             p.paper
@@ -973,7 +1014,11 @@ pub fn tab_strip(
         let tab_fg = if t.active { p.ink } else { p.ink2 };
         let icon_fg = if t.active { p.leaf_accent } else { p.ink3 };
         let hover_bg = if t.active { p.paper } else { p.sel };
-        let group_id: SharedString = format!("{id}-tab-{idx}").into();
+        let sel_bg = p.sel;
+        let drop_accent = p.leaf_accent;
+        let stable_key = t.tab_id as usize;
+        let tab_id = t.tab_id;
+        let group_id: SharedString = format!("{id}-tab-{stable_key}").into();
         let fw = if t.active {
             gpui::FontWeight::SEMIBOLD
         } else {
@@ -981,7 +1026,7 @@ pub fn tab_strip(
         };
 
         let close_btn = div()
-            .id((id, 1000usize + idx))
+            .id((id, 1_000_000usize.wrapping_add(stable_key)))
             .size(px(18.0))
             .flex_none()
             .rounded(px(3.0))
@@ -1022,17 +1067,28 @@ pub fn tab_strip(
             } else {
                 motion::fade_swap(
                     div()
-                        .id((id, 3000usize + idx))
+                        .id((id, 3_000_000usize.wrapping_add(stable_key)))
                         .opacity(if t.active { 0.72 } else { 0.0 })
                         .group_hover(group_id.clone(), |s| s.opacity(1.0))
                         .child(icon(Icon::WinClose, 10.0, p.ink2)),
-                    (id, 4000usize + idx),
+                    (id, 4_000_000usize.wrapping_add(stable_key)),
                     motion_mode,
                 )
             });
 
+        let drag_payload = TabDragPayload {
+            strip_id: id,
+            tab_id,
+            title: t.title.clone(),
+            tab_icon: t.tab_icon,
+            bg: p.paper,
+            fg: p.ink,
+            accent: p.leaf_accent,
+            border: p.leaf_accent,
+        };
+
         let mut tab_el = div()
-            .id((id, 5000usize + idx))
+            .id((id, 5_000_000usize.wrapping_add(stable_key)))
             .group(group_id)
             .h_full()
             .min_w(px(110.0))
@@ -1049,6 +1105,32 @@ pub fn tab_strip(
             .flex()
             .items_center()
             .gap_1p5()
+            .on_drag(drag_payload, |drag, _pos, _w, cx| {
+                cx.new(|_| TabDragGhost(drag.clone()))
+            })
+            .drag_over::<TabDragPayload>(move |style, drag, _, _| {
+                if drag.strip_id == id && drag.tab_id != tab_id {
+                    style.bg(sel_bg).border_l_2().border_color(drop_accent)
+                } else {
+                    style
+                }
+            })
+            .on_drag_move::<TabDragPayload>(move |ev, w, cx| {
+                let drag = ev.drag(cx);
+                if drag.strip_id == id
+                    && drag.tab_id != tab_id
+                    && ev.bounds.contains(&ev.event.position)
+                {
+                    let mid_x = ev.bounds.origin.x + ev.bounds.size.width * 0.5;
+                    let after_mid = ev.event.position.x > mid_x;
+                    on_reord_move(drag.tab_id, idx, Some(after_mid), w, cx);
+                }
+            })
+            .on_drop::<TabDragPayload>(move |drag, w, cx| {
+                if drag.strip_id == id && drag.tab_id != tab_id {
+                    on_reord_drop(drag.tab_id, idx, None, w, cx);
+                }
+            })
             .on_mouse_down(MouseButton::Middle, move |_, w, cx| {
                 cx.stop_propagation();
                 on_cls_mid(idx, w, cx);
@@ -1064,6 +1146,27 @@ pub fn tab_strip(
 
         list = list.child(tab_el);
     }
+
+    let end_accent = p.leaf_accent;
+    let end_sel = p.sel;
+    let end_spacer = div()
+        .id((id, 999_999usize))
+        .flex_1()
+        .min_w(px(24.0))
+        .h_full()
+        .drag_over::<TabDragPayload>(move |style, drag, _, _| {
+            if drag.strip_id == id {
+                style.bg(end_sel).border_l_2().border_color(end_accent)
+            } else {
+                style
+            }
+        })
+        .on_drop::<TabDragPayload>(move |drag, w, cx| {
+            if drag.strip_id == id {
+                on_drop_end(drag.tab_id, w, cx);
+            }
+        });
+    list = list.child(end_spacer);
 
     row = row.child(list);
     if let Some(a) = aside {

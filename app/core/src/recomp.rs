@@ -460,7 +460,12 @@ fn normalize_env(cfg: &RecompEnvConfig) -> RecompEnvConfig {
     } else if let Some(ref p) = peanuts_repo {
         engines.insert(DEFAULT_ENGINE_ID.to_string(), p.clone());
     }
-    let active_engine = opt_clean(&cfg.active_engine).or_else(|| Some(DEFAULT_ENGINE_ID.to_string()));
+    let active_engine = match opt_clean(&cfg.active_engine) {
+        Some(id) if id == DEFAULT_ENGINE_ID || engines.contains_key(id.as_str()) => Some(id),
+        Some(_) if engines.contains_key(DEFAULT_ENGINE_ID) => Some(DEFAULT_ENGINE_ID.to_string()),
+        Some(id) => Some(id),
+        None => Some(DEFAULT_ENGINE_ID.to_string()),
+    };
     RecompEnvConfig {
         active_engine,
         peanuts_repo,
@@ -723,7 +728,13 @@ fn host_dir_label(layout: PeanutsRepoLayout) -> &'static str {
 
 fn resolve_repo(cfg: &RecompEnvConfig) -> Option<PathBuf> {
     let active = cfg.active_engine.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_ENGINE_ID);
-    resolve_engine_path(cfg, active)
+    resolve_engine_path(cfg, active).or_else(|| {
+        if active != DEFAULT_ENGINE_ID {
+            resolve_engine_path(cfg, DEFAULT_ENGINE_ID)
+        } else {
+            None
+        }
+    })
 }
 
 fn valid_engine_id(id: &str) -> bool {
@@ -3801,6 +3812,28 @@ reason = "synthetic cut"
         assert_eq!(resolve_games_dir(&repo), Some(repo.join("dm/games")));
         assert_eq!(resolve_host_dir(&repo), Some(repo.join("dm/host")));
         assert_eq!(resolve_repo_tool(&repo, "nso.py"), Some(repo.join("dm/tools/nso.py")));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn stale_active_engine_heals_to_peanuts() {
+        let root = temp_dir("stale-active-engine");
+        let peanuts_dir = root.join("peanuts-repo");
+        std::fs::create_dir_all(&peanuts_dir).unwrap();
+
+        let mut engines = BTreeMap::new();
+        engines.insert("peanuts".to_string(), peanuts_dir.display().to_string());
+        let cfg = RecompEnvConfig {
+            active_engine: Some("unknown".to_string()),
+            peanuts_repo: Some(peanuts_dir.display().to_string()),
+            engines,
+            ..Default::default()
+        };
+
+        let norm = normalize_env(&cfg);
+        assert_eq!(norm.active_engine.as_deref(), Some("peanuts"));
+        assert_eq!(resolve_repo(&cfg), Some(peanuts_dir));
 
         std::fs::remove_dir_all(&root).unwrap();
     }

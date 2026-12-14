@@ -2289,14 +2289,16 @@ fn open_project_folder(app: &mut MistelApp, folder: PathBuf, cx: &mut Context<Mi
     let cfg_dir = app.state.paths.config_dir.clone();
     match studio::open_project_with_links(&folder, &cfg_dir) {
         Ok(info) => {
-            if !app.state.projects_ui.recent_projects.contains(&folder) {
-                app.state.projects_ui.recent_projects.insert(0, folder);
-            }
-            if app.state.engines.iter().any(|e| e.id == info.engine) {
-                app.state.select_engine(&info.engine);
-            }
+            app.state.record_recent_project(folder.clone());
             app.state
                 .push_activity(Fit::Ok, "project", format!("Opened {}", info.name));
+            if let Err(msg) = validate_project_tree(&folder) {
+                app.state.push_activity(
+                    Fit::Warn,
+                    "project",
+                    format!("Project opened, but export preflight reports: {msg}"),
+                );
+            }
             app.state.projects_ui.project = Some(info);
             app.state.projects_ui.file_snapshot.clear();
             app.state.reload_project_tree_now();
