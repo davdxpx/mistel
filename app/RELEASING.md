@@ -4,7 +4,7 @@ How a release of the Mistel app is made, what it contains, how its updates are s
 
 ## What a release is
 
-A tag `app-v<version>` on `main` starts the [App release](../.github/workflows/app-release.yml) workflow. It builds the desktop installers and the `mistel-cli` binary on Windows and Linux, runs the app's checks (`npm run check`, `npm test`, `cargo fmt --check`, `cargo clippy`, `cargo test`, the version check), installs what it built (`scripts/install-check.ps1` for the setup.exe and the MSI, `scripts/install-check.sh` for the .deb and the AppImage: install, open a made-up cheat file the way a double click does and see it in a tab, open a second one while Mistel runs and see it go to the same window, uninstall, nothing left) and makes a **draft** GitHub Release with:
+A tag `app-v<version>` on `main` starts the [App release](../.github/workflows/app-release.yml) workflow. It builds the desktop installers and the `mistel` CLI binary on Windows and Linux, runs the app's checks (`npm run check`, `npm test`, `cargo fmt --check`, `cargo clippy`, `cargo test`, the version check), installs what it built (`scripts/install-check.ps1` for the setup.exe and the MSI, `scripts/install-check.sh` for the .deb and the AppImage: install, open a made-up cheat file the way a double click does and see it in a tab, open a second one while Mistel runs and see it go to the same window, uninstall, nothing left) and makes a **draft** GitHub Release with:
 
 | File | For |
 |---|---|
@@ -13,8 +13,8 @@ A tag `app-v<version>` on `main` starts the [App release](../.github/workflows/a
 | `Mistel_<version>_amd64.AppImage` | Any Linux with WebKitGTK 4.1. Runs without installing; does not register the file types |
 | `Mistel_<version>_amd64.deb` | Debian 12 and later, Ubuntu 22.04 and later |
 | `Mistel-<version>-1.x86_64.rpm` | Fedora, openSUSE and other RPM systems |
-| `mistel-cli-<version>-windows-x86_64.zip` | Windows `mistel-cli.exe` command-line and local MCP server binary |
-| `mistel-cli-<version>-linux-x86_64.tar.gz` | Linux `mistel-cli` command-line and local MCP server binary |
+| `mistel-<version>-windows-x86_64.zip` | Windows `mistel.exe` command-line and local MCP server binary |
+| `mistel-<version>-linux-x86_64.tar.gz` | Linux `mistel` command-line and local MCP server binary |
 | `SHA256SUMS` | The SHA-256 of every file above |
 | `latest.json` and one `.sig` per installer | Only once updates are on (see below): what the app's updater reads (desktop installers only) |
 

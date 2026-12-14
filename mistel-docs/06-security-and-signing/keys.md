@@ -30,7 +30,7 @@ Peanuts Native Kits (`.pnk`) evaluate `kit.sig` (Ed25519 over `SHA-256(kit.toml)
 2. **`trusted_creator` (Tier 2)**: `kit.sig` verifies against a key in the player's local `mncf-keys/1` trust list (`trusted.toml`). Safe and typed capabilities are allowed; `raw_code_cuts` requires a one-time notice naming the verified creator.
 3. **`local_unsigned` (Tier 3)**: `kit.sig` is absent (`unsigned`) or signed only by an unrecognized key (`unknown-key`). Green capabilities auto-allow on confirm, Yellow capabilities (`runtime_tuning`, `typed_patches`, `anchors`) are highlighted, and Orange (`raw_code_cuts`) stays disabled unless explicitly opted in.
 
-Invalid or revoked signatures, or expired/revoked `kit.cert` delegations, are always rejected. See [cli.md](../05-cli-and-mcp/cli.md) for `mistel-cli kit cert issue` and `mistel-cli kit cert inspect`.
+Invalid or revoked signatures, or expired/revoked `kit.cert` delegations, are always rejected. See [cli.md](../05-cli-and-mcp/cli.md) for `mistel kit cert issue` and `mistel kit cert inspect`.
 
 ## When a key must go
 

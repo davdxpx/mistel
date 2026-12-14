@@ -1,7 +1,7 @@
 #!/bin/sh
 # Cross-language Rust <-> Java .pnk conformance test suite (GPL-3.0-only, zero binary fixtures).
 # Generates synthetic .pnk archives at runtime in a temporary directory and checks that
-# mistel-cli (Rust pnk crate) and InspectPnk (Java pnk-java library) agree 100%.
+# mistel CLI (Rust pnk crate, package mistel-cli) and InspectPnk (Java pnk-java library) agree 100%.
 set -eu
 
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -31,7 +31,7 @@ case "$(uname -s)" in
         ;;
 esac
 
-echo "[1/3] Building mistel-cli (Rust)..."
+echo "[1/3] Building mistel CLI (package mistel-cli)..."
 cargo build --manifest-path "$REPO_ROOT/app/Cargo.toml" --offline -p mistel-cli --quiet
 
 echo "[2/3] Building and testing pnk-java..."
@@ -41,7 +41,7 @@ TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/app/target}"
 if command -v cygpath >/dev/null 2>&1; then
     TARGET_ROOT="$(cygpath -m "$TARGET_ROOT")"
 fi
-CLI_BIN="$TARGET_ROOT/debug/mistel-cli${EXE_EXT}"
+CLI_BIN="$TARGET_ROOT/debug/mistel${EXE_EXT}"
 
 echo "[3/3] Running Rust <-> Java .pnk conformance checks..."
 PYTHONUTF8=1 "$PY_BIN" - "$CLI_BIN" "$JAVA_BIN" <<'PY'
@@ -455,7 +455,7 @@ try:
     # 4. Tampered archive rejection in both Rust and Java
     r_bad_proc = run_cmd([cli_bin, "verify-kit", str(pnk_tampered), "--json"], expect_ok=False)
     if r_bad_proc.returncode == 0:
-        raise AssertionError("Rust mistel-cli unexpectedly accepted tampered .pnk")
+        raise AssertionError("Rust mistel CLI unexpectedly accepted tampered .pnk")
     r_bad = json.loads(r_bad_proc.stdout)
     assert_eq("tampered.rust.ok", r_bad["ok"], False)
     if not any("digest" in err.lower() or "sha-256" in err.lower() for err in r_bad["errors"]):

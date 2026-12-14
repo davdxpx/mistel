@@ -1,6 +1,6 @@
 # Recompilation Pipeline
 
-Mistel's recompilation pipeline (`mistel-core::recomp` and `mistel-cli recomp`) coordinates local engine checkouts, managed build tools, game container ingestion, ExeFS surveying, Android pack generation, update porting, and run-log diagnosis while keeping all keys, firmware, and extracted game binaries strictly outside shareable kit projects.
+Mistel's recompilation pipeline (`mistel-core::recomp` and `mistel recomp`) coordinates local engine checkouts, managed build tools, game container ingestion, ExeFS surveying, Android pack generation, update porting, and run-log diagnosis while keeping all keys, firmware, and extracted game binaries strictly outside shareable kit projects.
 
 ## Target engine registry
 
@@ -21,9 +21,11 @@ To avoid manual environment setup on Windows and Linux, [`app/runtime/src/toolch
 3. Installs Python packer dependencies (`capstone`, `lz4`, `zbic`).
 4. Builds static `zlib` (on Windows) and `nximport_cli`, connects `peanuts`, and records all resolved binary paths in `<config-dir>/recomp-env.toml`.
 
+Run `mistel toolchain status` to inspect managed tool readiness or `mistel toolchain install [--engine <id>] [--dry-run]` to provision or repair the managed environment from the CLI.
+
 ## The 7-stage bringup guide (`recomp next`)
 
-`mistel-cli recomp next` (and the **Next Recommended** panel in the Projects Inspector) inspects `<config-dir>/recomp-env.toml`, `<work-dir>`, and `<project-dir>` on disk and reports the active stage:
+`mistel recomp next` (and the **Next Recommended** panel in the Projects Inspector) inspects `<config-dir>/recomp-env.toml`, `<work-dir>`, and `<project-dir>` on disk and reports the active stage:
 
 1. **`01_env`**: Configure local `prod.keys`, target engine, `nximport_cli`, and Python tools (`recomp doctor`).
 2. **`02_ingest`**: Ingest base `.nsp`/`.xci` plus updates/DLC into a local `.nup` container and extracted `exefs/` modules (`recomp ingest`).

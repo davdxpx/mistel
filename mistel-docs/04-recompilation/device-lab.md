@@ -34,27 +34,33 @@ Test and developer builds of Peanuts Native honor `DM_SAVE` inside `files/env-<t
 
 The player's primary save inside Peanuts Native is never modified by Mistel smoke runs or cheat tests.
 
-## Lab workflows (`push`, `smoke`, `pull-seeds`, `compat.toml`)
+## Lab workflows (`push`, `smoke`, `pull-seeds`, `pull-logs`, `compat.toml`)
 
 ### `lab push`
 
-`mistel-cli lab push <artifact> --target <id> [--dry-run] [--json]` (or **Push Artifact** in the Lab tab):
+`mistel lab push <artifact> --target <id> [--dry-run] [--json]` (or **Push Artifact** in the Lab tab):
 
 - Verifies `.pnk`, `.mnmf`, or `.mncf` artifacts before transfer (and checks `.nup` payloads).
 - Streams files into the device temporary folder via `adb exec-in` (avoiding shell redirection byte truncation on Windows), verifies SHA-256 on device, copies into the app sandbox via `run-as`, and reads back to confirm integrity.
 
 ### `lab smoke`
 
-`mistel-cli lab smoke --target <id> --title <title_id> [--aspect 16:9,20:9] [--seconds 20] [--out <dir>] [--dry-run] [--json]` (or **Run Smoke** in the Lab tab):
+`mistel lab smoke --target <id> --title <title_id> [--aspect 16:9,20:9] [--seconds 20] [--out <dir>] [--diagnose] [--dry-run] [--json]` (or **Run Smoke** in the Lab tab):
 
 - Launches the title under `DM_SAVE` isolation for each requested aspect ratio (`DM_VK_PICTURE_ASPECT`, duration `1..=120` seconds in CLI, `5..=300` seconds in UI smoke args).
-- Captures per-aspect metrics (`fps_avg`, `fps_p1`, `temp_c_avg`, `missing_shaders`, `error_lines`), confirms `save_isolated` and `env_restored`, and saves PNG screenshots displayed as inline thumbnails in the Lab tab.
+- Captures per-aspect metrics (`fps_avg`, `fps_p1`, `temp_c_avg`, `missing_shaders`, `error_lines`), confirms `save_isolated` and `env_restored`, saves PNG screenshots displayed as inline thumbnails in the Lab tab, writes `smoke-<title>-<aspect>.log` when `--out` is passed, and optionally runs `recomp.diagnose` when `--diagnose` is set.
 
 ### `lab pull-seeds`
 
-`mistel-cli lab pull-seeds --target <id> --title <title_id> --out <dir> [--dry-run] [--json]` (or **Pull Seeds** in the Lab tab):
+`mistel lab pull-seeds --target <id> --title <title_id> --out <dir> [--dry-run] [--json]` (or **Pull Seeds** in the Lab tab):
 
 - Discovers `.seed` and `.keys` prewarm files for `<title_id>` on the target sandbox, pulls new or changed files into `<project-dir>/seeds/` (skipping identical existing files), and verifies SHA-256 digests on every pulled file.
+
+### `lab pull-logs`
+
+`mistel lab pull-logs --target <id> --out <dir> [--title <tid>] [--lines <N>] [--diagnose] [--dry-run] [--json]`:
+
+- Pulls ADB logcat tail lines and Peanuts runtime logs from an allowlisted test target or desktop sandbox into `<dir>`, and optionally runs `recomp.diagnose` when `--diagnose` is passed.
 
 ### Recording to `compat.toml`
 

@@ -40,4 +40,4 @@ Enforced at two levels:
 
 - **OS keychain storage**: Desktop app signing keys store private seeds exclusively in the operating system credential store (Windows Credential Manager or Linux Secret Service) under the `mistel` service, while `keys.toml` in `<config-dir>` holds only public metadata (`key_id`, name, creation/revocation state).
 - **Offline root keys**: Official root signing keys and `kit.cert` issuance keys remain offline outside any repository, CI secret, or issue tracker (see [keys.md](../06-security-and-signing/keys.md)).
-- **Tool/MCP boundary**: `mistel-cli mcp` exposes only safe local inspection, verification, planning, unsigned export, and allowlisted Device Lab tools. Signing, `keygen`, keystore operations, `kit cert issue`, and release-build pushes (`dev.nxnative.android.peanuts`) are strictly excluded from MCP.
+- **Tool/MCP boundary**: `mistel mcp` exposes only safe local inspection, verification, planning, unsigned export, and allowlisted Device Lab tools. Signing, `keygen`, keystore operations, `kit cert issue`, and release-build pushes (`dev.nxnative.android.peanuts`) are strictly excluded from MCP.

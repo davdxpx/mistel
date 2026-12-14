@@ -16,7 +16,7 @@ Handhelds, phones, tablets, and desktops span ratios from `1:1` and `4:3` to `16
 
 ### Evaluating plans in Mistel
 
-Both the **Display** tab in Projects Workbench and `mistel-cli display plan` evaluate `display/screen.toml` against:
+Both the **Display** tab in Projects Workbench and `mistel display plan` evaluate `display/screen.toml` against:
 
 - `--aspect <ratio>` (`20:9`, `16:10`, `19.5:9`, `4:3`, `1:1`, or decimal)
 - `--mode handheld|docked`
@@ -49,4 +49,4 @@ Safety rules enforced by the engine:
 
 - **`expect_format` and `expect_sha256` guards**: Before patching a target file, the recipe verifies expected format and SHA-256 (when declared). If a check fails, only that patch disables itself with a diagnostic instead of corrupting the file.
 - **Conflict detection**: `content preview` reports exact key diffs, touched entries, and conflicting writes across stacked recipes without mutating any file on disk.
-- **Atomic non-destructive apply**: `mistel-cli content apply --input <orig> --output <overlay-out>` writes atomically to a separate overlay file and refuses to overwrite `--input`.
+- **Atomic non-destructive apply**: `mistel content apply --input <orig> --output <overlay-out>` writes atomically to a separate overlay file and refuses to overwrite `--input`.

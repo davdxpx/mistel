@@ -24,7 +24,7 @@ A mistletoe grows into a host tree and lives from it. Mistel attaches to a game'
 
 ## Two Modes, One Workspace
 
-The native desktop workbench (`app/native`, crate `mistel-native`, built with [GPUI](https://www.gpui.rs/) over `mistel-runtime` and `mistel-core`) adapts to both players and authors without splitting into separate tools:
+The native desktop workbench (`app/native`, crate `mistel-app`, built with [GPUI](https://www.gpui.rs/) over `mistel-runtime` and `mistel-core`) adapts to both players and authors without splitting into separate tools:
 
 - **Player Mode** (`Library`, `Packs & Kits`, `Devices`): scans cheat and pack folders, evaluates version fit per build against local dumps, inspects `.mncp` cheat packs and `.pnk` game kits, and deploys verified cheats to allowlisted Android test/dev builds over ADB.
 - **Studio Mode** (`Projects`, `Library`, `Cheat Editor`, `Tools`, `Devices`): adds the 3-pane Projects Workbench for full kit, content, display, and recompilation authoring alongside the `.mncf` Cheat Editor and the 4-tab Tool Hub (`Import & Convert`, `Port`, `Release & Sign`, `Verify`).
@@ -43,13 +43,13 @@ During the ongoing transition from the legacy Tauri 2 + Svelte 5 shell (`app/src
   - **`.pnk` / `.mnmf` Release Studio**: export deterministic, zero-game-data `.pnk` kits and `.mnmf` content mod archives, compute granular impact diffs (`meta < play < content < shaders < code`), sign with Ed25519 keys in the OS keychain, and verify 3-tier trust (`official`, `trusted_creator`, `local_unsigned`) with `kit.cert` delegation.
 - **Portable Cheat Format (`.mncf` / `.mncp`)**: one `mncf/1` file per game across versions and hosts, separate guest memory and code address spaces, byte patterns instead of fixed addresses, `expect` checks before every write, typed player values (`arm64-imm/1`), groups, presets, update manifests, and Ed25519 signatures, backed by MIT-licensed reader/writer/converter libraries in Python, Java, C, and Rust.
 - **Recompilation Pipeline**: local workflow orchestration across `engines`, `connect-engine`, `doctor`, `build-importer`, `probe`, `ingest`, `survey`, `pack`, `port-update`, `diagnose`, and 7-stage `next` guidance using the player's local dumps, keys, and firmware without reading or storing key contents.
-- **CLI & stdio MCP (`mistel-cli`)**: scriptable command-line interface and local stdio JSON-RPC 2.0 MCP server (`mistel-cli mcp`) exposing safe read-only dump inspection, verification, diffing, display planning, content preview, unsigned project export, allowlisted lab smoke runs, and recompilation commands with zero private-key or release-package access.
+- **CLI & stdio MCP (`mistel`)**: scriptable command-line interface and local stdio JSON-RPC 2.0 MCP server (`mistel mcp`) exposing safe read-only dump inspection, verification, diffing, display planning, content preview, unsigned project export, allowlisted lab smoke runs, and recompilation commands with zero private-key or release-package access.
 
 ## Architecture at a Glance
 
 ```text
 +----------------------------------+    +----------------------------------+
-|   app/native (mistel-native)     |    |     app/cli (mistel-cli)         |
+|   app/native (mistel-app)        |    |     app/cli (mistel / mistel-cli)  |
 |   GPUI Player & Studio Workbench |    |     CLI + stdio MCP Server       |
 +----------------+-----------------+    +----------------+-----------------+
                  |                                       |
@@ -76,7 +76,7 @@ During the ongoing transition from the legacy Tauri 2 + Svelte 5 shell (`app/src
 |   (GPL-3.0-only)                 |    |   Java/Python libraries          |
 +----------------------------------+    +----------------------------------+
 
-Transitional frontend in app/: app/src-tauri (mistel-app) + app/ui (Svelte 5)
+Transitional frontend in app/: app/src-tauri (mistel-tauri-legacy) + app/ui (Svelte 5)
 ```
 
 ## Repository Structure
@@ -86,11 +86,11 @@ Transitional frontend in app/: app/src-tauri (mistel-app) + app/ui (Svelte 5)
 | Documentation | [`mistel-docs/`](mistel-docs/) | Architecture, desktop Player & Studio guides, Projects Workbench, formats, recompilation pipeline, CLI/MCP, signing keys, and roadmap | Active | GPL-3.0-only |
 | Mistel Native Cheat Format (`.mncf`) | [`format/`](format/) | Portable `mncf/1` spec, packs (`.mncp`), conformance suite, and reader/writer/converter libraries in Python, Java, C, and Rust | Spec [`mncf/1`](format/spec/mncf-1.md) (draft); libraries v1 | MIT |
 | Target Adapters (`.pnk`) | [`targets/`](targets/) | Runtime-specific target specs and verifiers kept separate from `format/`. [`targets/peanuts/`](targets/peanuts/) holds `pnk/1`, `pnk-rust` (over `pnk-format`, `pnk-profile`, `pnk-patchops` from [pnk-crates](https://github.com/davdxpx/pnk-crates), plus `pnk-content` and `pnk-readers`), `pnk-java`, and conformance tests | Draft `pnk/1`, 3-tier trust + `kit.cert`, conformance suite | GPL-3.0-only |
-| Native GPUI Desktop App | [`app/native/`](app/native/) | `mistel-native`: native Windows/Linux GPUI workbench (Player Mode, Studio Mode, Projects Workbench, Cheat Editor, Tools, Devices, Settings) | Active ([app/README.md](app/README.md)) | GPL-3.0-only |
+| Native GPUI Desktop App | [`app/native/`](app/native/) | `mistel-app`: native Windows/Linux GPUI workbench (Player Mode, Studio Mode, Projects Workbench, Cheat Editor, Tools, Devices, Settings) | Active ([app/README.md](app/README.md)) | GPL-3.0-only |
 | OS Runtime | [`app/runtime/`](app/runtime/) | `mistel-runtime`: Tauri-free runtime for paths, settings, ADB devices, managed toolchains, engines, and native updates | Active ([app/README.md](app/README.md)) | GPL-3.0-only |
 | App Core | [`app/core/`](app/core/) | `mistel-core`: shared Rust domain engine for `.mncf`, `.pnk`/`.mnmf` targets, content patches, display planning, recomp workflows, and agent tools | Active ([app/core/README.md](app/core/README.md)) | GPL-3.0-only |
-| CLI & MCP Server | [`app/cli/`](app/cli/) | `mistel-cli`: command-line tool and local stdio JSON-RPC MCP server (`mistel-cli mcp`) | Active ([app/cli/README.md](app/cli/README.md)) | GPL-3.0-only |
-| Legacy Desktop Shell | [`app/src-tauri/`](app/src-tauri/), [`app/ui/`](app/ui/) | Tauri 2 + Svelte 5 desktop shell retained during the cutover to `mistel-native` and current installer builds | Transitional ([app/README.md](app/README.md)) | GPL-3.0-only |
+| CLI & MCP Server | [`app/cli/`](app/cli/) | `mistel` CLI (Cargo package `mistel-cli`): command-line tool and local stdio JSON-RPC MCP server (`mistel mcp`) | Active ([app/cli/README.md](app/cli/README.md)) | GPL-3.0-only |
+| Legacy Desktop Shell | [`app/src-tauri/`](app/src-tauri/), [`app/ui/`](app/ui/) | `mistel-tauri-legacy` (binary `mistel-tauri`): Tauri 2 + Svelte 5 desktop shell retained during the cutover to `mistel-app` and current installer builds | Transitional ([app/README.md](app/README.md)) | GPL-3.0-only |
 | Python Authoring Tools | [`tools/`](tools/) | Python `mistel` CLI for `.mncf` authors: check, convert, pattern, port, sign, pack, release, and update-check | [Version 1](tools/README.md) | GPL-3.0-only |
 | Muninn | [`muninn/`](muninn/) | Analysis: memory scans, pointer paths, call traces, and watchpoints for cheats, signatures, and adapters | [Planned](muninn/README.md) | GPL-3.0-only |
 | Adapters | [`adapters/`](adapters/) | Engine-level findings shared across games on the same engine (Unreal Engine 4.23+ first) | [Planned](adapters/README.md) | GPL-3.0-only |
@@ -99,20 +99,20 @@ Transitional frontend in app/: app/src-tauri (mistel-app) + app/ui (Svelte 5)
 
 ## Quickstart (Build from Source)
 
-Prerequisites: Rust toolchain (1.92+ for workspace crates; 1.100+ for `mistel-native` on Windows or Linux).
+Prerequisites: Rust toolchain (1.92+ for workspace crates; 1.100+ for `mistel-app` on Windows or Linux).
 
 Run the native GPUI desktop workbench:
 
 ```bash
 cd app
-cargo run -p mistel-native
+cargo run -p mistel-app
 ```
 
-Build release binaries for `mistel-native` and `mistel-cli`:
+Build release binaries for `mistel-app` and `mistel` (package `mistel-cli`):
 
 ```bash
 cd app
-cargo build --release --locked -p mistel-native
+cargo build --release --locked -p mistel-app
 cargo build --release --locked -p mistel-cli
 ```
 

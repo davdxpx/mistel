@@ -11,7 +11,7 @@ Mistel is an open-source desktop workbench, CLI, format suite, and local recompi
 | Desktop App | [player-and-studio.md](02-desktop-app/player-and-studio.md), [projects-workbench.md](02-desktop-app/projects-workbench.md) | Native GPUI workbench, Player vs Studio Mode, themes, motion, and Projects Workbench |
 | Formats & Kits | [formats-overview.md](03-formats-and-kits/formats-overview.md), [display-and-content.md](03-formats-and-kits/display-and-content.md) | `.mncf`, `.mncp`, `.pnk`, `.mnmf`, `mistel.toml`, `compat.toml`, Screen Fill, and Content Patching |
 | Recompilation | [pipeline.md](04-recompilation/pipeline.md), [device-lab.md](04-recompilation/device-lab.md) | Target engine registry, managed toolchain, recomp pipeline, ADB Device Lab, and `DM_SAVE` isolation |
-| CLI & MCP | [cli.md](05-cli-and-mcp/cli.md), [mcp.md](05-cli-and-mcp/mcp.md) | `mistel-cli` commands, `--json` output, and local stdio MCP server (`mistel-cli mcp`) |
+| CLI & MCP | [cli.md](05-cli-and-mcp/cli.md), [mcp.md](05-cli-and-mcp/mcp.md) | `mistel` CLI commands, `--json` output, and local stdio MCP server (`mistel mcp`) |
 | Security & Signing | [keys.md](06-security-and-signing/keys.md), [keys.toml](06-security-and-signing/keys.toml) | Offline Ed25519 signing keys, `mncf-keys/1` trust lists, revocation, and `kit.cert` 3-tier trust |
 | Roadmap | [milestones.md](07-roadmap/milestones.md) | Mistel v2 Milestones 0 to 5, implemented work, and upcoming CLI and packaging milestones |
 

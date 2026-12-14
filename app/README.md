@@ -1,6 +1,6 @@
 # App
 
-Mistel as a desktop app for Windows and Linux, plus the standalone `mistel-cli` binary and local MCP server. One workspace for `.mncf` cheats, `.mncp` packs, `.pnk` Peanuts Native kits, `.mnmf` content mods, and local recompilation workflows. Under the GNU General Public License v3.0 ([LICENSE](../LICENSE)).
+Mistel as a desktop app for Windows and Linux, plus the standalone `mistel` CLI binary (crate `mistel-cli`) and local MCP server. One workspace for `.mncf` cheats, `.mncp` packs, `.pnk` Peanuts Native kits, `.mnmf` content mods, and local recompilation workflows. Under the GNU General Public License v3.0 ([LICENSE](../LICENSE)).
 
 Docs: [Player & Studio](../mistel-docs/02-desktop-app/player-and-studio.md), [Projects Workbench](../mistel-docs/02-desktop-app/projects-workbench.md), [Architecture](../mistel-docs/01-architecture/overview.md), and [CLI & MCP](../mistel-docs/05-cli-and-mcp/cli.md).
 
@@ -10,11 +10,11 @@ The Cargo workspace in `app/Cargo.toml` contains five crates and is actively tra
 
 | Crate | Folder | Role | Status |
 |---|---|---|---|
-| `mistel-native` | [`native/`](native/) | Native GPUI desktop workbench (`gpui` 0.3, `gpui_platform` 0.3, `rfd` 0.18), zero WebView or Node.js runtime; **Player Mode** (`Library`, `Packs & Kits`, `Devices`) and **Studio Mode** (`Projects` 3-pane IDE with live file watcher across `File`, `Profile`, `Patches`, `Display`, `Content`, `Lab`, `Export`, plus `Library`, `Cheat Editor`, `Tools`, `Devices`) and `Settings` | Active native frontend |
+| `mistel-app` | [`native/`](native/) | Native GPUI desktop workbench (`gpui` 0.3, `gpui_platform` 0.3, `rfd` 0.18), zero WebView or Node.js runtime; **Player Mode** (`Library`, `Packs & Kits`, `Devices`) and **Studio Mode** (`Projects` 3-pane IDE with live file watcher across `File`, `Profile`, `Patches`, `Display`, `Content`, `Lab`, `Export`, plus `Library`, `Cheat Editor`, `Tools`, `Devices`) and `Settings` | Active native frontend |
 | `mistel-runtime` | [`runtime/`](runtime/) | Tauri-free OS runtime extracted from `src-tauri`: standard `AppPaths`, `settings.json` / `keys.toml` / `trusted.toml`, Android ADB device management, managed toolchain provisioning, engine registry, native updater (`reqwest` + `rustls` + `minisign-verify`), `convert`, `editor`, `library`, `port`, `release`, `studio`, and `credits` | Active runtime layer |
 | `mistel-core` | [`core/`](core/) | Shared domain engine for `.mncf`, `.pnk`/`.mnmf` targets, `patch-ops/1`, `mistel-content-patch/1`, `pnk-display/1`, `lab`, `recomp`, and the JSON tool registry ([core/README.md](core/README.md)) | Shared core |
-| `mistel-cli` | [`cli/`](cli/) | Standalone CLI and stdio JSON-RPC MCP server (`mistel-cli mcp`, [cli/README.md](cli/README.md)) | Active CLI / MCP |
-| `mistel-app` | [`src-tauri/`](src-tauri/) + [`ui/`](ui/) | Legacy Tauri 2 shell (WebView2 / WebKitGTK) and Svelte 5 + TypeScript interface; retained during the cutover to `mistel-native` and still used by the current installer packaging ([RELEASING.md](RELEASING.md)) | Transitional |
+| `mistel-cli` | [`cli/`](cli/) | Standalone `mistel` CLI and stdio JSON-RPC MCP server (`mistel mcp`, [cli/README.md](cli/README.md)) | Active CLI / MCP |
+| `mistel-tauri-legacy` | [`src-tauri/`](src-tauri/) + [`ui/`](ui/) | Legacy Tauri 2 shell (binary `mistel-tauri`, WebView2 / WebKitGTK) and Svelte 5 + TypeScript interface; retained during the cutover to `mistel-app` and still used by the current installer packaging ([RELEASING.md](RELEASING.md)) | Transitional |
 
 Kit verification and `.pnk` parsing use [`pnk`](../targets/peanuts/pnk-rust/) over `pnk-format`, `pnk-profile`, and `pnk-patchops` from [`davdxpx/pnk-crates`](https://github.com/davdxpx/pnk-crates) (all `GPL-3.0-only`), alongside the MIT-licensed `.mncf` library in [`format/lib/rust`](../format/lib/rust/).
 
@@ -29,7 +29,7 @@ Kit verification and `.pnk` parsing use [`pnk`](../targets/peanuts/pnk-rust/) ov
 | **Kit Studio: Screen Fill**: live `pnk-display/1` (`display/screen.toml`) viewport and safe-area planning across aspect ratios, handheld/docked modes, and UI panes or Nintendo `FLYT` (`.bflyt`, `.szs`, `.sarc`) layouts | Done |
 | **Kit Studio: Device Lab**: save-isolated (`DM_SAVE`) multi-aspect smoke runs, screenshot inspection, SHA-256-verified `.seed`/`.keys` pulling, and `compat.toml` device report authoring on allowlisted test/dev ADB builds (`dev.nxnative.android.test.peanuts`, `dev.nxnative.android.peanutsdev`, never the release app) or desktop-local sandboxes | Done |
 | **Kit Studio: Export, Sign, and Verify**: deterministic `.pnk` (`pnk/1`) and `.mnmf` (`mnmf/1`) export, granular update diffs (`meta < play < content < shaders < code` and `code_sha256`), Ed25519 signing from the OS keychain, canonical per-module SHA-256 checks, capability gates, and 3-tier trust (`official`, `trusted_creator`, `local_unsigned`) with `kit.cert` delegation support | Done |
-| **CLI and local MCP server (`mistel-cli`)**: command-line interface and stdio JSON-RPC MCP server (`mistel-cli mcp`) exposing safe local inspection, verification, export, content, display, lab, and recomp tools without private-key or release-package access ([cli/README.md](cli/README.md)) | Done |
+| **CLI and local MCP server (`mistel`)**: command-line interface and stdio JSON-RPC MCP server (`mistel mcp`) exposing safe local inspection, verification, export, content, display, lab, and recomp tools without private-key or release-package access ([cli/README.md](cli/README.md)) | Done |
 | The editor: every open `.mncf` file in its own tab, the cheat tree, Form and Source views of the same file kept in step, run modes, buttons, tags, values (only the numbers an `fmov` can hold), places per build, and a live check with the listing of the game's code where a dump is there | Done |
 | Test on a device: devices over adb (USB and network), the open `.mncf` file or `.mncp` pack pushed to Peanuts Native, start and stop of the game, each cheat's state, the live log | Done |
 | Library: the games in the folders you choose, the fit of each cheat per game version, where the cheats run; scan with progress, only changed files read again | Done |
@@ -38,7 +38,7 @@ Kit verification and `.pnk` parsing use [`pnk`](../targets/peanuts/pnk-rust/) ov
 | Release and sign: a new version of a cheat file or a pack, with what changed since the version players have, the checks a runtime makes, signed with your keys from the keychain, written whole and read back; new packs; packs that hold the file updated with it | Done |
 | Settings: signing keys in the OS keychain (new, import, hand-over, backup and restore, revoke), the authors you trust, folders, devices, places the cheats run, updates, recompilation engines & keys, the look | Done |
 | Port, Muninn | Empty frames; each screen comes with its own area |
-| Installers for Windows and Linux plus `mistel-cli` archives; `.mncf` and `.mncp` files open in Mistel by double click, always in the one open window; a release workflow; in-app updates, signed offline by the maintainer ([RELEASING.md](RELEASING.md)) | Done |
+| Installers for Windows and Linux plus `mistel` CLI archives; `.mncf` and `.mncp` files open in Mistel by double click, always in the one open window; a release workflow; in-app updates, signed offline by the maintainer ([RELEASING.md](RELEASING.md)) | Done |
 
 ## Install
 
@@ -51,8 +51,8 @@ Every app release on the [releases page](https://github.com/davdxpx/mistel/relea
 | Ubuntu 22.04 and later, Debian 12 and later | `Mistel_<version>_amd64.deb` | `sudo apt install ./Mistel_<version>_amd64.deb` |
 | Fedora, openSUSE | `Mistel-<version>-1.x86_64.rpm` | `sudo dnf install ./Mistel-<version>-1.x86_64.rpm` |
 | Any other Linux | `Mistel_<version>_amd64.AppImage` | `chmod +x` it and start it; nothing is installed, so `.mncf` files do not open in it by double click |
-| Windows CLI / MCP | `mistel-cli-<version>-windows-x86_64.zip` | Extract `mistel-cli.exe` anywhere on your `PATH` |
-| Linux CLI / MCP | `mistel-cli-<version>-linux-x86_64.tar.gz` | Extract `mistel-cli` (`tar -xzf ...`) anywhere on your `PATH` |
+| Windows CLI / MCP | `mistel-<version>-windows-x86_64.zip` | Extract `mistel.exe` anywhere on your `PATH` |
+| Linux CLI / MCP | `mistel-<version>-linux-x86_64.tar.gz` | Extract `mistel` (`tar -xzf ...`) anywhere on your `PATH` |
 
 `SHA256SUMS` has the checksum of every file above: `sha256sum -c SHA256SUMS --ignore-missing` in the download folder. On Linux, the desktop app needs WebKitGTK 4.1, which the `.deb` and `.rpm` packages pull in.
 
@@ -60,16 +60,16 @@ The Windows installers are not code-signed yet, so Windows SmartScreen may show 
 
 After the install, a double click on a `.mncf` cheat file starts Mistel and opens the file in the editor, and a `.mncp` pack opens in its own tab. While Mistel runs, files opened this way go to the window that is open; a second Mistel never starts.
 
-To remove Mistel: Windows Settings, Apps, Mistel, Uninstall; `sudo apt remove mistel` or `sudo dnf remove mistel`; or delete the AppImage or `mistel-cli` binary.
+To remove Mistel: Windows Settings, Apps, Mistel, Uninstall; `sudo apt remove mistel` or `sudo dnf remove mistel`; or delete the AppImage or `mistel` binary.
 
 ## Folders
 
 | Folder | What is in it |
 |---|---|
-| `native/` | `mistel-native`: GPUI desktop workbench (`app.rs`, `shell.rs`, `state.rs`, `theme.rs`, `motion.rs`, `components.rs`, `setup.rs`, `streaming.rs`, `text_input.rs`, `assets.rs`, `icons.rs`, and `screens/` including `projects.rs`, `projects_code.rs`, `projects_media.rs`, `projects_lab.rs`, `library.rs`, `packs.rs`, `editor.rs`, `tools.rs`, `devices.rs`, `settings.rs`) |
+| `native/` | `mistel-app`: GPUI desktop workbench (`app.rs`, `shell.rs`, `state.rs`, `theme.rs`, `motion.rs`, `components.rs`, `setup.rs`, `streaming.rs`, `text_input.rs`, `assets.rs`, `icons.rs`, and `screens/` including `projects.rs`, `projects_code.rs`, `projects_media.rs`, `projects_lab.rs`, `library.rs`, `packs.rs`, `editor.rs`, `tools.rs`, `devices.rs`, `settings.rs`) |
 | `runtime/` | `mistel-runtime`: Tauri-free OS runtime (`paths.rs`, `settings.rs`, `toolchain.rs`, `engines.rs`, `updater.rs`, `studio.rs`, `library.rs`, `editor.rs`, `convert.rs`, `port.rs`, `release.rs`, `credits.rs`, and `device/`) |
-| `core/` | `mistel-core`: shared Rust engine behind `mistel-native`, `mistel-runtime`, `mistel-cli`, and `src-tauri` ([core/README.md](core/README.md)) |
-| `cli/` | `mistel-cli`: command-line tool and local stdio MCP server (`mistel-cli mcp`, [cli/README.md](cli/README.md)) |
+| `core/` | `mistel-core`: shared Rust engine behind `mistel-app`, `mistel-runtime`, `mistel-cli`, and `mistel-tauri-legacy` ([core/README.md](core/README.md)) |
+| `cli/` | `mistel-cli`: `mistel` command-line tool and local stdio MCP server (`mistel mcp`, [cli/README.md](cli/README.md)) |
 | `ui/src/lib/` | Transitional Svelte 5 app state: workspace tabs, commands, fuzzy search, toasts, motion, `library/`, and `studio/` |
 | `ui/src/components/` | Transitional Svelte design-system components including `ScreenFillCanvas` |
 | `ui/src/shell/` | Transitional window chrome: sidebar, title bar, tab strip, status bar |
@@ -79,7 +79,7 @@ To remove Mistel: Windows Settings, Apps, Mistel, Uninstall; `sudo apt remove mi
 | `ui/src/convert/` | Transitional Import and convert queue (`queue.svelte.ts`, `plan.ts`) |
 | `ui/src/screens/` | Transitional Svelte screen views; `studio/` holds the Kit Studio steps (`RecompStep`, `InitStep`, `ProfileStep`, `ContentStep`, `DisplayStep`, `LabStep`, `ExportStep`, `VerifyStep`, `SetupGate`) |
 | `ui/src/styles/` | Design tokens and fonts |
-| `src-tauri/` | Transitional Tauri 2 shell in Rust (`editor.rs`, `library.rs`, `convert.rs`, `release.rs`, `settings.rs`, `launch.rs`, `update.rs`, `device/`, `studio.rs`, `toolchain.rs`) |
+| `src-tauri/` | Transitional Tauri 2 shell (`mistel-tauri-legacy`, binary `mistel-tauri`) in Rust (`editor.rs`, `library.rs`, `convert.rs`, `release.rs`, `settings.rs`, `launch.rs`, `update.rs`, `device/`, `studio.rs`, `toolchain.rs`) |
 | `src-tauri/linux/` | The file types for Linux desktops, installed with the `.deb` and `.rpm` packages |
 | `src-tauri/windows/` | Hooks of the Windows setup.exe: the uninstaller also removes the `.mncf` and `.mncp` keys |
 | `scripts/` | The app's version (`version.py`), the update manifest of a release (`update_manifest.py`), the tag a release's notes start from (`notes-start.sh`), with their tests, and the install checks the release workflow runs on what it built (`install-check.ps1`, `install-check.sh`, which read the open tabs with `in_local_storage.py`) |
@@ -88,23 +88,23 @@ The shared domain engine (port, release, keys, check, the library index, Kit Stu
 
 ## Build and run
 
-### Native GPUI workbench (`mistel-native`) and CLI (`mistel-cli`)
+### Native GPUI workbench (`mistel-app`) and CLI (`mistel`)
 
-Workspace crates use Rust 1.92+ (`mistel-native` sets `rust-version = "1.100"` in `native/Cargo.toml`). From `app/`:
+Workspace crates use Rust 1.92+ (`mistel-app` sets `rust-version = "1.100"` in `native/Cargo.toml`). From `app/`:
 
 ```bash
-cargo run -p mistel-native
-cargo build --release --locked -p mistel-native
+cargo run -p mistel-app
+cargo build --release --locked -p mistel-app
 ```
 
-To build or run `mistel-cli`:
+To build or run the `mistel` CLI (Cargo package `mistel-cli`):
 
 ```bash
-cargo build --release --locked -p mistel-cli   # writes target/release/mistel-cli(.exe)
+cargo build --release --locked -p mistel-cli   # writes target/release/mistel(.exe)
 cargo run --locked -p mistel-cli -- --help
 ```
 
-### Transitional Tauri 2 + Svelte 5 desktop shell (`mistel-app`)
+### Transitional Tauri 2 + Svelte 5 desktop shell (`mistel-tauri-legacy`)
 
 You need Node.js 20.19 or later and Rust 1.92 or later. On Linux, also the libraries Tauri needs, on Ubuntu 24.04:
 
@@ -128,7 +128,7 @@ A release build of the Tauri desktop app without installers:
 npx tauri build --no-bundle
 ```
 
-The program is then in `target/release/` (`mistel.exe` on Windows, `mistel` on Linux).
+The program is then in `target/release/` (`mistel-tauri.exe` on Windows, `mistel-tauri` on Linux).
 
 The installers of your system, as a release has them:
 
@@ -141,7 +141,7 @@ They are in `target/release/bundle/`, one folder per kind. The first run downloa
 
 ## Checks
 
-Every change runs these across the `app/` workspace (`mistel-native`, `mistel-runtime`, `mistel-core`, `mistel-cli`, and `mistel-app`), as the `app` job of the CI does on Windows and Linux:
+Every change runs these across the `app/` workspace (`mistel-app`, `mistel-runtime`, `mistel-core`, `mistel-cli`, and `mistel-tauri-legacy`), as the `app` job of the CI does on Windows and Linux:
 
 ```bash
 cargo fmt --check
@@ -257,14 +257,14 @@ The **Kit Studio** screen (`ui/src/screens/Studio.svelte`, `src-tauri/src/studio
 
 ## CLI and MCP server
 
-`mistel-cli` (`cli/`, [cli/README.md](cli/README.md)) exposes `mistel-core`'s safe local workflow both on the command line and over stdio JSON-RPC 2.0 via `mistel-cli mcp`:
+The `mistel` CLI (`cli/`, crate `mistel-cli`, [cli/README.md](cli/README.md)) exposes `mistel-core`'s safe local workflow both on the command line and over stdio JSON-RPC 2.0 via `mistel mcp`:
 
 - Kit and mod targets: `init`, `targets list`, `export`, `verify`, `verify-kit`, `diff-kit`, `dump inspect`, `check`, `check-patches`
 - Content and display: `content list`, `content preview`, `content apply`, `display plan`
-- Device lab (test/dev targets only): `lab targets`, `lab push`, `lab pull-seeds`, `lab smoke`
-- Recomp Workbench: `recomp engines`, `recomp connect-engine`, `recomp doctor`, `recomp build-importer`, `recomp probe`, `recomp ingest`, `recomp survey`, `recomp pack`, `recomp port-update`, `recomp diagnose`, `recomp next`
+- Device lab (test/dev targets only): `lab targets`, `lab push`, `lab pull-seeds`, `lab pull-logs`, `lab smoke`
+- Recomp Workbench: `recomp engines`, `recomp connect-engine`, `recomp doctor`, `recomp build-importer`, `recomp probe`, `recomp ingest`, `recomp survey`, `recomp pack`, `recomp port-update`, `recomp diagnose`, `recomp next`, `toolchain status`, `toolchain install`
 
-`mistel-cli` and `mistel-cli mcp` enforce read-only dump inspection, unsigned kit/mod export, zero OS keychain or private signing-key access, and unconditional refusal of `dev.nxnative.android.peanuts`.
+`mistel` and `mistel mcp` enforce read-only dump inspection, unsigned kit/mod export, zero OS keychain or private signing-key access, and unconditional refusal of `dev.nxnative.android.peanuts`.
 
 ## Fonts
 

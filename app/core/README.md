@@ -1,6 +1,6 @@
 # Mistel app core
 
-The crate `mistel-core`: what Mistel does without a window or OS-specific runtime shell. `mistel-native` (via `mistel-runtime`), `mistel-cli`, and the transitional Tauri shell (`src-tauri`) call its plain functions, hand them a progress callback and a cancel flag for long runs, and share its serde types ([architecture overview](../../mistel-docs/01-architecture/overview.md)). Under the GNU General Public License v3.0 ([LICENSE](../../LICENSE)); it reads and writes `.mncf` files with the MIT library in [`format/lib/rust`](../../format/lib/rust/) and verifies `.pnk` kits with the GPL-3.0-only library in [`targets/peanuts/pnk-rust`](../../targets/peanuts/pnk-rust/).
+The crate `mistel-core`: what Mistel does without a window or OS-specific runtime shell. `mistel-app` (via `mistel-runtime`), `mistel-cli`, and the transitional Tauri shell (`mistel-tauri-legacy` in `src-tauri`) call its plain functions, hand them a progress callback and a cancel flag for long runs, and share its serde types ([architecture overview](../../mistel-docs/01-architecture/overview.md)). Under the GNU General Public License v3.0 ([LICENSE](../../LICENSE)); it reads and writes `.mncf` files with the MIT library in [`format/lib/rust`](../../format/lib/rust/) and verifies `.pnk` kits with the GPL-3.0-only library in [`targets/peanuts/pnk-rust`](../../targets/peanuts/pnk-rust/).
 
 | Module | What it does |
 |---|---|
@@ -20,7 +20,7 @@ The crate `mistel-core`: what Mistel does without a window or OS-specific runtim
 | `kit_export` | Exports a Mistel kit project folder into a deterministic, unsigned, spec-verified Peanuts `.pnk` archive with computed canonical module SHA-256 digests and zero-game-data enforcement |
 | `display_plan` | Evaluates `pnk-display/1` (`display/screen.toml`) against a target display aspect, Android safe insets, operation mode, and optional 16:9 UI design panes or Nintendo `FLYT` (`.bflyt`, including `<archive.sarc|.szs>!<member.bflyt>`) layouts (Hor+/Vert+ resolution alignment, camera FOV, movie fit, and safe-area HUD re-anchoring) |
 | `lab` | Pluggable `LabBackend` registry for Android ADB test/dev builds (`dev.nxnative.android.test.peanuts`, `dev.nxnative.android.peanutsdev`, refusing release `dev.nxnative.android.peanuts`) and local PC-native test targets with `DM_SAVE` isolation, verified artifact staging (`push_artifact`), SHA-256-verified seed pulling (`pull_seeds`), and multi-aspect smoke runs (`run_smoke`) |
-| `agent` | Unified JSON tool registry and dispatcher shared by `mistel-cli` and the local MCP server |
+| `agent` | Unified JSON tool registry and dispatcher shared by the `mistel` CLI (`mistel-cli`) and the local MCP server |
 
 ## Tests
 

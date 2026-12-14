@@ -1,6 +1,6 @@
 # Native Desktop App: Player and Studio Modes
 
-The Mistel desktop workbench (`mistel-native` in [`app/native/`](../../app/native/)) is a native GPU-accelerated Rust application built on GPUI (`gpui` 0.3) and backed by [`app/runtime/`](../../app/runtime/) (`mistel-runtime`) and [`app/core/`](../../app/core/) (`mistel-core`).
+The Mistel desktop workbench (`mistel-app` in [`app/native/`](../../app/native/)) is a native GPU-accelerated Rust application built on GPUI (`gpui` 0.3) and backed by [`app/runtime/`](../../app/runtime/) (`mistel-runtime`) and [`app/core/`](../../app/core/) (`mistel-core`).
 
 ## 40/60 Global Setup Assistant
 

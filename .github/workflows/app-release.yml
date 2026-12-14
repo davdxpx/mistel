@@ -1,7 +1,7 @@
 name: App release
 
-# A tag app-v<version> builds the installers of the Mistel app and the mistel-cli binary on Windows and Linux,
-# runs the app's checks and makes a draft GitHub Release with the installers, mistel-cli archives, SHA256SUMS
+# A tag app-v<version> builds the installers of the Mistel app and the mistel CLI binary on Windows and Linux,
+# runs the app's checks and makes a draft GitHub Release with the installers, mistel CLI archives, SHA256SUMS
 # and, once updates are on, latest.json.
 # Run by hand (Actions, App release, Run workflow), and on pull requests that change the packaging, it is a
 # dry run: the same files, kept only as workflow artifacts. The whole checklist: app/RELEASING.md.
@@ -109,9 +109,9 @@ jobs:
             if [ -f "$f.sig" ]; then cp "$f.sig" ../dist/; fi
           done
           if [ "${{ runner.os }}" = "Windows" ]; then
-            python -c "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED); z.write(sys.argv[2], sys.argv[3]); z.close()" "../dist/mistel-cli-${ver}-windows-x86_64.zip" "target/release/mistel-cli.exe" "mistel-cli.exe"
+            python -c "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED); z.write(sys.argv[2], sys.argv[3]); z.close()" "../dist/mistel-${ver}-windows-x86_64.zip" "target/release/mistel.exe" "mistel.exe"
           else
-            tar -czf "../dist/mistel-cli-${ver}-linux-x86_64.tar.gz" -C target/release mistel-cli
+            tar -czf "../dist/mistel-${ver}-linux-x86_64.tar.gz" -C target/release mistel
           fi
           ls -l ../dist
       - name: Install, open a cheat file, uninstall (Windows)
