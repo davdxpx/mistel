@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,7 +12,7 @@ use mistel_core::content_patch::{ContentListReport, ContentMergeReport};
 use mistel_core::display_plan::DisplayPlanReport;
 use mistel_core::dump::DumpReport;
 use mistel_core::kit_verify::KitDiffReport;
-use mistel_core::lab::{LabTarget, SmokeReport};
+use mistel_core::lab::{LabPullReport, LabPushReport, LabTarget, SmokeReport};
 use mistel_core::library::Index;
 use mistel_core::profile_edit::{PatchesCheckReport, RuntimeConfigDoc};
 use mistel_core::recomp::{
@@ -222,6 +224,21 @@ pub enum InputId {
     ProjectsDisplayAspect,
     ProjectsSmokeArgs,
     ProjectsExportPath,
+    ProjectsFileEditor,
+    ProjectsPatchId,
+    ProjectsPatchModule,
+    ProjectsPatchOffset,
+    ProjectsPatchExpect,
+    ProjectsPatchNote,
+    ProjectsContentId,
+    ProjectsContentTarget,
+    ProjectsContentKey,
+    ProjectsContentValue,
+    ProjectsCompatDevice,
+    ProjectsCompatDriver,
+    ProjectsCompatFps,
+    ProjectsCompatNotes,
+    DrawerSearch,
 }
 
 #[derive(Debug, Clone)]
@@ -579,6 +596,15 @@ pub struct ExportPreflight {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum LastConsoleAction {
+    Survey,
+    BuildPack,
+    SmokeTest,
+    Diagnose,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewProjectSource {
     GameFiles,
     Blank,
@@ -592,6 +618,10 @@ pub struct ProjectsUiState {
     pub tree_files: Vec<ProjectFileNode>,
     pub open_file: Option<String>,
     pub file_preview: String,
+    pub file_editor: TextField,
+    pub file_dirty: bool,
+    pub file_external_conflict: bool,
+    pub file_saved_flash: bool,
     pub workspace_tab: WorkspaceTab,
     pub recent_projects: Vec<PathBuf>,
     pub new_proj_engine: String,
@@ -622,6 +652,33 @@ pub struct ProjectsUiState {
     pub smoke_report: Option<SmokeReport>,
     pub runtime_cfg: Option<RuntimeConfigDoc>,
     pub patches_check: Option<PatchesCheckReport>,
+    pub patch_add_open: bool,
+    pub patch_op_kind: String,
+    pub patch_id: TextField,
+    pub patch_module: TextField,
+    pub patch_offset: TextField,
+    pub patch_expect: TextField,
+    pub patch_note: TextField,
+    pub selected_patch_idx: Option<usize>,
+    pub display_mode: String,
+    pub display_safe_insets: bool,
+    pub content_create_open: bool,
+    pub content_layer: String,
+    pub content_kind: String,
+    pub content_id: TextField,
+    pub content_target: TextField,
+    pub content_key: TextField,
+    pub content_value: TextField,
+    pub selected_recipe_idx: Option<usize>,
+    pub lab_push_report: Option<LabPushReport>,
+    pub lab_pull_report: Option<LabPullReport>,
+    pub lab_compat_open: bool,
+    pub lab_compat_status: String,
+    pub lab_compat_device: TextField,
+    pub lab_compat_driver: TextField,
+    pub lab_compat_fps: TextField,
+    pub lab_compat_notes: TextField,
+    pub last_built_artifact: Option<PathBuf>,
     pub busy: bool,
     pub log_lines: Vec<String>,
     pub last_error: Option<String>,
@@ -643,6 +700,10 @@ impl Default for ProjectsUiState {
             tree_files: Vec::new(),
             open_file: None,
             file_preview: String::new(),
+            file_editor: TextField::new("Select a file on the left to edit...").multiline(),
+            file_dirty: false,
+            file_external_conflict: false,
+            file_saved_flash: false,
             workspace_tab: WorkspaceTab::FilePreview,
             recent_projects: Vec::new(),
             new_proj_engine: "peanuts".to_string(),
@@ -673,6 +734,33 @@ impl Default for ProjectsUiState {
             smoke_report: None,
             runtime_cfg: None,
             patches_check: None,
+            patch_add_open: false,
+            patch_op_kind: "nop".to_string(),
+            patch_id: TextField::new("Patch rule ID (e.g. frame-step-fix)"),
+            patch_module: TextField::new("Module (e.g. main)").with_value("main"),
+            patch_offset: TextField::new("0x112691C"),
+            patch_expect: TextField::new("Hex bytes (e.g. 1F 20 03 D5)"),
+            patch_note: TextField::new("Optional note about this patch site"),
+            selected_patch_idx: None,
+            display_mode: "handheld".to_string(),
+            display_safe_insets: false,
+            content_create_open: false,
+            content_layer: "kit_content".to_string(),
+            content_kind: "msbt".to_string(),
+            content_id: TextField::new("Recipe ID (e.g. aspect-hud-fix)"),
+            content_target: TextField::new("RomFS path (e.g. Message/Common.msbt)"),
+            content_key: TextField::new("Entry key / path"),
+            content_value: TextField::new("New value or string"),
+            selected_recipe_idx: None,
+            lab_push_report: None,
+            lab_pull_report: None,
+            lab_compat_open: false,
+            lab_compat_status: "playable".to_string(),
+            lab_compat_device: TextField::new("Device model (e.g. AYN Thor)"),
+            lab_compat_driver: TextField::new("Driver (e.g. Turnip Gen8 v39)"),
+            lab_compat_fps: TextField::new("Average FPS (e.g. 30.0)"),
+            lab_compat_notes: TextField::new("Short test notes"),
+            last_built_artifact: None,
             busy: false,
             log_lines: Vec::new(),
             last_error: None,
@@ -853,6 +941,15 @@ pub struct MistelState {
     pub drawer_height: f32,
     pub drawer_tab: DrawerTab,
     pub drawer_filter: LogLevelFilter,
+    pub drawer_search: TextField,
+    #[allow(dead_code)]
+    pub console_running_label: Option<String>,
+    #[allow(dead_code)]
+    pub console_cancel: Option<Arc<AtomicBool>>,
+    #[allow(dead_code)]
+    pub console_stream_rx: Option<Receiver<(Fit, String, String)>>,
+    #[allow(dead_code)]
+    pub last_console_action: Option<LastConsoleAction>,
     pub active_drag: Option<ResizeDrag>,
     pub active_signing_key: Option<String>,
     pub status_popover: Option<StatusPopover>,
@@ -946,6 +1043,11 @@ impl MistelState {
             drawer_height: 220.0,
             drawer_tab: DrawerTab::Output,
             drawer_filter: LogLevelFilter::All,
+            drawer_search: TextField::new("Filter log lines..."),
+            console_running_label: None,
+            console_cancel: None,
+            console_stream_rx: None,
+            last_console_action: None,
             active_drag: None,
             active_signing_key: None,
             status_popover: None,
@@ -1099,6 +1201,21 @@ impl MistelState {
             InputId::ProjectsDisplayAspect => &mut self.projects_ui.display_aspect,
             InputId::ProjectsSmokeArgs => &mut self.projects_ui.smoke_args,
             InputId::ProjectsExportPath => &mut self.projects_ui.export_out_path,
+            InputId::ProjectsFileEditor => &mut self.projects_ui.file_editor,
+            InputId::ProjectsPatchId => &mut self.projects_ui.patch_id,
+            InputId::ProjectsPatchModule => &mut self.projects_ui.patch_module,
+            InputId::ProjectsPatchOffset => &mut self.projects_ui.patch_offset,
+            InputId::ProjectsPatchExpect => &mut self.projects_ui.patch_expect,
+            InputId::ProjectsPatchNote => &mut self.projects_ui.patch_note,
+            InputId::ProjectsContentId => &mut self.projects_ui.content_id,
+            InputId::ProjectsContentTarget => &mut self.projects_ui.content_target,
+            InputId::ProjectsContentKey => &mut self.projects_ui.content_key,
+            InputId::ProjectsContentValue => &mut self.projects_ui.content_value,
+            InputId::ProjectsCompatDevice => &mut self.projects_ui.lab_compat_device,
+            InputId::ProjectsCompatDriver => &mut self.projects_ui.lab_compat_driver,
+            InputId::ProjectsCompatFps => &mut self.projects_ui.lab_compat_fps,
+            InputId::ProjectsCompatNotes => &mut self.projects_ui.lab_compat_notes,
+            InputId::DrawerSearch => &mut self.drawer_search,
         })
     }
 

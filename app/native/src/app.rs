@@ -891,16 +891,22 @@ impl MistelApp {
 
         if let Some(field) = self.state.active_field_mut() {
             if field.handle_key(event, cx) {
-                if self.state.active_input == Some(crate::state::InputId::EditorSource) {
-                    if let Some(tab) = self
-                        .state
-                        .editor_ui
-                        .tabs
-                        .get_mut(self.state.editor_ui.active_tab)
-                    {
-                        tab.dirty = true;
-                        tab.parsed = Some(mistel_runtime::editor::parse(&tab.source.value));
+                match self.state.active_input {
+                    Some(crate::state::InputId::EditorSource) => {
+                        if let Some(tab) = self
+                            .state
+                            .editor_ui
+                            .tabs
+                            .get_mut(self.state.editor_ui.active_tab)
+                        {
+                            tab.dirty = true;
+                            tab.parsed = Some(mistel_runtime::editor::parse(&tab.source.value));
+                        }
                     }
+                    Some(crate::state::InputId::ProjectsFileEditor) => {
+                        self.state.projects_ui.file_dirty = true;
+                    }
+                    _ => {}
                 }
                 cx.notify();
             }
@@ -1502,6 +1508,14 @@ impl Render for MistelApp {
             root = root.child(self.render_status_popover(&p, closing.popover_t, cx));
         }
 
+        if in_shell && (self.state.palette_open || closing.palette_t.is_some()) {
+            root = root.child(self.render_command_palette(&p, closing.palette_t, cx));
+        }
+
+        if self.state.active_dialog.is_some() || closing.dialog_t.is_some() {
+            root = root.child(self.render_active_dialog(&p, closing.dialog_t, cx));
+        }
+
         if let Some(toast) = self.state.toast.clone() {
             let banner = toast_banner(
                 toast.gen,
@@ -1539,14 +1553,6 @@ impl Render for MistelApp {
                     .bottom(px(if in_shell { 38.0 } else { 18.0 }))
                     .child(banner),
             );
-        }
-
-        if in_shell && (self.state.palette_open || closing.palette_t.is_some()) {
-            root = root.child(self.render_command_palette(&p, closing.palette_t, cx));
-        }
-
-        if self.state.active_dialog.is_some() || closing.dialog_t.is_some() {
-            root = root.child(self.render_active_dialog(&p, closing.dialog_t, cx));
         }
 
         let _ = mistel_mark;
