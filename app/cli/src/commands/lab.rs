@@ -191,7 +191,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::DeviceLab,
             args: PAIR_ARGS,
             flags: ADB_OVERRIDE_FLAGS,
-            examples: &["mistel-cli devices pair 192.168.1.42:37123 123456"],
+            examples: &["mistel-cli devices pair <device-ip>:37123 123456"],
         },
         CommandSpec {
             path: &["devices", "connect"],
@@ -202,7 +202,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::DeviceLab,
             args: CONNECT_ARGS,
             flags: ADB_OVERRIDE_FLAGS,
-            examples: &["mistel-cli devices connect 192.168.1.42:5555"],
+            examples: &["mistel-cli devices connect <device-ip>:<port>"],
         },
     ]
 }
