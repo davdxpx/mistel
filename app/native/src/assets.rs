@@ -7,6 +7,7 @@ use gpui::{App, SharedString};
 
 /// Resolved font family names active in the UI.
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct FontSet {
     pub sans: SharedString,
     pub mono: SharedString,

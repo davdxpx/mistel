@@ -9,7 +9,8 @@ use std::sync::{Mutex, PoisonError};
 
 use mistel_core::error::{io_error, write_atomic};
 use mistel_core::keystore::{Brought, KeyInfo, Keychain, Keys, SecretStore};
-use mistel_core::trust::{self, TrustFile, Trusted, TrustedKey};
+pub use mistel_core::trust::TrustedKey;
+use mistel_core::trust::{self, TrustFile, Trusted};
 use mistel_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -117,6 +118,7 @@ pub struct Settings {
     pub active_engine_id: Option<String>,
     pub update_channel: UpdateChannel,
     pub update_schedule: UpdateSchedule,
+    pub adb_path: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -139,6 +141,7 @@ impl Default for Settings {
             active_engine_id: None,
             update_channel: UpdateChannel::Stable,
             update_schedule: UpdateSchedule::OnStart,
+            adb_path: None,
         }
     }
 }
@@ -400,6 +403,11 @@ pub fn restore(keys: &Keys, path: &Path, passphrase: Zeroizing<String>) -> Resul
 /// Exports the public key half of `kid` to `path`.
 pub fn save_public(keys: &Keys, kid: &str, path: &Path) -> Result<()> {
     write_atomic(path, keys.export_public(kid)?.as_bytes())
+}
+
+/// Reads trusted author keys stored in `dir`.
+pub fn trust_keys(dir: &Path) -> Result<Vec<TrustedKey>> {
+    TrustFile::new(dir).read().map(|t| t.keys)
 }
 
 /// Parses trusted author keys while guarding against importing or revoking the user's own keys.

@@ -466,7 +466,7 @@ pub struct Problem {
 }
 
 /// One row of the places table: one operation of the cheat in one build.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaceRow {
     pub build: String,
@@ -479,7 +479,7 @@ pub struct PlaceRow {
 }
 
 /// One line of the listing around a patch.
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AsmLine {
     pub addr: String,
     pub text: String,
@@ -488,7 +488,7 @@ pub struct AsmLine {
 }
 
 /// One operation of the cheat in front, checked against the code of the build picked.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpDetail {
     pub op: usize,

@@ -427,6 +427,27 @@ pub async fn download_and_verify(
     Ok(buf)
 }
 
+/// Blocking wrapper around [`download_and_verify`] for non-Tokio UI worker threads.
+pub fn download_and_verify_blocking(
+    url: &str,
+    pubkey: &str,
+    signature: &str,
+    cancel: Arc<AtomicBool>,
+    on_progress: &(dyn Fn(DownloadProgress) + Send + Sync),
+) -> Result<Vec<u8>, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Could not start async runtime: {e}"))?;
+    rt.block_on(download_and_verify(
+        url,
+        pubkey,
+        signature,
+        cancel,
+        on_progress,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

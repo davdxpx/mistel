@@ -1,24 +1,41 @@
-//! Application state, navigation routes, setup step machine, morph transition, and command
-//! palette filtering.
+//! Application state, navigation routes, setup state machine, keyboard input focus, and
+//! typed UI state for all Mistel Player & Studio screens.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
+use mistel_core::content_patch::{ContentListReport, ContentMergeReport};
+use mistel_core::display_plan::DisplayPlanReport;
+use mistel_core::dump::DumpReport;
+use mistel_core::kit_verify::KitDiffReport;
+use mistel_core::lab::{LabTarget, SmokeReport};
+use mistel_core::library::Index;
+use mistel_core::profile_edit::{PatchesCheckReport, RuntimeConfigDoc};
 use mistel_core::recomp::{
-    load_recomp_env, recomp_connect_engine, ConnectEngineOptions, SystemRecompRunner,
+    load_recomp_env, recomp_connect_engine, ConnectEngineOptions, RecompDiagnoseReport,
+    RecompIngestReport, RecompProbeReport, RecompSurveyReport, SystemRecompRunner,
 };
-use mistel_runtime::device::find_adb;
-use mistel_runtime::device::install::managed_dir;
+use mistel_core::targets::UniversalVerifyReport;
+use mistel_runtime::convert::{ConvertState, DumpInfo, Found, JobResult};
+use mistel_runtime::device::{self, Discovery, TestState};
+use mistel_runtime::editor::{self, Check, EditorState, Parsed};
 use mistel_runtime::engines::{list_engines, EngineEntry};
+use mistel_runtime::library::{PackDetails, Runs};
+use mistel_runtime::port::{PortState, PortView};
+use mistel_runtime::release::{Opened as ReleaseOpened, Preview as ReleasePreview};
 use mistel_runtime::settings::{
-    self, AppMode, Density, KeychainState, MotionMode, Settings, ThemeMode, UpdateChannel,
-    UpdateSchedule,
+    self, AppMode, Density, KeyRow, KeychainState, MotionMode, Settings, ThemeMode, TrustedKey,
+    UpdateChannel, UpdateSchedule,
 };
-use mistel_runtime::toolchain::{inspect_status, ToolchainStatus};
-use mistel_runtime::updater::{self, UpdateCheckResult, DEFAULT_UPDATE_PUBKEY};
+use mistel_runtime::studio::{StudioAdbStatus, StudioProjectInfo};
+use mistel_runtime::toolchain::{inspect_status, ToolchainInstallControl, ToolchainStatus};
+use mistel_runtime::updater::{self, UpdateCheckResult, UpdateInstallGuard, DEFAULT_UPDATE_PUBKEY};
 use mistel_runtime::AppPaths;
 
 use crate::assets::FontSet;
+use crate::components::Fit;
+use crate::text_input::TextField;
 
 /// Top-level visual stage of Mistel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,8 +52,9 @@ pub enum ScreenId {
     Projects,
     Library,
     Packs,
-    Devices,
+    Editor,
     Tools,
+    Devices,
     Settings,
 }
 
@@ -46,8 +64,9 @@ impl ScreenId {
             ScreenId::Projects => "Projects",
             ScreenId::Library => "Library",
             ScreenId::Packs => "Packs & Kits",
-            ScreenId::Devices => "Devices",
+            ScreenId::Editor => "Cheat Editor",
             ScreenId::Tools => "Tools",
+            ScreenId::Devices => "Devices",
             ScreenId::Settings => "Settings",
         }
     }
@@ -55,7 +74,13 @@ impl ScreenId {
     pub fn for_mode(mode: AppMode) -> &'static [ScreenId] {
         match mode {
             AppMode::Player => &[ScreenId::Library, ScreenId::Packs, ScreenId::Devices],
-            AppMode::Studio => &[ScreenId::Projects, ScreenId::Library, ScreenId::Tools],
+            AppMode::Studio => &[
+                ScreenId::Projects,
+                ScreenId::Library,
+                ScreenId::Editor,
+                ScreenId::Tools,
+                ScreenId::Devices,
+            ],
         }
     }
 
@@ -155,11 +180,367 @@ impl SetupStep {
                 "Private dumps, keys, and caches stay in your local work folder. Shareable projects live cleanly in their own folder."
             }
             (SetupStep::Engines, _) => {
-                "Mistel separates the workbench from each target runtime. Connect a local engine checkout or set up isolated tools later."
+                "Mistel separates the workbench from each target runtime. Install the isolated toolchain or connect a local engine checkout."
             }
             (SetupStep::Ready, _) => {
                 "Your folders, theme, and local checks are in place. Launch Mistel or jump back to adjust any step."
             }
+        }
+    }
+}
+
+/// Focus target for single/multi-line `TextField` inputs across all screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputId {
+    LibrarySearch,
+    LibraryTargetName,
+    LibraryTargetPath,
+    PacksFilter,
+    EditorSource,
+    EditorFormName,
+    EditorDisasmAddr,
+    ToolsConvertSearch,
+    ToolsPortBuild,
+    ToolsReleaseVersion,
+    ToolsReleaseChangelog,
+    ToolsVerifyPath,
+    ToolsDiffNew,
+    DevicesAddress,
+    DevicesPairCode,
+    DevicesPushTitle,
+    SettingsKeyName,
+    SettingsKeyPass,
+    SettingsTrustText,
+    ProjectsDumpDir,
+    ProjectsOutDir,
+    ProjectsTitleId,
+    ProjectsGameName,
+    ProjectsWorkDir,
+    ProjectsRecipePath,
+    ProjectsDisplayAspect,
+    ProjectsSmokeArgs,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastState {
+    pub kind: Fit,
+    pub message: String,
+    pub gen: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryFitFilter {
+    All,
+    Ok,
+    Warn,
+    Bad,
+}
+
+pub struct LibraryUiState {
+    pub index: Option<Index>,
+    pub scanning: bool,
+    pub scan_progress: (usize, usize),
+    pub scan_error: Option<String>,
+    pub selected_idx: Option<usize>,
+    pub fit_filter: LibraryFitFilter,
+    pub search: TextField,
+    pub target_name: TextField,
+    pub target_path: TextField,
+    pub copying: bool,
+    pub copy_msg: Option<String>,
+}
+
+impl Default for LibraryUiState {
+    fn default() -> Self {
+        Self {
+            index: None,
+            scanning: false,
+            scan_progress: (0, 0),
+            scan_error: None,
+            selected_idx: None,
+            fit_filter: LibraryFitFilter::All,
+            search: TextField::new("Filter library by game, ID or file..."),
+            target_name: TextField::new("Target name (e.g. SD card)"),
+            target_path: TextField::new("Destination folder path"),
+            copying: false,
+            copy_msg: None,
+        }
+    }
+}
+
+pub struct PacksUiState {
+    pub selected_pack_idx: Option<usize>,
+    pub details: Option<PackDetails>,
+    pub pack_error: Option<String>,
+    pub selected_file_idx: usize,
+    pub loading: bool,
+    pub filter: TextField,
+}
+
+impl Default for PacksUiState {
+    fn default() -> Self {
+        Self {
+            selected_pack_idx: None,
+            details: None,
+            pack_error: None,
+            selected_file_idx: 0,
+            loading: false,
+            filter: TextField::new("Filter packs or embedded files..."),
+        }
+    }
+}
+
+pub struct EditorTab {
+    pub path: Option<PathBuf>,
+    pub title: String,
+    pub dirty: bool,
+    pub source: TextField,
+    pub parsed: Option<Parsed>,
+    pub selected_cheat: usize,
+    pub check: Option<Check>,
+}
+
+impl EditorTab {
+    pub fn new_untitled() -> Self {
+        let sample = "format = \"mncf/1\"\n\n[game]\nid = \"0100000000010000\"\nname = \"Untitled Game\"\n\n[builds.\"1.0.0\"]\n\n[[cheats]]\nid = \"example-cheat\"\nname = \"Example Cheat\"\nrun = \"frame\"\n";
+        let parsed = Some(editor::parse(sample));
+        Self {
+            path: None,
+            title: "untitled.mncf".to_string(),
+            dirty: false,
+            source: TextField::new("Write .mncf source...")
+                .multiline()
+                .with_value(sample),
+            parsed,
+            selected_cheat: 0,
+            check: None,
+        }
+    }
+}
+
+pub struct EditorUiState {
+    pub tabs: Vec<EditorTab>,
+    pub active_tab: usize,
+    pub form_mode: bool,
+    pub form_name: TextField,
+    pub disasm_addr: TextField,
+    pub disasm_lines: Vec<String>,
+    pub checking: bool,
+    pub last_error: Option<String>,
+}
+
+impl Default for EditorUiState {
+    fn default() -> Self {
+        Self {
+            tabs: vec![EditorTab::new_untitled()],
+            active_tab: 0,
+            form_mode: true,
+            form_name: TextField::new("Cheat display name"),
+            disasm_addr: TextField::new("0x0").with_value("0x0"),
+            disasm_lines: Vec::new(),
+            checking: false,
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolsTab {
+    Convert,
+    Port,
+    Release,
+    Verify,
+}
+
+pub struct ToolsUiState {
+    pub tab: ToolsTab,
+    pub convert_sources: Vec<Found>,
+    pub convert_dumps: Vec<DumpInfo>,
+    pub convert_result: Option<JobResult>,
+    pub convert_progress: (usize, usize),
+    pub convert_busy: bool,
+    pub convert_search: TextField,
+    pub port_source: Option<PathBuf>,
+    pub port_old_main: Option<PathBuf>,
+    pub port_new_main: Option<PathBuf>,
+    pub port_view: Option<PortView>,
+    pub port_takes: Vec<bool>,
+    pub port_stage: Option<String>,
+    pub port_busy: bool,
+    pub port_build: TextField,
+    pub release_source: Option<PathBuf>,
+    pub release_opened: Option<ReleaseOpened>,
+    pub release_preview: Option<ReleasePreview>,
+    pub release_out_dir: Option<PathBuf>,
+    pub release_key_id: Option<String>,
+    pub release_busy: bool,
+    pub release_version: TextField,
+    pub release_changelog: TextField,
+    pub verify_path: TextField,
+    pub diff_new_path: TextField,
+    pub verify_report: Option<UniversalVerifyReport>,
+    pub diff_report: Option<KitDiffReport>,
+    pub last_error: Option<String>,
+}
+
+impl Default for ToolsUiState {
+    fn default() -> Self {
+        Self {
+            tab: ToolsTab::Convert,
+            convert_sources: Vec::new(),
+            convert_dumps: Vec::new(),
+            convert_result: None,
+            convert_progress: (0, 0),
+            convert_busy: false,
+            convert_search: TextField::new("Filter converted entries..."),
+            port_source: None,
+            port_old_main: None,
+            port_new_main: None,
+            port_view: None,
+            port_takes: Vec::new(),
+            port_stage: None,
+            port_busy: false,
+            port_build: TextField::new("Target version (e.g. 1.2.0)"),
+            release_source: None,
+            release_opened: None,
+            release_preview: None,
+            release_out_dir: None,
+            release_key_id: None,
+            release_busy: false,
+            release_version: TextField::new("Next version (e.g. 0.2.0)"),
+            release_changelog: TextField::new("Release notes for this update"),
+            verify_path: TextField::new("Path to .pnk, .mnmf, .mncf, or .mncp"),
+            diff_new_path: TextField::new("Path to new .pnk artifact for diff"),
+            verify_report: None,
+            diff_report: None,
+            last_error: None,
+        }
+    }
+}
+
+pub struct DevicesUiState {
+    pub discovery: Option<Discovery>,
+    pub adb_status: StudioAdbStatus,
+    pub selected_serial: Option<String>,
+    pub device_state: Option<TestState>,
+    pub installing_adb: bool,
+    pub busy: bool,
+    pub address: TextField,
+    pub pair_code: TextField,
+    pub push_title: TextField,
+    pub last_error: Option<String>,
+}
+
+impl Default for DevicesUiState {
+    fn default() -> Self {
+        Self {
+            discovery: None,
+            adb_status: StudioAdbStatus {
+                found: false,
+                path: None,
+                managed: false,
+                looked: Vec::new(),
+            },
+            selected_serial: None,
+            device_state: None,
+            installing_adb: false,
+            busy: false,
+            address: TextField::new("192.168.1.42:5555 or host:port"),
+            pair_code: TextField::new("6-digit Wi-Fi pairing code"),
+            push_title: TextField::new("Game title ID filter (optional)"),
+            last_error: None,
+        }
+    }
+}
+
+pub struct ProjectsUiState {
+    pub phase: usize,
+    pub project: Option<StudioProjectInfo>,
+    pub dump_report: Option<DumpReport>,
+    pub survey_report: Option<RecompSurveyReport>,
+    pub probe_report: Option<RecompProbeReport>,
+    pub ingest_report: Option<RecompIngestReport>,
+    pub diagnose_report: Option<RecompDiagnoseReport>,
+    pub display_plan: Option<DisplayPlanReport>,
+    pub content_list: Option<ContentListReport>,
+    pub content_preview: Option<ContentMergeReport>,
+    pub lab_targets: Vec<LabTarget>,
+    pub smoke_report: Option<SmokeReport>,
+    pub runtime_cfg: Option<RuntimeConfigDoc>,
+    pub patches_check: Option<PatchesCheckReport>,
+    pub busy: bool,
+    pub log_lines: Vec<String>,
+    pub last_error: Option<String>,
+    pub dump_dir: TextField,
+    pub out_dir: TextField,
+    pub title_id: TextField,
+    pub game_name: TextField,
+    pub work_dir: TextField,
+    pub recipe_path: TextField,
+    pub display_aspect: TextField,
+    pub smoke_args: TextField,
+}
+
+impl Default for ProjectsUiState {
+    fn default() -> Self {
+        Self {
+            phase: 0,
+            project: None,
+            dump_report: None,
+            survey_report: None,
+            probe_report: None,
+            ingest_report: None,
+            diagnose_report: None,
+            display_plan: None,
+            content_list: None,
+            content_preview: None,
+            lab_targets: Vec::new(),
+            smoke_report: None,
+            runtime_cfg: None,
+            patches_check: None,
+            busy: false,
+            log_lines: Vec::new(),
+            last_error: None,
+            dump_dir: TextField::new("Path to decrypted dump folder (ExeFS + RomFS)"),
+            out_dir: TextField::new("New project output directory"),
+            title_id: TextField::new("16-hex Title ID"),
+            game_name: TextField::new("Game name"),
+            work_dir: TextField::new("Recompilation workspace dir"),
+            recipe_path: TextField::new("Path to content recipe or target file"),
+            display_aspect: TextField::new("21:9 or 16:10").with_value("21:9"),
+            smoke_args: TextField::new("Smoke duration in seconds").with_value("20"),
+        }
+    }
+}
+
+pub struct SettingsUiState {
+    pub key_rows: Vec<KeyRow>,
+    pub trust_list: Vec<TrustedKey>,
+    pub key_name: TextField,
+    pub key_pass: TextField,
+    pub trust_text: TextField,
+    pub toolchain_installing: bool,
+    pub toolchain_log: Vec<String>,
+    pub toolchain_stage: Option<String>,
+    pub toolchain_progress: (u64, u64),
+    pub update_installing: bool,
+    pub update_log: Vec<String>,
+}
+
+impl Default for SettingsUiState {
+    fn default() -> Self {
+        Self {
+            key_rows: Vec::new(),
+            trust_list: Vec::new(),
+            key_name: TextField::new("Author label (e.g. David)"),
+            key_pass: TextField::new("Backup passphrase").secret(),
+            trust_text: TextField::new("Paste public key (kid / base64)..."),
+            toolchain_installing: false,
+            toolchain_log: Vec::new(),
+            toolchain_stage: None,
+            toolchain_progress: (0, 0),
+            update_installing: false,
+            update_log: Vec::new(),
         }
     }
 }
@@ -194,8 +575,8 @@ pub fn palette_actions() -> Vec<PaletteAction> {
             shortcut: None,
         },
         PaletteAction {
-            id: "go-devices",
-            label: "Go to Devices",
+            id: "go-editor",
+            label: "Go to Cheat Editor",
             category: "Navigate",
             shortcut: None,
         },
@@ -206,9 +587,21 @@ pub fn palette_actions() -> Vec<PaletteAction> {
             shortcut: None,
         },
         PaletteAction {
+            id: "go-devices",
+            label: "Go to Devices",
+            category: "Navigate",
+            shortcut: None,
+        },
+        PaletteAction {
             id: "go-settings",
             label: "Open Settings",
             category: "Navigate",
+            shortcut: None,
+        },
+        PaletteAction {
+            id: "scan-library",
+            label: "Rescan Library Folders",
+            category: "Library",
             shortcut: None,
         },
         PaletteAction {
@@ -274,7 +667,23 @@ pub struct MistelState {
     pub palette_open: bool,
     pub palette_query: String,
     pub palette_selected: usize,
-    pub status_notice: Option<String>,
+    pub active_input: Option<InputId>,
+    pub toast: Option<ToastState>,
+    pub toast_seq: u64,
+    pub library_runs: Arc<Runs>,
+    pub editor_state: Arc<EditorState>,
+    pub convert_state: Arc<ConvertState>,
+    pub port_state: Arc<PortState>,
+    pub toolchain_ctrl: Arc<ToolchainInstallControl>,
+    pub adb_install_ctrl: Arc<device::install::InstallControl>,
+    pub update_install_ctrl: Arc<UpdateInstallGuard>,
+    pub library_ui: LibraryUiState,
+    pub packs_ui: PacksUiState,
+    pub editor_ui: EditorUiState,
+    pub tools_ui: ToolsUiState,
+    pub devices_ui: DevicesUiState,
+    pub projects_ui: ProjectsUiState,
+    pub settings_ui: SettingsUiState,
 }
 
 impl MistelState {
@@ -296,7 +705,7 @@ impl MistelState {
             setup_anim_gen: 0,
             screen,
             screen_anim_gen: 0,
-            settings_section: SettingsSection::Appearance,
+            settings_section: SettingsSection::Workspace,
             engines: Vec::new(),
             toolchain: ToolchainStatus {
                 ready: false,
@@ -324,7 +733,23 @@ impl MistelState {
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
-            status_notice: None,
+            active_input: None,
+            toast: None,
+            toast_seq: 0,
+            library_runs: Arc::new(Runs::default()),
+            editor_state: Arc::new(EditorState::default()),
+            convert_state: Arc::new(ConvertState::default()),
+            port_state: Arc::new(PortState::default()),
+            toolchain_ctrl: Arc::new(ToolchainInstallControl::default()),
+            adb_install_ctrl: Arc::new(device::install::InstallControl::default()),
+            update_install_ctrl: Arc::new(UpdateInstallGuard::default()),
+            library_ui: LibraryUiState::default(),
+            packs_ui: PacksUiState::default(),
+            editor_ui: EditorUiState::default(),
+            tools_ui: ToolsUiState::default(),
+            devices_ui: DevicesUiState::default(),
+            projects_ui: ProjectsUiState::default(),
+            settings_ui: SettingsUiState::default(),
         };
         st.refresh_environment();
         st
@@ -333,13 +758,65 @@ impl MistelState {
     pub fn refresh_environment(&mut self) {
         self.engines = list_engines(&self.paths.config_dir);
         self.toolchain = inspect_status(&self.paths.config_dir, &self.paths.data_dir);
-        let managed_adb = managed_dir(&self.paths.data_dir);
-        self.adb_path = find_adb(None, Some(&managed_adb))
-            .ok()
-            .map(|p| p.display().to_string());
+        let managed_adb = device::install::managed_dir(&self.paths.data_dir);
+        let (_, adb_status) = mistel_runtime::studio::resolve_studio_adb_status(
+            self.settings.adb_path.as_deref(),
+            Some(&managed_adb),
+        );
+        self.adb_path = adb_status.path.clone();
+        self.devices_ui.adb_status = adb_status;
+
         let keys = settings::app_keys(&self.paths.config_dir);
         self.keychain = settings::keychain_state(&mistel_core::keystore::Keychain::new());
-        self.key_count = keys.list().map(|v| v.len()).unwrap_or(0);
+        self.settings_ui.key_rows = settings::key_rows(&keys, self.keychain.ok).unwrap_or_default();
+        self.key_count = self.settings_ui.key_rows.len();
+        self.settings_ui.trust_list =
+            settings::trust_keys(&self.paths.config_dir).unwrap_or_default();
+    }
+
+    pub fn set_toast(&mut self, kind: Fit, message: impl Into<String>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.toast = Some(ToastState {
+            kind,
+            message: message.into(),
+            gen: self.toast_seq,
+        });
+    }
+
+    pub fn active_field_mut(&mut self) -> Option<&mut TextField> {
+        let id = self.active_input?;
+        Some(match id {
+            InputId::LibrarySearch => &mut self.library_ui.search,
+            InputId::LibraryTargetName => &mut self.library_ui.target_name,
+            InputId::LibraryTargetPath => &mut self.library_ui.target_path,
+            InputId::PacksFilter => &mut self.packs_ui.filter,
+            InputId::EditorSource => {
+                let idx = self.editor_ui.active_tab;
+                &mut self.editor_ui.tabs.get_mut(idx)?.source
+            }
+            InputId::EditorFormName => &mut self.editor_ui.form_name,
+            InputId::EditorDisasmAddr => &mut self.editor_ui.disasm_addr,
+            InputId::ToolsConvertSearch => &mut self.tools_ui.convert_search,
+            InputId::ToolsPortBuild => &mut self.tools_ui.port_build,
+            InputId::ToolsReleaseVersion => &mut self.tools_ui.release_version,
+            InputId::ToolsReleaseChangelog => &mut self.tools_ui.release_changelog,
+            InputId::ToolsVerifyPath => &mut self.tools_ui.verify_path,
+            InputId::ToolsDiffNew => &mut self.tools_ui.diff_new_path,
+            InputId::DevicesAddress => &mut self.devices_ui.address,
+            InputId::DevicesPairCode => &mut self.devices_ui.pair_code,
+            InputId::DevicesPushTitle => &mut self.devices_ui.push_title,
+            InputId::SettingsKeyName => &mut self.settings_ui.key_name,
+            InputId::SettingsKeyPass => &mut self.settings_ui.key_pass,
+            InputId::SettingsTrustText => &mut self.settings_ui.trust_text,
+            InputId::ProjectsDumpDir => &mut self.projects_ui.dump_dir,
+            InputId::ProjectsOutDir => &mut self.projects_ui.out_dir,
+            InputId::ProjectsTitleId => &mut self.projects_ui.title_id,
+            InputId::ProjectsGameName => &mut self.projects_ui.game_name,
+            InputId::ProjectsWorkDir => &mut self.projects_ui.work_dir,
+            InputId::ProjectsRecipePath => &mut self.projects_ui.recipe_path,
+            InputId::ProjectsDisplayAspect => &mut self.projects_ui.display_aspect,
+            InputId::ProjectsSmokeArgs => &mut self.projects_ui.smoke_args,
+        })
     }
 
     pub fn active_setup_steps(&self) -> &'static [SetupStep] {
@@ -365,7 +842,7 @@ impl MistelState {
 
     pub fn persist_settings(&mut self) {
         if let Err(e) = settings::save(&self.paths.config_dir, &self.settings) {
-            self.status_notice = Some(format!("Could not save settings: {e}"));
+            self.set_toast(Fit::Bad, format!("Could not save settings: {e}"));
         }
     }
 
@@ -437,10 +914,10 @@ impl MistelState {
                 self.settings.active_engine_id = Some(engine_id.to_string());
                 self.persist_settings();
                 self.refresh_environment();
-                self.status_notice = Some(format!("Connected {engine_id} folder."));
+                self.set_toast(Fit::Ok, format!("Connected {engine_id} folder."));
             }
             Err(e) => {
-                self.status_notice = Some(format!("Could not connect engine: {e}"));
+                self.set_toast(Fit::Bad, format!("Could not connect engine: {e}"));
             }
         }
     }
@@ -466,15 +943,57 @@ impl MistelState {
     }
 
     pub fn go_screen(&mut self, screen: ScreenId) {
+        self.active_input = None;
         if self.screen != screen {
             self.screen = screen;
             self.screen_anim_gen = self.screen_anim_gen.wrapping_add(1);
         }
     }
 
+    pub fn open_file_in_editor(&mut self, path: PathBuf) {
+        if let Some(pos) = self
+            .editor_ui
+            .tabs
+            .iter()
+            .position(|t| t.path.as_ref() == Some(&path))
+        {
+            self.editor_ui.active_tab = pos;
+            self.set_mode(AppMode::Studio);
+            self.go_screen(ScreenId::Editor);
+            return;
+        }
+        match editor::read_text(&path) {
+            Ok(ft) => {
+                let parsed = Some(editor::parse(&ft.text));
+                let title = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("cheat.mncf")
+                    .to_string();
+                self.editor_ui.tabs.push(EditorTab {
+                    path: Some(path),
+                    title,
+                    dirty: false,
+                    source: TextField::new("Write .mncf source...")
+                        .multiline()
+                        .with_value(ft.text),
+                    parsed,
+                    selected_cheat: 0,
+                    check: None,
+                });
+                self.editor_ui.active_tab = self.editor_ui.tabs.len() - 1;
+                self.editor_ui.last_error = None;
+                self.set_mode(AppMode::Studio);
+                self.go_screen(ScreenId::Editor);
+            }
+            Err(e) => self.set_toast(Fit::Bad, format!("Open editor failed: {e}")),
+        }
+    }
+
     pub fn finish_setup(&mut self) {
         self.settings.setup_completed = true;
         self.screen = ScreenId::default_for_mode(self.settings.app_mode);
+        self.active_input = None;
         self.persist_settings();
         if self.settings.motion == MotionMode::Off {
             self.stage = AppStage::Shell;
@@ -489,6 +1008,7 @@ impl MistelState {
         self.setup_step_idx = 0;
         self.setup_anim_gen = self.setup_anim_gen.wrapping_add(1);
         self.palette_open = false;
+        self.active_input = None;
         if self.settings.motion == MotionMode::Off {
             self.stage = AppStage::Setup;
         } else {

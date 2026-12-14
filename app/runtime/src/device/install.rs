@@ -464,6 +464,19 @@ pub async fn install_platform_tools(
     })
 }
 
+/// Blocking wrapper around [`install_platform_tools`] for non-Tokio UI worker threads.
+pub fn install_platform_tools_blocking(
+    data_dir: &Path,
+    cancel: &AtomicBool,
+    on_progress: impl Fn(InstallProgress) + Send + Sync,
+) -> Result<InstallResult, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("could not start async runtime: {e}"))?;
+    rt.block_on(install_platform_tools(data_dir, cancel, on_progress))
+}
+
 /// Removes Mistel's managed platform-tools installation, stopping any running managed `adb` server first.
 pub fn uninstall_managed(data_dir: &Path) -> Result<(), String> {
     let dir = managed_dir(data_dir);

@@ -12,6 +12,7 @@ const MARK_BERRIES: &[u8] = include_bytes!("../assets/icons/mark-berries.svg");
 
 /// Custom Mistel UI icons embedded as crisp vector SVGs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum Icon {
     WinMinimize,
     WinMaximize,
@@ -42,6 +43,20 @@ pub enum Icon {
     Sparkles,
     Info,
     Link,
+    Plus,
+    Trash,
+    Save,
+    Play,
+    Stop,
+    Terminal,
+    Eye,
+    File,
+    Filter,
+    ChevronDown,
+    Port,
+    Release,
+    Disasm,
+    Editor,
 }
 
 impl Icon {
@@ -76,6 +91,20 @@ impl Icon {
             Icon::Sparkles => include_bytes!("../assets/icons/sparkles.svg"),
             Icon::Info => include_bytes!("../assets/icons/info.svg"),
             Icon::Link => include_bytes!("../assets/icons/link.svg"),
+            Icon::Plus => include_bytes!("../assets/icons/plus.svg"),
+            Icon::Trash => include_bytes!("../assets/icons/trash.svg"),
+            Icon::Save => include_bytes!("../assets/icons/save.svg"),
+            Icon::Play => include_bytes!("../assets/icons/play.svg"),
+            Icon::Stop => include_bytes!("../assets/icons/stop.svg"),
+            Icon::Terminal => include_bytes!("../assets/icons/terminal.svg"),
+            Icon::Eye => include_bytes!("../assets/icons/eye.svg"),
+            Icon::File => include_bytes!("../assets/icons/file.svg"),
+            Icon::Filter => include_bytes!("../assets/icons/filter.svg"),
+            Icon::ChevronDown => include_bytes!("../assets/icons/chevron-down.svg"),
+            Icon::Port => include_bytes!("../assets/icons/port.svg"),
+            Icon::Release => include_bytes!("../assets/icons/release.svg"),
+            Icon::Disasm => include_bytes!("../assets/icons/disasm.svg"),
+            Icon::Editor => include_bytes!("../assets/icons/editor.svg"),
         }
     }
 }
@@ -149,6 +178,20 @@ mod tests {
             Icon::Sparkles,
             Icon::Info,
             Icon::Link,
+            Icon::Plus,
+            Icon::Trash,
+            Icon::Save,
+            Icon::Play,
+            Icon::Stop,
+            Icon::Terminal,
+            Icon::Eye,
+            Icon::File,
+            Icon::Filter,
+            Icon::ChevronDown,
+            Icon::Port,
+            Icon::Release,
+            Icon::Disasm,
+            Icon::Editor,
         ];
         for k in all {
             let text = std::str::from_utf8(k.bytes()).expect("utf8 svg");

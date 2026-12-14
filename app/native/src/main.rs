@@ -4,9 +4,12 @@ mod app;
 mod assets;
 mod components;
 mod icons;
+mod motion;
+mod screens;
 mod setup;
 mod shell;
 mod state;
+mod text_input;
 mod theme;
 
 use gpui::{
@@ -23,7 +26,7 @@ fn main() {
     application().run(|cx: &mut App| {
         let fonts = load_local_fonts(cx);
         let paths = AppPaths::resolve();
-        let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1240.0), px(780.0)), cx);
 
         cx.open_window(
             WindowOptions {

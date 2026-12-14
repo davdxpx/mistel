@@ -691,6 +691,27 @@ pub async fn install_toolchain(
     .map_err(|e| format!("Toolchain setup worker panicked: {e}"))?
 }
 
+/// Blocking wrapper around [`install_toolchain`] for non-Tokio UI worker threads.
+pub fn run_install_toolchain_blocking(
+    config_dir: PathBuf,
+    data_dir: PathBuf,
+    engine_id: Option<String>,
+    cancel: Arc<AtomicBool>,
+    on_progress: Arc<dyn Fn(ToolchainProgress) + Send + Sync>,
+) -> Result<ToolchainInstallResult, String> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Could not start async runtime: {e}"))?;
+    rt.block_on(install_toolchain(
+        config_dir,
+        data_dir,
+        engine_id,
+        cancel,
+        on_progress,
+    ))
+}
+
 fn install_toolchain_blocking(
     config_dir: &Path,
     data_dir: &Path,

@@ -2,7 +2,7 @@
 //! density metrics, and motion timing helpers.
 
 use gpui::{px, rgb, Hsla, Pixels, WindowAppearance};
-use mistel_runtime::{Density, MotionMode, Settings, ThemeMode};
+use mistel_runtime::{Density, Settings, ThemeMode};
 
 /// Resolved Mistel color palette for the active theme.
 #[derive(Debug, Clone, Copy)]
@@ -46,6 +46,7 @@ pub struct Palette {
 
 /// Spacing and row height tokens driven by [`Density`].
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 pub struct DensityMetrics {
     pub row_h: Pixels,
     pub btn_h: Pixels,
@@ -69,24 +70,6 @@ impl DensityMetrics {
                 pad_y: px(12.0),
             },
         }
-    }
-}
-
-/// Base animation duration in milliseconds for the active [`MotionMode`].
-pub fn anim_duration_ms(mode: MotionMode) -> u64 {
-    match mode {
-        MotionMode::Full => 220,
-        MotionMode::Reduced => 90,
-        MotionMode::Off => 0,
-    }
-}
-
-/// Morph transition duration in milliseconds from the setup panel to the 216px sidebar.
-pub fn morph_duration_ms(mode: MotionMode) -> u64 {
-    match mode {
-        MotionMode::Full => 280,
-        MotionMode::Reduced => 110,
-        MotionMode::Off => 0,
     }
 }
 
@@ -164,7 +147,7 @@ impl Palette {
             leaf_ink: rgb(0xedefe6).into(),
             leaf_muted_ink: rgb(0x9eab7c).into(),
             leaf_accent: rgb(0xb5c43e).into(),
-            berry_fill: rgb(0xedefe6).into(),
+            berry_fill: rgb(0x141710).into(),
             leaf_marker: rgb(0x141710).into(),
             ink_hover: rgb(0xd8dcd0).into(),
             pri_text: rgb(0x141710).into(),
@@ -205,18 +188,16 @@ mod tests {
         assert_eq!(dark.paper, Hsla::from(rgb(0x141710)));
         assert_eq!(dark.leaf, Hsla::from(rgb(0x232a16)));
         assert_eq!(dark.leaf_accent, Hsla::from(rgb(0xb5c43e)));
+        assert_eq!(dark.berry_fill, Hsla::from(rgb(0x141710)));
     }
 
     #[test]
-    fn system_theme_follows_window_appearance_and_motion_off_is_zero() {
+    fn system_theme_follows_window_appearance() {
         let s = Settings {
             theme: ThemeMode::System,
             ..Settings::default()
         };
         assert!(!Palette::resolve(&s, WindowAppearance::Light).is_dark);
         assert!(Palette::resolve(&s, WindowAppearance::Dark).is_dark);
-        assert_eq!(anim_duration_ms(MotionMode::Off), 0);
-        assert_eq!(morph_duration_ms(MotionMode::Off), 0);
-        assert!(anim_duration_ms(MotionMode::Full) > anim_duration_ms(MotionMode::Reduced));
     }
 }
