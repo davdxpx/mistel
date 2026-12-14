@@ -1,0 +1,16 @@
+[package]
+name = "mistel-native"
+description = "Native GPUI desktop workbench for Mistel"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.100"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+rfd = "0.18"
+mistel-core = { path = "../core" }
+mistel-runtime = { path = "../runtime" }

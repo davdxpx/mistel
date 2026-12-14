@@ -1,0 +1,22 @@
+[package]
+name = "mistel-runtime"
+description = "Tauri-free OS runtime for Mistel: paths, settings, devices, toolchain, engines, updater and credits"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+mistel-core = { path = "../core" }
+mncf = { path = "../../format/lib/rust" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+minisign-verify = "0.3"
+dirs = "7"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }

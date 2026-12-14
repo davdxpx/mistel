@@ -4,6 +4,8 @@ members = [
     "src-tauri",
     "core",
     "cli",
+    "runtime",
+    "native",
 ]
 
 [workspace.package]
