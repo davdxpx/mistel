@@ -2,6 +2,9 @@
 //! drag-resize coordination, keyboard shortcuts, and interactive StatusBar.
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
@@ -23,9 +26,11 @@ use crate::icons::{icon, mistel_mark, Icon};
 use crate::motion;
 use crate::setup::SegmentExt;
 use crate::state::{
-    collect_project_snapshot, filter_palette_actions, AppDialog, AppStage, MistelState, ResizeDrag,
-    ScreenId, SettingsSection, StatusPopover,
+    collect_project_snapshot, filter_palette_actions, AppDialog, AppStage, DrawerTab,
+    LastConsoleAction, MistelState, ResizeDrag, ScreenId, SettingsSection, StatusPopover,
+    WorkspaceTab,
 };
+use crate::streaming::StreamingRecompRunner;
 use crate::theme::{DensityMetrics, Palette};
 
 pub struct MistelApp {
@@ -57,14 +62,34 @@ impl MistelApp {
         }
         let focus_handle = cx.focus_handle();
 
-        // Background watcher loop: live project tree watcher (every ~1.2s) + ADB device hotplug (~3.6s).
+        // Background watcher loop: streams console lines (~120ms when active), watches project tree (~1.2s) and ADB (~3.6s).
         cx.spawn(async move |this, cx| {
-            let mut tick: u64 = 0;
+            let mut slow_tick: u64 = 0;
+            let mut fast_sub: u64 = 0;
             loop {
+                let streaming_now = this
+                    .update(cx, |app, cx| {
+                        if app.flush_console_stream() {
+                            cx.notify();
+                        }
+                        app.state.console_stream_rx.is_some()
+                    })
+                    .unwrap_or(false);
+
+                let sleep_ms = if streaming_now { 120 } else { 1200 };
                 cx.background_executor()
-                    .timer(Duration::from_millis(1200))
+                    .timer(Duration::from_millis(sleep_ms))
                     .await;
-                tick = tick.wrapping_add(1);
+
+                if streaming_now {
+                    fast_sub = fast_sub.wrapping_add(1);
+                    if !fast_sub.is_multiple_of(10) {
+                        continue;
+                    }
+                } else {
+                    fast_sub = 0;
+                }
+                slow_tick = slow_tick.wrapping_add(1);
 
                 let maybe_job = this
                     .update(cx, |app, _| {
@@ -80,7 +105,7 @@ impl MistelApp {
                         } else {
                             None
                         };
-                        let check_adb = tick.is_multiple_of(3);
+                        let check_adb = slow_tick.is_multiple_of(3);
                         let adb_path = if check_adb {
                             app.state.adb_path.as_ref().map(PathBuf::from)
                         } else {
@@ -217,6 +242,47 @@ impl MistelApp {
 
     pub fn density(&self) -> DensityMetrics {
         DensityMetrics::from_density(self.state.settings.density)
+    }
+
+    pub fn begin_console_stream(
+        &mut self,
+        label: impl Into<String>,
+        source: impl Into<String>,
+        action: Option<LastConsoleAction>,
+    ) -> StreamingRecompRunner {
+        let (tx, rx) = mpsc::channel::<(Fit, String, String)>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.state.console_stream_rx = Some(rx);
+        self.state.console_cancel = Some(cancel.clone());
+        self.state.console_running_label = Some(label.into());
+        if let Some(act) = action {
+            self.state.last_console_action = Some(act);
+        }
+        self.state.closing_drawer = None;
+        self.state.drawer_open = true;
+        self.state.drawer_tab = DrawerTab::Output;
+        StreamingRecompRunner::new(tx, source, cancel)
+    }
+
+    pub fn flush_console_stream(&mut self) -> bool {
+        let mut drained = Vec::new();
+        if let Some(rx) = self.state.console_stream_rx.as_ref() {
+            while let Ok(item) = rx.try_recv() {
+                drained.push(item);
+            }
+        }
+        let changed = !drained.is_empty();
+        for (lvl, src, msg) in drained {
+            self.state.push_activity(lvl, &src, msg);
+        }
+        changed
+    }
+
+    pub fn end_console_stream(&mut self) {
+        self.flush_console_stream();
+        self.state.console_stream_rx = None;
+        self.state.console_cancel = None;
+        self.state.console_running_label = None;
     }
 
     /// Launches a native folder picker off the GPUI App borrow thread to prevent nested-loop `RefCell` panics.
@@ -817,10 +883,20 @@ impl MistelApp {
             return;
         }
 
-        if ctrl && key.eq_ignore_ascii_case("s") && self.state.screen == ScreenId::Editor {
-            crate::screens::editor::save_active_tab(self, cx);
-            cx.notify();
-            return;
+        if ctrl && key.eq_ignore_ascii_case("s") {
+            if self.state.screen == ScreenId::Editor {
+                crate::screens::editor::save_active_tab(self, cx);
+                cx.notify();
+                return;
+            }
+            if self.state.screen == ScreenId::Projects
+                && self.state.projects_ui.workspace_tab == WorkspaceTab::FilePreview
+                && self.state.projects_ui.project.is_some()
+            {
+                crate::screens::projects_code::save_active_project_file(self, cx);
+                cx.notify();
+                return;
+            }
         }
 
         if self.state.palette_open {

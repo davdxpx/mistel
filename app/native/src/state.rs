@@ -596,7 +596,6 @@ pub struct ExportPreflight {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum LastConsoleAction {
     Survey,
     BuildPack,
@@ -942,13 +941,9 @@ pub struct MistelState {
     pub drawer_tab: DrawerTab,
     pub drawer_filter: LogLevelFilter,
     pub drawer_search: TextField,
-    #[allow(dead_code)]
     pub console_running_label: Option<String>,
-    #[allow(dead_code)]
     pub console_cancel: Option<Arc<AtomicBool>>,
-    #[allow(dead_code)]
     pub console_stream_rx: Option<Receiver<(Fit, String, String)>>,
-    #[allow(dead_code)]
     pub last_console_action: Option<LastConsoleAction>,
     pub active_drag: Option<ResizeDrag>,
     pub active_signing_key: Option<String>,
@@ -1631,10 +1626,21 @@ impl MistelState {
             self.projects_ui.open_file.as_ref(),
             self.projects_ui.project.as_ref(),
         ) {
-            if changed_paths.contains(open_rel) || seed_only {
+            if changed_paths.contains(open_rel) || (seed_only && !self.projects_ui.file_dirty) {
                 let full = Path::new(&proj.project_dir).join(open_rel);
-                if let Ok(txt) = std::fs::read_to_string(&full) {
-                    self.projects_ui.file_preview = txt;
+                if let Ok(raw) = std::fs::read(&full) {
+                    if !raw.contains(&0) {
+                        if let Ok(txt) = std::str::from_utf8(&raw) {
+                            let norm = txt.replace("\r\n", "\n");
+                            self.projects_ui.file_preview = norm.clone();
+                            if self.projects_ui.file_dirty {
+                                self.projects_ui.file_external_conflict = true;
+                            } else {
+                                self.projects_ui.file_editor.set_value(norm);
+                                self.projects_ui.file_external_conflict = false;
+                            }
+                        }
+                    }
                 }
             }
         }

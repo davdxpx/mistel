@@ -2,6 +2,7 @@
 //! global resizable diagnostic drawer, StatusBar popovers, and animated modals.
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use gpui::{
     div, prelude::*, px, AnimationExt as _, AnyElement, Context, Div, MouseButton, Window,
@@ -30,8 +31,9 @@ use crate::motion;
 use crate::screens;
 use crate::setup::SegmentExt;
 use crate::state::{
-    filter_palette_actions, AppDialog, DrawerTab, InputId, LogLevelFilter, NewProjectSource,
-    ProjectDialogKind, ResizeDrag, ScreenId, SettingsSection, StatusPopover, WorkspaceTab,
+    filter_palette_actions, AppDialog, DrawerTab, InputId, LastConsoleAction, LogLevelFilter,
+    NewProjectSource, ProjectDialogKind, ResizeDrag, ScreenId, SettingsSection, StatusPopover,
+    WorkspaceTab,
 };
 use crate::text_input::render_text_field;
 use crate::theme::{DensityMetrics, Palette};
@@ -596,6 +598,8 @@ impl MistelApp {
             }),
         );
 
+        let search_q = self.state.drawer_search.value.trim().to_ascii_lowercase();
+
         let mut list = div()
             .id("drawer-scroll-body")
             .flex_1()
@@ -607,16 +611,31 @@ impl MistelApp {
 
         match tab {
             DrawerTab::Changes => {
-                if self.state.live_changes.is_empty() {
+                let filtered_changes: Vec<_> = self
+                    .state
+                    .live_changes
+                    .iter()
+                    .rev()
+                    .filter(|ev| {
+                        search_q.is_empty()
+                            || ev.rel_path.to_ascii_lowercase().contains(&search_q)
+                            || ev.kind.to_ascii_lowercase().contains(&search_q)
+                    })
+                    .collect();
+                if filtered_changes.is_empty() {
                     list = list.child(
                         div()
                             .px_4()
                             .py_3()
                             .text_color(p.ink3)
-                            .child("No external or local file changes detected yet. Open a project to watch edits live."),
+                            .child(if self.state.live_changes.is_empty() {
+                                "No external or local file changes detected yet. Open a project to watch edits live."
+                            } else {
+                                "No file changes matching search filter."
+                            }),
                     );
                 } else {
-                    for (idx, ev) in self.state.live_changes.iter().rev().enumerate() {
+                    for (idx, ev) in filtered_changes.into_iter().enumerate() {
                         let fit = if ev.kind == "deleted" {
                             Fit::Warn
                         } else {
@@ -658,7 +677,10 @@ impl MistelApp {
                             LogLevelFilter::Warn => matches!(entry.level, Fit::Warn | Fit::Bad),
                             LogLevelFilter::Error => entry.level == Fit::Bad,
                         };
-                        tab_ok && lvl_ok
+                        let search_ok = search_q.is_empty()
+                            || entry.source.to_ascii_lowercase().contains(&search_q)
+                            || entry.message.to_ascii_lowercase().contains(&search_q);
+                        tab_ok && lvl_ok && search_ok
                     })
                     .collect();
 
@@ -704,6 +726,199 @@ impl MistelApp {
             }
         }
 
+        let running_label = self.state.console_running_label.clone();
+        let can_rerun = running_label.is_none()
+            && self.state.last_console_action.is_some()
+            && self.state.projects_ui.project.is_some();
+        let last_act = self.state.last_console_action;
+        let has_cancel = self.state.console_cancel.is_some();
+
+        let mut actions_row = div().flex().flex_wrap().items_center().gap_1p5();
+
+        if let Some(label) = running_label {
+            actions_row = actions_row
+                .child(btn_icon_spin(
+                    "drawer-running-ind",
+                    Icon::Refresh,
+                    true,
+                    label,
+                    BtnVariant::Ghost,
+                    true,
+                    p,
+                    dm,
+                    motion_mode,
+                    |_, _, _| {},
+                ))
+                .when(has_cancel, |d| {
+                    d.child(btn_icon(
+                        "drawer-cancel",
+                        Some(Icon::Stop),
+                        "Cancel",
+                        BtnVariant::Danger,
+                        None,
+                        false,
+                        p,
+                        dm,
+                        &mono,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(flag) = &this.state.console_cancel {
+                                flag.store(true, Ordering::Relaxed);
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                });
+        } else if can_rerun {
+            if let Some(act) = last_act {
+                actions_row = actions_row.child(btn_icon(
+                    "drawer-rerun",
+                    Some(Icon::Play),
+                    "Re-run",
+                    BtnVariant::Secondary,
+                    None,
+                    self.state.projects_ui.busy,
+                    p,
+                    dm,
+                    &mono,
+                    cx.listener(move |this, _, _, cx| {
+                        match act {
+                            LastConsoleAction::Survey => {
+                                this.run_project_action(ProjectDialogKind::SurveyIngest, cx)
+                            }
+                            LastConsoleAction::BuildPack => {
+                                this.run_project_action(ProjectDialogKind::BuildPack, cx)
+                            }
+                            LastConsoleAction::SmokeTest => {
+                                this.run_project_action(ProjectDialogKind::SmokeTest, cx)
+                            }
+                            LastConsoleAction::Diagnose => {
+                                screens::projects_lab::run_diagnose(this, cx)
+                            }
+                        }
+                        cx.notify();
+                    }),
+                ));
+            }
+        }
+
+        actions_row = actions_row
+            .child(div().w(px(150.0)).child(render_text_field(
+                "drawer-search-fld",
+                &self.state.drawer_search,
+                self.state.active_input == Some(InputId::DrawerSearch),
+                Some(&mono),
+                None,
+                p,
+                focus_input(cx, InputId::DrawerSearch),
+            )))
+            .child(copy_btn(
+                "drawer-copy",
+                "drawer-log",
+                self.state.copied_tag.as_deref(),
+                "Copy",
+                p,
+                dm,
+                motion_mode,
+                cx.listener(|this, _, _, cx| {
+                    let q = this.state.drawer_search.value.trim().to_ascii_lowercase();
+                    let text = this
+                        .state
+                        .activity_log
+                        .iter()
+                        .filter(|e| {
+                            q.is_empty()
+                                || e.source.to_ascii_lowercase().contains(&q)
+                                || e.message.to_ascii_lowercase().contains(&q)
+                        })
+                        .map(|e| format!("[{}] [{}] {}", e.at, e.source, e.message))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    this.trigger_copy_feedback("drawer-log", text, cx);
+                }),
+            ))
+            .child(btn_icon(
+                "drawer-export",
+                Some(Icon::Save),
+                "Export Log",
+                BtnVariant::Ghost,
+                None,
+                false,
+                p,
+                dm,
+                &mono,
+                cx.listener(|this, _, _, cx| {
+                    let q = this.state.drawer_search.value.trim().to_ascii_lowercase();
+                    let text = this
+                        .state
+                        .activity_log
+                        .iter()
+                        .filter(|e| {
+                            q.is_empty()
+                                || e.source.to_ascii_lowercase().contains(&q)
+                                || e.message.to_ascii_lowercase().contains(&q)
+                        })
+                        .map(|e| format!("[{}] [{}] {}", e.at, e.source, e.message))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    this.spawn_save_file(
+                        "Export Console Log",
+                        "mistel-console.log".to_string(),
+                        "Log files",
+                        &["log", "txt"],
+                        cx,
+                        move |app, picked, _cx| {
+                            let mut body = text.replace("\r\n", "\n");
+                            if !body.ends_with('\n') {
+                                body.push('\n');
+                            }
+                            match mistel_core::error::write_atomic(&picked, body.as_bytes()) {
+                                Ok(()) => app.state.set_toast(
+                                    Fit::Ok,
+                                    format!("Saved log to {}", picked.display()),
+                                ),
+                                Err(e) => {
+                                    app.state.set_toast(Fit::Bad, format!("Export failed: {e}"))
+                                }
+                            }
+                        },
+                    );
+                }),
+            ))
+            .child(btn_icon(
+                "drawer-clear",
+                Some(Icon::Trash),
+                "Clear",
+                BtnVariant::Ghost,
+                None,
+                false,
+                p,
+                dm,
+                &mono,
+                cx.listener(|this, _, _, cx| {
+                    if this.state.drawer_tab == DrawerTab::Changes {
+                        this.state.live_changes.clear();
+                    } else {
+                        this.state.activity_log.clear();
+                    }
+                    cx.notify();
+                }),
+            ))
+            .child(btn_icon(
+                "drawer-close",
+                Some(Icon::WinClose),
+                "Hide",
+                BtnVariant::Ghost,
+                Some("Ctrl J"),
+                false,
+                p,
+                dm,
+                &mono,
+                cx.listener(|this, _, _, cx| {
+                    this.state.toggle_drawer();
+                    cx.notify();
+                }),
+            ));
+
         let mut drawer = div()
             .id("bottom-diagnostic-drawer")
             .w_full()
@@ -723,6 +938,7 @@ impl MistelApp {
                     .border_color(p.rule)
                     .bg(p.wash)
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
@@ -734,65 +950,7 @@ impl MistelApp {
                             .child(tabs)
                             .child(filter_seg),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(copy_btn(
-                                "drawer-copy",
-                                "drawer-log",
-                                self.state.copied_tag.as_deref(),
-                                "Copy",
-                                p,
-                                dm,
-                                motion_mode,
-                                cx.listener(|this, _, _, cx| {
-                                    let text = this
-                                        .state
-                                        .activity_log
-                                        .iter()
-                                        .map(|e| format!("[{}] [{}] {}", e.at, e.source, e.message))
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    this.trigger_copy_feedback("drawer-log", text, cx);
-                                }),
-                            ))
-                            .child(btn_icon(
-                                "drawer-clear",
-                                Some(Icon::Trash),
-                                "Clear",
-                                BtnVariant::Ghost,
-                                None,
-                                false,
-                                p,
-                                dm,
-                                &mono,
-                                cx.listener(|this, _, _, cx| {
-                                    if this.state.drawer_tab == DrawerTab::Changes {
-                                        this.state.live_changes.clear();
-                                    } else {
-                                        this.state.activity_log.clear();
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(btn_icon(
-                                "drawer-close",
-                                Some(Icon::WinClose),
-                                "Hide",
-                                BtnVariant::Ghost,
-                                Some("Ctrl J"),
-                                false,
-                                p,
-                                dm,
-                                &mono,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.toggle_drawer();
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
+                    .child(actions_row),
             )
             .child(list);
 
@@ -2361,10 +2519,6 @@ impl MistelApp {
             .as_ref()
             .and_then(|pr| pr.dump.path.clone())
             .filter(|s| !s.trim().is_empty());
-        let proj_tid = proj_snap
-            .as_ref()
-            .map(|pr| pr.title_id.clone())
-            .unwrap_or_default();
         let proj_slug = proj_snap
             .as_ref()
             .map(|pr| pr.id.replace('/', "-"))
@@ -2762,282 +2916,9 @@ impl MistelApp {
                 dm,
                 &mono,
                 cx.listener(move |this, _, _, cx| {
-                    let cfg_dir = this.state.paths.config_dir.clone();
-                    let data_dir = this.state.paths.data_dir.clone();
-                    let wdir = this.state.projects_ui.work_dir.value.trim().to_string();
-                    let dump = this.state.projects_ui.dump_dir.value.trim().to_string();
-                    let linked = linked_dump.clone();
-                    let picked_inputs = this.state.projects_ui.new_proj_inputs.clone();
-                    let code_only = this.state.projects_ui.pack_code_only;
-                    let pack_dry_run = this.state.projects_ui.pack_dry_run;
-                    let smoke_dry_run = this.state.projects_ui.smoke_dry_run;
-                    let smoke_secs = this
-                        .state
-                        .projects_ui
-                        .smoke_args
-                        .value
-                        .trim()
-                        .parse::<u32>()
-                        .unwrap_or(20)
-                        .clamp(5, 300);
-                    let aspect = {
-                        let a = this.state.projects_ui.display_aspect.value.trim();
-                        if a.is_empty() {
-                            "16:9".to_string()
-                        } else {
-                            a.to_string()
-                        }
-                    };
-                    let sel_target_id = this.state.projects_ui.selected_target_id.clone();
-                    let chosen_adb = this.state.settings.adb_path.clone();
-                    let slug = proj_slug.clone();
-                    let tid = proj_tid.clone();
-
-                    // Auto-close modal immediately with smooth exit motion and open Console drawer.
                     this.state.close_dialog();
-                    this.state.closing_drawer = None;
-                    this.state.drawer_open = true;
-                    this.state.drawer_tab = DrawerTab::Output;
-                    this.state.projects_ui.busy = true;
-                    this.state
-                        .push_activity(Fit::Ok, "project", format!("Started {title}..."));
+                    this.run_project_action(kind, cx);
                     cx.notify();
-
-                    cx.spawn(async move |entity, cx| {
-                        enum ActionResult {
-                            Survey(mistel_core::recomp::RecompSurveyReport, Vec<String>),
-                            Pack {
-                                msg: String,
-                                cmds: Vec<String>,
-                                tail: Vec<String>,
-                            },
-                            Smoke {
-                                targets: Vec<mistel_core::lab::LabTarget>,
-                                report: mistel_core::lab::SmokeReport,
-                                msg: String,
-                            },
-                        }
-
-                        let out: Result<ActionResult, String> = cx
-                            .background_executor()
-                            .spawn(async move {
-                                match kind {
-                                    ProjectDialogKind::SurveyIngest => {
-                                        let env =
-                                            load_recomp_env(&cfg_dir).map_err(|e| e.to_string())?;
-                                        let doc = recomp_doctor(&env);
-                                        let mut notes = Vec::new();
-                                        for item in &doc.items {
-                                            notes.push(format!(
-                                                "[doctor] {}: {} ({})",
-                                                item.id,
-                                                if item.ok { "ok" } else { "missing" },
-                                                item.detail
-                                            ));
-                                        }
-                                        if !doc.ready_for_survey {
-                                            let missing: Vec<String> = doc
-                                                .items
-                                                .iter()
-                                                .filter(|i| !i.ok)
-                                                .map(|i| i.id.clone())
-                                                .collect();
-                                            return Err(format!(
-                                                "Survey prerequisites missing ({}). Configure them in Settings -> Engines & Toolchain.",
-                                                missing.join(", ")
-                                            ));
-                                        }
-                                        let src = [
-                                            (!wdir.is_empty()).then(|| PathBuf::from(&wdir)),
-                                            linked.map(PathBuf::from),
-                                            (!dump.is_empty()).then(|| PathBuf::from(&dump)),
-                                        ]
-                                        .into_iter()
-                                        .flatten()
-                                        .find(|p| p.exists())
-                                        .ok_or_else(|| {
-                                            "No dump or work directory linked yet. Link a dump folder or enter a workdir with exefs/main.".to_string()
-                                        })?;
-
-                                        let rep = recomp_survey(
-                                            &env,
-                                            &RecompSurveyOptions {
-                                                work_or_exefs_dir: src,
-                                                reference_exefs_dir: None,
-                                                dry_run: false,
-                                            },
-                                            &SystemRecompRunner,
-                                        )
-                                        .map_err(|e| e.to_string())?;
-                                        Ok(ActionResult::Survey(rep, notes))
-                                    }
-                                    ProjectDialogKind::BuildPack => {
-                                        let env =
-                                            load_recomp_env(&cfg_dir).map_err(|e| e.to_string())?;
-                                        let pack_in: Vec<PathBuf> = if !picked_inputs.is_empty() {
-                                            picked_inputs
-                                        } else {
-                                            let candidate = [
-                                                (!wdir.is_empty()).then(|| PathBuf::from(&wdir)),
-                                                linked.map(PathBuf::from),
-                                                (!dump.is_empty()).then(|| PathBuf::from(&dump)),
-                                            ]
-                                            .into_iter()
-                                            .flatten()
-                                            .find(|p| p.exists())
-                                            .ok_or_else(|| {
-                                                "No .nsp/.xci/.nup files or dump folder selected. Open Build and pick game inputs first.".to_string()
-                                            })?;
-                                            vec![candidate]
-                                        };
-                                        let work_out = data_dir.join("work").join(&slug);
-                                        std::fs::create_dir_all(&work_out)
-                                            .map_err(|e| e.to_string())?;
-                                        let rep = recomp_pack(
-                                            &env,
-                                            &RecompPackOptions {
-                                                inputs: pack_in,
-                                                nup_out: Some(work_out.join("pack.nup")),
-                                                update_version: None,
-                                                any_version: false,
-                                                code_only,
-                                                dry_run: pack_dry_run,
-                                            },
-                                            &SystemRecompRunner,
-                                        )
-                                        .map_err(|e| e.to_string())?;
-                                        if !rep.ok {
-                                            let detail = rep
-                                                .red_lines
-                                                .first()
-                                                .or_else(|| rep.log_tail.last())
-                                                .cloned()
-                                                .unwrap_or_else(|| {
-                                                    format!("exit code {}", rep.exit_code)
-                                                });
-                                            return Err(format!("Pack failed: {detail}"));
-                                        }
-                                        let msg = if rep.dry_run {
-                                            format!(
-                                                "Pack dry run planned {} command(s).",
-                                                rep.planned_commands.len()
-                                            )
-                                        } else {
-                                            format!(
-                                                "Pack ready: {}",
-                                                rep.pack_path.as_deref().unwrap_or("completed")
-                                            )
-                                        };
-                                        Ok(ActionResult::Pack {
-                                            msg,
-                                            cmds: rep.planned_commands,
-                                            tail: rep.log_tail,
-                                        })
-                                    }
-                                    ProjectDialogKind::SmokeTest => {
-                                        let managed_dir = adb_install::managed_dir(&data_dir);
-                                        let disc = studio::discover_lab_with_adb(
-                                            chosen_adb.as_deref(),
-                                            Some(&managed_dir),
-                                        );
-                                        let target = sel_target_id
-                                            .as_ref()
-                                            .and_then(|id| {
-                                                disc.targets.iter().find(|t| &t.id == id && t.usable)
-                                            })
-                                            .or_else(|| disc.targets.iter().find(|t| t.usable))
-                                            .cloned()
-                                            .ok_or_else(|| {
-                                                "No usable lab target connected (connect Android test app via ADB or check Devices).".to_string()
-                                            })?;
-                                        let out_dir = data_dir.join("smoke").join(&slug);
-                                        let rep = studio::run_lab_smoke_with_adb(
-                                            chosen_adb.as_deref(),
-                                            Some(&managed_dir),
-                                            &target.id,
-                                            &SmokeOptions {
-                                                title_id: tid,
-                                                aspects: vec![aspect],
-                                                seconds: smoke_secs,
-                                                out_dir: Some(out_dir),
-                                                dry_run: smoke_dry_run,
-                                            },
-                                        )
-                                        .map_err(|e| e.to_string())?;
-                                        let msg = format!(
-                                            "Smoke test {}: {} run(s)",
-                                            if rep.ok { "passed" } else { "finished" },
-                                            rep.runs.len()
-                                        );
-                                        Ok(ActionResult::Smoke {
-                                            targets: disc.targets,
-                                            report: rep,
-                                            msg,
-                                        })
-                                    }
-                                }
-                            })
-                            .await;
-
-                        let _ = entity.update(cx, |app, cx| {
-                            app.state.projects_ui.busy = false;
-                            match out {
-                                Ok(ActionResult::Survey(rep, notes)) => {
-                                    for line in notes {
-                                        app.state.push_activity(Fit::Ok, "survey", line);
-                                    }
-                                    let msg = format!(
-                                        "Survey done: {} ({} command(s), summary: {})",
-                                        rep.exefs_dir,
-                                        rep.planned_commands.len(),
-                                        rep.summary_json_path.as_deref().unwrap_or("ready")
-                                    );
-                                    app.state.projects_ui.survey_report = Some(rep);
-                                    app.state.push_activity(Fit::Ok, "survey", msg.clone());
-                                    app.state.set_toast(Fit::Ok, msg);
-                                    app.state.reload_project_tree_now();
-                                }
-                                Ok(ActionResult::Pack { msg, cmds, tail }) => {
-                                    for c in cmds {
-                                        app.state.push_activity(Fit::Ok, "pack", c);
-                                    }
-                                    for line in tail.into_iter().take(20) {
-                                        app.state.push_activity(Fit::Ok, "pack", line);
-                                    }
-                                    app.state.push_activity(Fit::Ok, "pack", msg.clone());
-                                    app.state.set_toast(Fit::Ok, msg);
-                                    app.state.reload_project_tree_now();
-                                }
-                                Ok(ActionResult::Smoke {
-                                    targets,
-                                    report,
-                                    msg,
-                                }) => {
-                                    for r in &report.runs {
-                                        app.state.push_activity(
-                                            if r.started { Fit::Ok } else { Fit::Warn },
-                                            "smoke",
-                                            format!(
-                                                "{}: {}s, fps_avg={:?}",
-                                                r.aspect, r.duration_secs, r.fps_avg
-                                            ),
-                                        );
-                                    }
-                                    app.state.projects_ui.lab_targets = targets;
-                                    app.state.projects_ui.smoke_report = Some(report);
-                                    app.state.projects_ui.workspace_tab = WorkspaceTab::Lab;
-                                    app.state.push_activity(Fit::Ok, "smoke", msg.clone());
-                                    app.state.set_toast(Fit::Ok, msg);
-                                }
-                                Err(e) => {
-                                    app.state.push_activity(Fit::Bad, "project", e.clone());
-                                    app.state.set_toast(Fit::Bad, e);
-                                }
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .detach();
                 }),
             ));
 
@@ -3057,6 +2938,303 @@ impl MistelApp {
                 cx.notify();
             }),
         )
+    }
+
+    pub fn run_project_action(&mut self, kind: ProjectDialogKind, cx: &mut Context<Self>) {
+        if self.state.projects_ui.busy {
+            return;
+        }
+        let Some(proj_snap) = self.state.projects_ui.project.clone() else {
+            self.state.set_toast(Fit::Warn, "Open a project first.");
+            return;
+        };
+
+        let cfg_dir = self.state.paths.config_dir.clone();
+        let data_dir = self.state.paths.data_dir.clone();
+        let wdir = self.state.projects_ui.work_dir.value.trim().to_string();
+        let dump = self.state.projects_ui.dump_dir.value.trim().to_string();
+        let linked = proj_snap.dump.path.clone().filter(|s| !s.trim().is_empty());
+        let picked_inputs = self.state.projects_ui.new_proj_inputs.clone();
+        let code_only = self.state.projects_ui.pack_code_only;
+        let pack_dry_run = self.state.projects_ui.pack_dry_run;
+        let smoke_dry_run = self.state.projects_ui.smoke_dry_run;
+        let smoke_secs = self
+            .state
+            .projects_ui
+            .smoke_args
+            .value
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(20)
+            .clamp(5, 300);
+        let aspect = {
+            let a = self.state.projects_ui.display_aspect.value.trim();
+            if a.is_empty() {
+                "16:9".to_string()
+            } else {
+                a.to_string()
+            }
+        };
+        let sel_target_id = self.state.projects_ui.selected_target_id.clone();
+        let chosen_adb = self.state.settings.adb_path.clone();
+        let slug = proj_snap.id.replace('/', "-");
+        let tid = proj_snap.title_id.clone();
+
+        let (label, source, last_action) = match kind {
+            ProjectDialogKind::SurveyIngest => {
+                ("Survey & Doctor", "survey", LastConsoleAction::Survey)
+            }
+            ProjectDialogKind::BuildPack => ("Build & Pack", "pack", LastConsoleAction::BuildPack),
+            ProjectDialogKind::SmokeTest => {
+                ("Device Smoke Run", "smoke", LastConsoleAction::SmokeTest)
+            }
+        };
+
+        let runner = self.begin_console_stream(label, source, Some(last_action));
+        self.state.projects_ui.busy = true;
+        self.state
+            .push_activity(Fit::Ok, "project", format!("Started {label}..."));
+        cx.notify();
+
+        cx.spawn(async move |entity, cx| {
+            enum ActionResult {
+                Survey(mistel_core::recomp::RecompSurveyReport, Vec<String>),
+                Pack {
+                    msg: String,
+                    pack_path: Option<PathBuf>,
+                    cmds: Vec<String>,
+                },
+                Smoke {
+                    targets: Vec<mistel_core::lab::LabTarget>,
+                    report: mistel_core::lab::SmokeReport,
+                    msg: String,
+                },
+            }
+
+            let out: Result<ActionResult, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    match kind {
+                        ProjectDialogKind::SurveyIngest => {
+                            let env = load_recomp_env(&cfg_dir).map_err(|e| e.to_string())?;
+                            let doc = recomp_doctor(&env);
+                            let mut notes = Vec::new();
+                            for item in &doc.items {
+                                notes.push(format!(
+                                    "[doctor] {}: {} ({})",
+                                    item.id,
+                                    if item.ok { "ok" } else { "missing" },
+                                    item.detail
+                                ));
+                            }
+                            if !doc.ready_for_survey {
+                                let missing: Vec<String> = doc
+                                    .items
+                                    .iter()
+                                    .filter(|i| !i.ok)
+                                    .map(|i| i.id.clone())
+                                    .collect();
+                                return Err(format!(
+                                    "Survey prerequisites missing ({}). Configure them in Settings -> Engines & Toolchain.",
+                                    missing.join(", ")
+                                ));
+                            }
+                            let src = [
+                                (!wdir.is_empty()).then(|| PathBuf::from(&wdir)),
+                                linked.map(PathBuf::from),
+                                (!dump.is_empty()).then(|| PathBuf::from(&dump)),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .find(|p| p.exists())
+                            .ok_or_else(|| {
+                                "No dump or work directory linked yet. Link a dump folder or enter a workdir with exefs/main.".to_string()
+                            })?;
+
+                            let rep = recomp_survey(
+                                &env,
+                                &RecompSurveyOptions {
+                                    work_or_exefs_dir: src,
+                                    reference_exefs_dir: None,
+                                    dry_run: false,
+                                },
+                                &runner,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            Ok(ActionResult::Survey(rep, notes))
+                        }
+                        ProjectDialogKind::BuildPack => {
+                            let env = load_recomp_env(&cfg_dir).map_err(|e| e.to_string())?;
+                            let pack_in: Vec<PathBuf> = if !picked_inputs.is_empty() {
+                                picked_inputs
+                            } else {
+                                let candidate = [
+                                    (!wdir.is_empty()).then(|| PathBuf::from(&wdir)),
+                                    linked.map(PathBuf::from),
+                                    (!dump.is_empty()).then(|| PathBuf::from(&dump)),
+                                ]
+                                .into_iter()
+                                .flatten()
+                                .find(|p| p.exists())
+                                .ok_or_else(|| {
+                                    "No .nsp/.xci/.nup files or dump folder selected. Open Build and pick game inputs first.".to_string()
+                                })?;
+                                vec![candidate]
+                            };
+                            let work_out = data_dir.join("work").join(&slug);
+                            std::fs::create_dir_all(&work_out).map_err(|e| e.to_string())?;
+                            let nup_dest = work_out.join("pack.nup");
+                            let rep = recomp_pack(
+                                &env,
+                                &RecompPackOptions {
+                                    inputs: pack_in,
+                                    nup_out: Some(nup_dest.clone()),
+                                    update_version: None,
+                                    any_version: false,
+                                    code_only,
+                                    dry_run: pack_dry_run,
+                                },
+                                &runner,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            if !rep.ok {
+                                let detail = rep
+                                    .red_lines
+                                    .first()
+                                    .or_else(|| rep.log_tail.last())
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("exit code {}", rep.exit_code));
+                                return Err(format!("Pack failed: {detail}"));
+                            }
+                            let produced = if !rep.dry_run {
+                                rep.pack_path.as_ref().map(PathBuf::from).or(Some(nup_dest))
+                            } else {
+                                None
+                            };
+                            let msg = if rep.dry_run {
+                                format!(
+                                    "Pack dry run planned {} command(s).",
+                                    rep.planned_commands.len()
+                                )
+                            } else {
+                                format!(
+                                    "Pack ready: {}",
+                                    rep.pack_path.as_deref().unwrap_or("completed")
+                                )
+                            };
+                            Ok(ActionResult::Pack {
+                                msg,
+                                pack_path: produced,
+                                cmds: rep.planned_commands,
+                            })
+                        }
+                        ProjectDialogKind::SmokeTest => {
+                            let managed_dir = adb_install::managed_dir(&data_dir);
+                            let disc = studio::discover_lab_with_adb(
+                                chosen_adb.as_deref(),
+                                Some(&managed_dir),
+                            );
+                            let target = sel_target_id
+                                .as_ref()
+                                .and_then(|id| disc.targets.iter().find(|t| &t.id == id && t.usable))
+                                .or_else(|| disc.targets.iter().find(|t| t.usable))
+                                .cloned()
+                                .ok_or_else(|| {
+                                    "No usable lab target connected (connect Android test app via ADB or check Devices).".to_string()
+                                })?;
+                            let out_dir = data_dir.join("smoke").join(&slug);
+                            let rep = studio::run_lab_smoke_with_adb(
+                                chosen_adb.as_deref(),
+                                Some(&managed_dir),
+                                &target.id,
+                                &SmokeOptions {
+                                    title_id: tid,
+                                    aspects: vec![aspect],
+                                    seconds: smoke_secs,
+                                    out_dir: Some(out_dir),
+                                    dry_run: smoke_dry_run,
+                                },
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let msg = format!(
+                                "Smoke test {}: {} run(s)",
+                                if rep.ok { "passed" } else { "finished" },
+                                rep.runs.len()
+                            );
+                            Ok(ActionResult::Smoke {
+                                targets: disc.targets,
+                                report: rep,
+                                msg,
+                            })
+                        }
+                    }
+                })
+                .await;
+
+            let _ = entity.update(cx, |app, cx| {
+                app.state.projects_ui.busy = false;
+                app.end_console_stream();
+                match out {
+                    Ok(ActionResult::Survey(rep, notes)) => {
+                        for line in notes {
+                            app.state.push_activity(Fit::Ok, "survey", line);
+                        }
+                        let msg = format!(
+                            "Survey done: {} ({} command(s), summary: {})",
+                            rep.exefs_dir,
+                            rep.planned_commands.len(),
+                            rep.summary_json_path.as_deref().unwrap_or("ready")
+                        );
+                        app.state.projects_ui.survey_report = Some(rep);
+                        app.state.push_activity(Fit::Ok, "survey", msg.clone());
+                        app.state.set_toast(Fit::Ok, msg);
+                        app.state.reload_project_tree_now();
+                    }
+                    Ok(ActionResult::Pack {
+                        msg,
+                        pack_path,
+                        cmds,
+                    }) => {
+                        for c in cmds {
+                            app.state.push_activity(Fit::Ok, "pack", c);
+                        }
+                        if let Some(p) = pack_path {
+                            app.state.projects_ui.last_built_artifact = Some(p);
+                        }
+                        app.state.push_activity(Fit::Ok, "pack", msg.clone());
+                        app.state.set_toast(Fit::Ok, msg);
+                        app.state.reload_project_tree_now();
+                    }
+                    Ok(ActionResult::Smoke {
+                        targets,
+                        report,
+                        msg,
+                    }) => {
+                        for r in &report.runs {
+                            app.state.push_activity(
+                                if r.started { Fit::Ok } else { Fit::Warn },
+                                "smoke",
+                                format!(
+                                    "{}: {}s, fps_avg={:?}",
+                                    r.aspect, r.duration_secs, r.fps_avg
+                                ),
+                            );
+                        }
+                        app.state.projects_ui.lab_targets = targets;
+                        app.state.projects_ui.smoke_report = Some(report);
+                        app.state.projects_ui.workspace_tab = WorkspaceTab::Lab;
+                        app.state.push_activity(Fit::Ok, "smoke", msg.clone());
+                        app.state.set_toast(Fit::Ok, msg);
+                    }
+                    Err(e) => {
+                        app.state.push_activity(Fit::Bad, "project", e.clone());
+                        app.state.set_toast(Fit::Bad, e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn render_command_palette(

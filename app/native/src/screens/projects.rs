@@ -9,17 +9,15 @@ use mistel_core::profile_edit::{
     compile_runtime_profile, load_and_check_patches, load_runtime_profile, save_runtime_profile,
 };
 use mistel_core::project::{ensure_output_outside_project, validate_project_tree};
-use mistel_core::recomp::{
-    load_recomp_env, recomp_diagnose, recomp_next, RecompDiagnoseOptions, SystemRecompRunner,
-};
+use mistel_core::recomp::{load_recomp_env, recomp_next};
 use mistel_runtime::engines::EngineSupport;
 use mistel_runtime::studio;
 
 use crate::app::MistelApp;
 use crate::components::{
     btn_icon, btn_icon_spin, copy_btn, engine_icon, inspector_shell, kv_row, list_row, page_head,
-    resize_handle_v, row_line_icon, rule_box, section_head_icon, segment, state_badge, table_head,
-    tag_chip, BtnVariant, Fit,
+    resize_handle_v, row_line_icon, rule_box, section_head_icon, segment, state_badge, tag_chip,
+    BtnVariant, Fit,
 };
 use crate::icons::{icon, Icon};
 use crate::motion;
@@ -585,11 +583,11 @@ fn render_file_explorer(
 
         if !is_dir {
             row = row.on_click(cx.listener(move |this, _, _, cx| {
-                let full = Path::new(&pdir).join(&rel);
-                let text = std::fs::read_to_string(&full)
-                    .unwrap_or_else(|e| format!("Could not read {}: {e}", full.display()));
-                this.state.projects_ui.open_file = Some(rel.clone());
-                this.state.projects_ui.file_preview = text;
+                crate::screens::projects_code::load_project_file_into_editor(
+                    this,
+                    Path::new(&pdir),
+                    &rel,
+                );
                 this.state.projects_ui.workspace_tab = WorkspaceTab::FilePreview;
                 cx.notify();
             }));
@@ -676,12 +674,22 @@ fn render_center_pane(
     );
 
     let tab_body = match tab {
-        WorkspaceTab::FilePreview => render_tab_file(app, proj, p, dm, mono, cx),
+        WorkspaceTab::FilePreview => {
+            crate::screens::projects_code::render_tab_file(app, proj, p, dm, mono, cx)
+        }
         WorkspaceTab::Profile => render_tab_profile(app, proj, p, dm, mono, motion_mode, cx),
-        WorkspaceTab::Patches => render_tab_patches(app, proj, p, dm, mono, cx),
-        WorkspaceTab::Display => render_tab_display(app, proj, p, dm, mono, cx),
-        WorkspaceTab::Content => render_tab_content(app, proj, p, dm, mono, cx),
-        WorkspaceTab::Lab => render_tab_lab(app, proj, p, dm, mono, cx),
+        WorkspaceTab::Patches => {
+            crate::screens::projects_code::render_tab_patches(app, proj, p, dm, mono, cx)
+        }
+        WorkspaceTab::Display => {
+            crate::screens::projects_media::render_tab_display(app, proj, p, dm, mono, cx)
+        }
+        WorkspaceTab::Content => {
+            crate::screens::projects_media::render_tab_content(app, proj, p, dm, mono, cx)
+        }
+        WorkspaceTab::Lab => {
+            crate::screens::projects_lab::render_tab_lab(app, proj, p, dm, mono, cx)
+        }
         WorkspaceTab::Release => render_tab_release(app, proj, p, dm, mono, motion_mode, cx),
     };
 
@@ -716,110 +724,6 @@ fn render_center_pane(
                 .child(tab_bar),
         )
         .child(revealed)
-}
-
-fn render_tab_file(
-    app: &MistelApp,
-    proj: &studio::StudioProjectInfo,
-    p: &Palette,
-    dm: &DensityMetrics,
-    mono: &SharedString,
-    cx: &Context<MistelApp>,
-) -> Div {
-    let rel = app
-        .state
-        .projects_ui
-        .open_file
-        .clone()
-        .unwrap_or_else(|| "mistel.toml".to_string());
-    let is_mncf = rel.to_ascii_lowercase().ends_with(".mncf");
-    let full = PathBuf::from(&proj.project_dir).join(&rel);
-    let preview = if app.state.projects_ui.file_preview.is_empty() {
-        std::fs::read_to_string(&full)
-            .unwrap_or_else(|_| "Select a file on the left to inspect.".to_string())
-    } else {
-        app.state.projects_ui.file_preview.clone()
-    };
-
-    let open_rel_editor = full.clone();
-    let reload_full = full;
-
-    div()
-        .size_full()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .px_4()
-                .py_2()
-                .border_b_1()
-                .border_color(p.rule)
-                .bg(p.wash)
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .font_family(mono.clone())
-                        .text_xs()
-                        .text_color(p.ink)
-                        .child(rel),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .when(is_mncf, |d| {
-                            d.child(btn_icon(
-                                "proj-open-in-editor",
-                                Some(Icon::Editor),
-                                "Open in Cheat Editor",
-                                BtnVariant::Primary,
-                                None,
-                                false,
-                                p,
-                                dm,
-                                mono,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.state.open_file_in_editor(open_rel_editor.clone());
-                                    cx.notify();
-                                }),
-                            ))
-                        })
-                        .child(btn_icon(
-                            "proj-reload-file",
-                            Some(Icon::Refresh),
-                            "Reload",
-                            BtnVariant::Secondary,
-                            None,
-                            false,
-                            p,
-                            dm,
-                            mono,
-                            cx.listener(move |this, _, _, cx| {
-                                if let Ok(txt) = std::fs::read_to_string(&reload_full) {
-                                    this.state.projects_ui.file_preview = txt;
-                                }
-                                cx.notify();
-                            }),
-                        )),
-                ),
-        )
-        .child(
-            div()
-                .id("proj-file-preview-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p_4()
-                .font_family(mono.clone())
-                .text_xs()
-                .line_height(px(18.0))
-                .text_color(p.ink)
-                .child(preview),
-        )
 }
 
 fn render_tab_profile(
@@ -1009,419 +913,6 @@ fn render_tab_profile(
     div().size_full().min_h_0().flex().flex_col().child(body)
 }
 
-fn render_tab_patches(
-    app: &MistelApp,
-    proj: &studio::StudioProjectInfo,
-    p: &Palette,
-    dm: &DensityMetrics,
-    mono: &SharedString,
-    cx: &Context<MistelApp>,
-) -> Div {
-    let pdir = PathBuf::from(&proj.project_dir);
-    let dump_opt = proj.dump.path.as_ref().map(PathBuf::from);
-    let check = app.state.projects_ui.patches_check.as_ref();
-
-    let mut body = div()
-        .id("proj-patches-scroll")
-        .size_full()
-        .min_h_0()
-        .overflow_y_scroll()
-        .p_5()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .child(div().flex().gap_2().child(btn_icon(
-            "proj-check-patches",
-            Some(Icon::Check),
-            "Check patches.toml",
-            BtnVariant::Primary,
-            None,
-            false,
-            p,
-            dm,
-            mono,
-            cx.listener(move |this, _, _, cx| {
-                match load_and_check_patches(&pdir, dump_opt.as_deref()) {
-                    Ok(rep) => {
-                        this.state.push_activity(
-                            if rep.valid { Fit::Ok } else { Fit::Warn },
-                            "patches",
-                            format!("{} patch rule(s) checked", rep.items.len()),
-                        );
-                        this.state.projects_ui.patches_check = Some(rep);
-                    }
-                    Err(e) => {
-                        this.state.set_toast(Fit::Bad, e.to_string());
-                    }
-                }
-                cx.notify();
-            }),
-        )));
-
-    if let Some(rep) = check {
-        let mut table = div().flex().flex_col().child(table_head(
-            &[("Rule / Op", None, false), ("Status", Some(160.0), false)],
-            p,
-        ));
-        for (i, r) in rep.items.iter().enumerate() {
-            let label = r.id.clone().unwrap_or_else(|| r.op_name.clone());
-            let ok = matches!(r.status.as_str(), "matched" | "ok" | "valid");
-            table = table.child(
-                list_row(("patch-rule-row", i), false, p, dm, |_, _, _| {})
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(p.ink)
-                            .child(label),
-                    )
-                    .child(div().w(px(160.0)).child(state_badge(
-                        if ok { Fit::Ok } else { Fit::Warn },
-                        r.status.clone(),
-                        p,
-                    ))),
-            );
-        }
-        body = body.child(table);
-    }
-
-    div().size_full().min_h_0().flex().flex_col().child(body)
-}
-
-fn render_tab_display(
-    app: &MistelApp,
-    proj: &studio::StudioProjectInfo,
-    p: &Palette,
-    dm: &DensityMetrics,
-    mono: &SharedString,
-    cx: &Context<MistelApp>,
-) -> Div {
-    let screen_toml = proj
-        .display_config_path
-        .clone()
-        .unwrap_or_else(|| format!("{}/display/screen.toml", proj.project_dir));
-
-    let mut body = div()
-        .id("proj-display-scroll")
-        .size_full()
-        .min_h_0()
-        .overflow_y_scroll()
-        .p_5()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().w(px(180.0)).child(render_text_field(
-                    "proj-aspect-fld",
-                    &app.state.projects_ui.display_aspect,
-                    app.state.active_input == Some(InputId::ProjectsDisplayAspect),
-                    Some(mono),
-                    None,
-                    p,
-                    focus_input(cx, InputId::ProjectsDisplayAspect),
-                )))
-                .child(btn_icon(
-                    "proj-plan-disp",
-                    Some(Icon::Eye),
-                    "Plan Native Screen Fill",
-                    BtnVariant::Primary,
-                    None,
-                    false,
-                    p,
-                    dm,
-                    mono,
-                    cx.listener(move |this, _, _, cx| {
-                        let aspect = this
-                            .state
-                            .projects_ui
-                            .display_aspect
-                            .value
-                            .trim()
-                            .to_string();
-                        let path = PathBuf::from(&screen_toml);
-                        match studio::plan_display(&path, &aspect, None, None, None, None) {
-                            Ok(rep) => {
-                                this.state.projects_ui.display_plan = Some(rep);
-                            }
-                            Err(e) => {
-                                this.state.set_toast(Fit::Bad, e.to_string());
-                            }
-                        }
-                        cx.notify();
-                    }),
-                )),
-        );
-
-    if let Some(plan) = &app.state.projects_ui.display_plan {
-        body = body.child(
-            rule_box(p)
-                .px_4()
-                .py_2()
-                .child(kv_row("Target", plan.target_spec.clone(), mono, p))
-                .child(kv_row("Grade", plan.grade.clone(), mono, p))
-                .child(kv_row(
-                    "Resolution",
-                    format!("{}x{}", plan.resolution.width, plan.resolution.height),
-                    mono,
-                    p,
-                ))
-                .child(kv_row("Camera", plan.camera.fov_mode.clone(), mono, p))
-                .child(kv_row("Movie", plan.camera.movie.fit_kind.clone(), mono, p)),
-        );
-    }
-
-    div().size_full().min_h_0().flex().flex_col().child(body)
-}
-
-fn render_tab_content(
-    app: &MistelApp,
-    proj: &studio::StudioProjectInfo,
-    p: &Palette,
-    dm: &DensityMetrics,
-    mono: &SharedString,
-    cx: &Context<MistelApp>,
-) -> Div {
-    let pdir = proj.project_dir.clone();
-    let mut body = div()
-        .id("proj-content-scroll")
-        .size_full()
-        .min_h_0()
-        .overflow_y_scroll()
-        .p_5()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().flex_1().child(render_text_field(
-                    "proj-recipe-fld",
-                    &app.state.projects_ui.recipe_path,
-                    app.state.active_input == Some(InputId::ProjectsRecipePath),
-                    Some(mono),
-                    None,
-                    p,
-                    focus_input(cx, InputId::ProjectsRecipePath),
-                )))
-                .child(btn_icon(
-                    "proj-recipe-pick",
-                    Some(Icon::Folder),
-                    "Browse",
-                    BtnVariant::Secondary,
-                    None,
-                    false,
-                    p,
-                    dm,
-                    mono,
-                    cx.listener(|this, _, _, cx| {
-                        this.spawn_pick_file(
-                            "Choose content recipe",
-                            "Recipe / Target",
-                            &["toml", "json", "mncp", "nsp"],
-                            cx,
-                            |app, file, _cx| {
-                                app.state
-                                    .projects_ui
-                                    .recipe_path
-                                    .set_value(file.display().to_string());
-                            },
-                        );
-                    }),
-                ))
-                .child(btn_icon(
-                    "proj-recipe-list",
-                    Some(Icon::File),
-                    "Inspect Content",
-                    BtnVariant::Primary,
-                    None,
-                    false,
-                    p,
-                    dm,
-                    mono,
-                    cx.listener(move |this, _, _, cx| {
-                        let target = PathBuf::from(this.state.projects_ui.recipe_path.value.trim());
-                        let p = if target.as_os_str().is_empty() {
-                            PathBuf::from(&pdir)
-                        } else {
-                            target
-                        };
-                        match studio::list_content(&p, None) {
-                            Ok(rep) => {
-                                this.state.projects_ui.content_list = Some(rep);
-                            }
-                            Err(e) => this.state.set_toast(Fit::Bad, e.to_string()),
-                        }
-                        cx.notify();
-                    }),
-                )),
-        );
-
-    if let Some(list) = &app.state.projects_ui.content_list {
-        body = body.child(
-            rule_box(p)
-                .px_4()
-                .py_2()
-                .child(kv_row("Format", list.format.clone(), mono, p))
-                .child(kv_row("Entries", list.entry_count.to_string(), mono, p)),
-        );
-    }
-
-    div().size_full().min_h_0().flex().flex_col().child(body)
-}
-
-fn render_tab_lab(
-    app: &MistelApp,
-    proj: &studio::StudioProjectInfo,
-    p: &Palette,
-    dm: &DensityMetrics,
-    mono: &SharedString,
-    cx: &Context<MistelApp>,
-) -> Div {
-    let pdir = PathBuf::from(&proj.project_dir);
-    let targets = app.state.projects_ui.lab_targets.clone();
-    let sel_id = app.state.projects_ui.selected_target_id.clone();
-
-    let mut body = div()
-        .id("proj-lab-scroll")
-        .size_full()
-        .min_h_0()
-        .overflow_y_scroll()
-        .p_5()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(btn_icon(
-                    "proj-lab-discover",
-                    Some(Icon::Devices),
-                    "Discover Lab Targets",
-                    BtnVariant::Primary,
-                    None,
-                    false,
-                    p,
-                    dm,
-                    mono,
-                    cx.listener(|this, _, _, cx| {
-                        let adb = this.state.adb_path.as_deref().map(Path::new);
-                        let list = studio::discover_lab_with_adb(adb, None).targets;
-                        if this.state.projects_ui.selected_target_id.is_none() {
-                            this.state.projects_ui.selected_target_id =
-                                list.first().map(|t| t.id.clone());
-                        }
-                        this.state.push_activity(
-                            Fit::Ok,
-                            "lab",
-                            format!("Discovered {} lab target(s).", list.len()),
-                        );
-                        this.state.projects_ui.lab_targets = list;
-                        cx.notify();
-                    }),
-                ))
-                .child(btn_icon(
-                    "proj-lab-diagnose",
-                    Some(Icon::Terminal),
-                    "Diagnose Engine / Workdir",
-                    BtnVariant::Secondary,
-                    None,
-                    false,
-                    p,
-                    dm,
-                    mono,
-                    cx.listener(move |this, _, _, cx| {
-                        let cfg_dir = this.state.paths.config_dir.clone();
-                        let work = if this.state.projects_ui.work_dir.value.trim().is_empty() {
-                            pdir.clone()
-                        } else {
-                            PathBuf::from(this.state.projects_ui.work_dir.value.trim())
-                        };
-                        if let Ok(env) = load_recomp_env(&cfg_dir) {
-                            match recomp_diagnose(
-                                &env,
-                                &RecompDiagnoseOptions {
-                                    log_path: work.join("run.log"),
-                                    logcat_path: None,
-                                    exit_info_path: None,
-                                    tail_lines: 40,
-                                },
-                                &SystemRecompRunner,
-                            ) {
-                                Ok(rep) => {
-                                    this.state.push_activity(
-                                        if rep.ok { Fit::Ok } else { Fit::Warn },
-                                        "diagnose",
-                                        format!(
-                                            "{} ({} recommendation(s))",
-                                            rep.verdict_label,
-                                            rep.recommended_actions.len()
-                                        ),
-                                    );
-                                    this.state.projects_ui.diagnose_report = Some(rep);
-                                    this.state.drawer_open = true;
-                                }
-                                Err(e) => this.state.set_toast(Fit::Bad, e.to_string()),
-                            }
-                        }
-                        cx.notify();
-                    }),
-                )),
-        );
-
-    let mut list = div().flex().flex_col().child(table_head(
-        &[
-            ("Target", None, false),
-            ("Kind", Some(130.0), false),
-            ("State", Some(120.0), false),
-        ],
-        p,
-    ));
-
-    for (i, t) in targets.into_iter().enumerate() {
-        let is_sel = sel_id.as_ref() == Some(&t.id);
-        let tid = t.id.clone();
-        list = list.child(
-            list_row(
-                ("lab-tgt-row", i),
-                is_sel,
-                p,
-                dm,
-                cx.listener(move |this, _, _, cx| {
-                    this.state.projects_ui.selected_target_id = Some(tid.clone());
-                    cx.notify();
-                }),
-            )
-            .child(div().flex_1().text_xs().text_color(p.ink).child(t.label))
-            .child(
-                div()
-                    .w(px(130.0))
-                    .font_family(mono.clone())
-                    .text_xs()
-                    .text_color(p.ink2)
-                    .child(t.target),
-            )
-            .child(div().w(px(120.0)).child(state_badge(
-                if t.usable { Fit::Ok } else { Fit::Warn },
-                if t.usable { "Ready" } else { "Check" },
-                p,
-            ))),
-        );
-    }
-
-    body = body.child(list);
-
-    div().size_full().min_h_0().flex().flex_col().child(body)
-}
-
 fn default_export_path_for(proj: &studio::StudioProjectInfo, target: &str) -> PathBuf {
     let pdir = Path::new(&proj.project_dir);
     let parent = pdir.parent().unwrap_or(pdir);
@@ -1512,6 +1003,15 @@ pub fn sync_after_project_loaded(app: &mut MistelApp) {
     app.state.projects_ui.export_verify = None;
     app.state.projects_ui.export_busy = false;
     app.state.projects_ui.export_out_path.set_value("");
+    let default_rel = if pdir.join("mistel.toml").is_file() {
+        "mistel.toml"
+    } else {
+        "kit.toml"
+    };
+    crate::screens::projects_code::load_project_file_into_editor(app, &pdir, default_rel);
+    if proj.has_display_config {
+        crate::screens::projects_media::run_display_plan(app, &proj);
+    }
     refresh_export_preflight(app);
 }
 
@@ -1623,6 +1123,10 @@ fn spawn_export_action(
                             rep.archive_bytes
                         )
                     };
+                    if !rep.dry_run && rep.written {
+                        app.state.projects_ui.last_built_artifact =
+                            Some(PathBuf::from(&rep.output_path));
+                    }
                     app.state.projects_ui.export_verify =
                         ver_opt.or_else(|| Some(rep.verify_report.clone()));
                     app.state.projects_ui.export_preview = Some(rep);

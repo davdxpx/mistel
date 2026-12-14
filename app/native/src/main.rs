@@ -9,6 +9,7 @@ mod screens;
 mod setup;
 mod shell;
 mod state;
+mod streaming;
 mod text_input;
 mod theme;
 
