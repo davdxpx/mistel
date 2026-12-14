@@ -3,7 +3,7 @@
 
 use gpui::{
     div, prelude::*, px, AnimationExt as _, AnyElement, App, ClickEvent, Div, ElementId, Hsla,
-    SharedString, Stateful, Window,
+    MouseButton, MouseDownEvent, SharedString, Stateful, Window,
 };
 use mistel_runtime::settings::MotionMode;
 
@@ -536,4 +536,352 @@ pub fn toast_banner(
                 .on_click(on_dismiss),
         );
     motion::toast_enter(el, ("toast-anim", gen as usize), motion_mode)
+}
+
+/// Official engine emblem icon for built-in/planned engines.
+pub fn engine_icon(engine_id: &str) -> Icon {
+    match engine_id {
+        "peanuts" | "peanuts-native" => Icon::EnginePeanuts,
+        _ => Icon::Engine,
+    }
+}
+
+/// Animated toggle switch whose thumb slides horizontally via `motion::spring_snappy`.
+pub fn toggle_switch(
+    id: &'static str,
+    checked: bool,
+    p: &Palette,
+    motion_mode: MotionMode,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let track_bg = if checked { p.ink } else { p.wash };
+    let track_border = if checked { p.ink } else { p.rule2 };
+    let thumb_bg = if checked { p.pri_text } else { p.ink3 };
+    let target_x = if checked { 16.0 } else { 0.0 };
+
+    div()
+        .id(id)
+        .w(px(36.0))
+        .h(px(20.0))
+        .p(px(2.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(track_border)
+        .bg(track_bg)
+        .flex()
+        .flex_none()
+        .items_center()
+        .cursor_pointer()
+        .on_click(on_toggle)
+        .child(
+            div().relative().size_full().child(
+                div()
+                    .id((id, 1usize))
+                    .size(px(14.0))
+                    .rounded(px(3.0))
+                    .bg(thumb_bg)
+                    .with_spring(
+                        (id, 2usize),
+                        motion::spring_snappy(target_x, motion_mode),
+                        |el, x| el.ml(px(x)),
+                    ),
+            ),
+        )
+}
+
+/// Editorial modal dialog with animated backdrop fade and card entrance.
+#[allow(clippy::too_many_arguments)]
+pub fn modal_dialog(
+    id: &'static str,
+    gen: u64,
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    width_px: f32,
+    body: AnyElement,
+    footer: Option<AnyElement>,
+    p: &Palette,
+    motion_mode: MotionMode,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let close_cb = std::rc::Rc::new(on_close);
+    let close_top = close_cb.clone();
+    let close_bg = close_cb;
+    let card = div()
+        .id((id, (gen as usize).wrapping_add(10)))
+        .w(px(width_px))
+        .max_w_full()
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(p.rule2)
+        .bg(p.paper)
+        .on_click(|_, _, _| {})
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px_5()
+                .py_3p5()
+                .border_b_1()
+                .border_color(p.rule)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.ink)
+                                .child(title.into()),
+                        )
+                        .when_some(subtitle, |d, sub| {
+                            d.child(div().text_xs().text_color(p.ink3).child(sub))
+                        }),
+                )
+                .child(
+                    div()
+                        .id((id, (gen as usize).wrapping_add(11)))
+                        .size(px(26.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.wash))
+                        .on_click(move |ev, window, cx| close_top(ev, window, cx))
+                        .child(icon(Icon::WinClose, 12.0, p.ink2)),
+                ),
+        )
+        .child(div().px_5().py_4().flex().flex_col().gap_3().child(body))
+        .when_some(footer, |d, f| {
+            d.child(
+                div()
+                    .px_5()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(p.rule)
+                    .bg(p.wash)
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(f),
+            )
+        });
+
+    let animated_card =
+        motion::dialog_card(card, (id, (gen as usize).wrapping_add(12)), motion_mode);
+    let backdrop = div()
+        .id((id, gen as usize))
+        .absolute()
+        .inset_0()
+        .bg(gpui::hsla(0.0, 0.0, 0.05, 0.42))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .on_click(move |ev, window, cx| close_bg(ev, window, cx))
+        .child(animated_card);
+
+    motion::dialog_backdrop(backdrop, (id, (gen as usize).wrapping_add(13)), motion_mode)
+}
+
+/// Upward-animating StatusBar popover anchored cleanly above the bottom status bar.
+#[allow(clippy::too_many_arguments)]
+pub fn status_popover(
+    id: &'static str,
+    gen: u64,
+    title: impl Into<SharedString>,
+    left_px: Option<f32>,
+    right_px: Option<f32>,
+    width_px: f32,
+    body: AnyElement,
+    p: &Palette,
+    motion_mode: MotionMode,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let close_cb = std::rc::Rc::new(on_close);
+    let close_x = close_cb.clone();
+    let card = div()
+        .id((id, (gen as usize).wrapping_add(1)))
+        .w(px(width_px))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(p.rule2)
+        .bg(p.paper)
+        .on_click(|_, _, _| {})
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px_3p5()
+                .py_2()
+                .border_b_1()
+                .border_color(p.rule)
+                .bg(p.wash)
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.ink)
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .id((id, (gen as usize).wrapping_add(2)))
+                        .px_1()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(p.ink3)
+                        .hover(|s| s.text_color(p.ink))
+                        .on_click(move |ev, w, cx| close_x(ev, w, cx))
+                        .child(icon(Icon::WinClose, 11.0, p.ink3)),
+                ),
+        )
+        .child(div().p_3().flex().flex_col().gap_2().child(body));
+
+    let animated = motion::popover_up(card, (id, (gen as usize).wrapping_add(3)), motion_mode);
+    let mut wrap = div().absolute().bottom(px(30.0));
+    if let Some(l) = left_px {
+        wrap = wrap.left(px(l));
+    }
+    if let Some(r) = right_px {
+        wrap = wrap.right(px(r));
+    }
+
+    div()
+        .id((id, (gen as usize).wrapping_add(4)))
+        .absolute()
+        .inset_0()
+        .on_click(move |ev, w, cx| close_cb(ev, w, cx))
+        .child(wrap.child(animated))
+        .into_any_element()
+}
+
+/// Interactive vertical split-pane resize handle (5px hit area, 1px hairline indicator).
+pub fn resize_handle_v(
+    id: &'static str,
+    active: bool,
+    p: &Palette,
+    on_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let line_col = if active { p.leaf_accent } else { p.rule };
+    let hover_col = p.leaf_accent;
+    div()
+        .id(id)
+        .group(id)
+        .w(px(5.0))
+        .h_full()
+        .flex_none()
+        .flex()
+        .justify_center()
+        .cursor_col_resize()
+        .on_mouse_down(MouseButton::Left, on_mouse_down)
+        .child(
+            div()
+                .w(px(if active { 2.0 } else { 1.0 }))
+                .h_full()
+                .bg(line_col)
+                .group_hover(id, move |s| s.w(px(2.0)).bg(hover_col)),
+        )
+}
+
+/// Interactive horizontal split-pane resize handle (5px hit area, 1px hairline indicator).
+pub fn resize_handle_h(
+    id: &'static str,
+    active: bool,
+    p: &Palette,
+    on_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let line_col = if active { p.leaf_accent } else { p.rule };
+    let hover_col = p.leaf_accent;
+    div()
+        .id(id)
+        .group(id)
+        .w_full()
+        .h(px(5.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .cursor_row_resize()
+        .on_mouse_down(MouseButton::Left, on_mouse_down)
+        .child(
+            div()
+                .h(px(if active { 2.0 } else { 1.0 }))
+                .w_full()
+                .bg(line_col)
+                .group_hover(id, move |s| s.h(px(2.0)).bg(hover_col)),
+        )
+}
+
+/// Collapsible section with motion-animated reveal when expanded.
+#[allow(clippy::too_many_arguments, dead_code)]
+pub fn collapsible_section(
+    id: &'static str,
+    ic: Option<Icon>,
+    title: impl Into<SharedString>,
+    expanded: bool,
+    right_slot: Option<AnyElement>,
+    body: AnyElement,
+    p: &Palette,
+    motion_mode: MotionMode,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let mut out = div().w_full().flex().flex_col();
+    out = out.child(
+        div()
+            .id((id, 1usize))
+            .w_full()
+            .py_2()
+            .border_b_1()
+            .border_color(p.rule)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .cursor_pointer()
+            .hover(|s| s.bg(p.wash))
+            .on_click(on_toggle)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon(
+                        if expanded {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ArrowRight
+                        },
+                        12.0,
+                        p.ink3,
+                    ))
+                    .when_some(ic, |d, i| d.child(icon(i, 13.0, p.ink2)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.ink2)
+                            .child(title.into().to_ascii_uppercase()),
+                    ),
+            )
+            .when_some(right_slot, |d, r| d.child(r)),
+    );
+    if expanded {
+        out = out.child(motion::expand_panel(
+            div().id((id, 2usize)).w_full().pt_2().child(body),
+            (id, 3usize),
+            motion_mode,
+        ));
+    }
+    out
 }

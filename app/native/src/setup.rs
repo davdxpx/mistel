@@ -7,8 +7,8 @@ use mistel_runtime::settings::{AppMode, ThemeMode};
 
 use crate::app::MistelApp;
 use crate::components::{
-    btn_icon, fit_strip, icon_segment, row_line_icon, rule_box, section_head_icon, state_badge,
-    BtnVariant, Fit,
+    btn_icon, engine_icon, fit_strip, icon_segment, row_line_icon, rule_box, section_head_icon,
+    state_badge, BtnVariant, Fit,
 };
 use crate::icons::{icon, mistel_mark, Icon};
 use crate::motion;
@@ -576,13 +576,15 @@ impl MistelApp {
         let mut list = rule_box(p);
         for (idx, eng) in self.state.engines.clone().into_iter().enumerate() {
             let selected = eng.id == active_id;
+            let preview = eng.support == EngineSupport::Preview;
             let eng_id_select = eng.id.clone();
             let eng_id_link = eng.id.clone();
             let eng_name = eng.name.clone();
-            let badge = if eng.connected {
+            let eng_ic = engine_icon(&eng.id);
+            let badge = if preview {
+                state_badge(Fit::Off, "Coming soon", p)
+            } else if eng.connected {
                 state_badge(Fit::Ok, "Connected", p)
-            } else if eng.support == EngineSupport::Preview {
-                state_badge(Fit::Off, "Preview", p)
             } else {
                 state_badge(Fit::Warn, "Not linked", p)
             };
@@ -602,55 +604,54 @@ impl MistelApp {
                 .items_center()
                 .gap_2()
                 .child(badge)
-                .child(btn_icon(
-                    ("eng-select", idx),
-                    if selected { Some(Icon::Check) } else { None },
-                    if selected { "Active" } else { "Use" },
-                    if selected {
-                        BtnVariant::Primary
-                    } else {
-                        BtnVariant::Secondary
-                    },
-                    None,
-                    false,
-                    p,
-                    dm,
-                    &mono,
-                    cx.listener(move |this, _, _, cx| {
-                        this.state.select_engine(&eng_id_select);
-                        cx.notify();
-                    }),
-                ))
-                .child(btn_icon(
-                    ("eng-link", idx),
-                    Some(Icon::Link),
-                    "Link",
-                    BtnVariant::Ghost,
-                    None,
-                    false,
-                    p,
-                    dm,
-                    &mono,
-                    cx.listener(move |this, _, _, cx| {
-                        if let Some(folder) = rfd::FileDialog::new()
-                            .set_title(format!("Locate local {eng_name} folder"))
-                            .pick_folder()
-                        {
-                            this.state.link_engine_folder(&eng_id_link, folder);
+                .when(!preview, |d| {
+                    d.child(btn_icon(
+                        ("eng-select", idx),
+                        if selected { Some(Icon::Check) } else { None },
+                        if selected { "Active" } else { "Use" },
+                        if selected {
+                            BtnVariant::Primary
+                        } else {
+                            BtnVariant::Secondary
+                        },
+                        None,
+                        false,
+                        p,
+                        dm,
+                        &mono,
+                        cx.listener(move |this, _, _, cx| {
+                            this.state.select_engine(&eng_id_select);
                             cx.notify();
-                        }
-                    }),
-                ))
+                        }),
+                    ))
+                    .child(btn_icon(
+                        ("eng-link", idx),
+                        Some(Icon::Link),
+                        "Link",
+                        BtnVariant::Ghost,
+                        None,
+                        false,
+                        p,
+                        dm,
+                        &mono,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(folder) = rfd::FileDialog::new()
+                                .set_title(format!("Locate local {eng_name} folder"))
+                                .pick_folder()
+                            {
+                                this.state.link_engine_folder(&eng_id_link, folder);
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                })
                 .into_any_element();
 
-            list = list.child(row_line_icon(
-                Some(Icon::Engine),
-                eng.name,
-                sub,
-                right,
-                p,
-                dm,
-            ));
+            list = list.child(
+                div()
+                    .opacity(if preview { 0.48 } else { 1.0 })
+                    .child(row_line_icon(Some(eng_ic), eng.name, sub, right, p, dm)),
+            );
         }
 
         let tc = &self.state.toolchain;

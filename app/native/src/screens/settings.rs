@@ -16,8 +16,8 @@ use mistel_runtime::updater::UpdateCheckResult;
 
 use crate::app::MistelApp;
 use crate::components::{
-    btn_icon, icon_segment, kv_row, page_head, row_line_icon, rule_box, section_head_icon, segment,
-    state_badge, tag_chip, BtnVariant, Fit,
+    btn_icon, engine_icon, icon_segment, kv_row, page_head, row_line_icon, rule_box,
+    section_head_icon, segment, state_badge, tag_chip, toggle_switch, BtnVariant, Fit,
 };
 use crate::icons::{icon, mistel_mark, Icon};
 use crate::motion;
@@ -640,12 +640,13 @@ fn render_engines(
         let eng_id_use = eng.id.clone();
         let eng_id_link = eng.id.clone();
         let eng_name = eng.name.clone();
-        let badge = if eng.connected {
-            state_badge(Fit::Ok, "Connected", p)
-        } else if eng.support == EngineSupport::Preview {
-            state_badge(Fit::Off, "Preview", p)
+        let preview = eng.support == EngineSupport::Preview;
+        let badge = if preview {
+            tag_chip("Coming soon", &mono, p).into_any_element()
+        } else if eng.connected {
+            state_badge(Fit::Ok, "Connected", p).into_any_element()
         } else {
-            state_badge(Fit::Warn, "Not linked", p)
+            state_badge(Fit::Warn, "Not linked", p).into_any_element()
         };
         let sub = format!(
             "{} -> {} | {}",
@@ -654,62 +655,71 @@ fn render_engines(
             eng.local_path.as_deref().unwrap_or(eng.summary.as_str())
         );
 
-        engines_box = engines_box.child(row_line_icon(
-            Some(Icon::Engine),
-            eng.name,
-            sub,
+        let eng_icon = engine_icon(&eng.id);
+        engines_box = engines_box.child(
             div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_2()
-                .child(tag_chip(eng.artifact_format, &mono, p))
-                .child(badge)
-                .child(btn_icon(
-                    ("eng-use", idx),
-                    if is_active { Some(Icon::Check) } else { None },
-                    if is_active { "Active" } else { "Use" },
-                    if is_active {
-                        BtnVariant::Primary
-                    } else {
-                        BtnVariant::Secondary
-                    },
-                    None,
-                    false,
+                .opacity(if preview { 0.48 } else { 1.0 })
+                .child(row_line_icon(
+                    Some(eng_icon),
+                    eng.name,
+                    sub,
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .child(tag_chip(eng.artifact_format, &mono, p))
+                        .child(badge)
+                        .when(!preview, |d| {
+                            d.child(btn_icon(
+                                ("eng-use", idx),
+                                if is_active { Some(Icon::Check) } else { None },
+                                if is_active { "Active" } else { "Use" },
+                                if is_active {
+                                    BtnVariant::Primary
+                                } else {
+                                    BtnVariant::Secondary
+                                },
+                                None,
+                                false,
+                                p,
+                                dm,
+                                &mono,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.state.select_engine(&eng_id_use);
+                                    this.state.set_toast(
+                                        Fit::Ok,
+                                        format!("Selected engine {eng_id_use}."),
+                                    );
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(btn_icon(
+                                ("eng-link", idx),
+                                Some(Icon::Link),
+                                "Link Folder",
+                                BtnVariant::Ghost,
+                                None,
+                                false,
+                                p,
+                                dm,
+                                &mono,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(folder) = rfd::FileDialog::new()
+                                        .set_title(format!("Link local {eng_name} folder"))
+                                        .pick_folder()
+                                    {
+                                        this.state.link_engine_folder(&eng_id_link, folder);
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                        })
+                        .into_any_element(),
                     p,
                     dm,
-                    &mono,
-                    cx.listener(move |this, _, _, cx| {
-                        this.state.select_engine(&eng_id_use);
-                        this.state
-                            .set_toast(Fit::Ok, format!("Selected engine {eng_id_use}."));
-                        cx.notify();
-                    }),
-                ))
-                .child(btn_icon(
-                    ("eng-link", idx),
-                    Some(Icon::Link),
-                    "Link Folder",
-                    BtnVariant::Ghost,
-                    None,
-                    false,
-                    p,
-                    dm,
-                    &mono,
-                    cx.listener(move |this, _, _, cx| {
-                        if let Some(folder) = rfd::FileDialog::new()
-                            .set_title(format!("Link local {eng_name} folder"))
-                            .pick_folder()
-                        {
-                            this.state.link_engine_folder(&eng_id_link, folder);
-                            cx.notify();
-                        }
-                    }),
-                ))
-                .into_any_element(),
-            p,
-            dm,
-        ));
+                )),
+        );
     }
 
     let tc = &app.state.toolchain;
@@ -1741,7 +1751,6 @@ fn render_appearance(
     dm: &DensityMetrics,
     cx: &mut Context<MistelApp>,
 ) -> Div {
-    let mono = app.state.fonts.mono.clone();
     let motion_mode = app.state.settings.motion;
     let hc = app.state.settings.high_contrast;
 
@@ -1888,20 +1897,11 @@ fn render_appearance(
                                     if hc { "On" } else { "Off" },
                                     p,
                                 ))
-                                .child(btn_icon(
+                                .child(toggle_switch(
                                     "settings-hc-toggle",
-                                    Some(Icon::Eye),
-                                    if hc { "Disable" } else { "Enable" },
-                                    if hc {
-                                        BtnVariant::Primary
-                                    } else {
-                                        BtnVariant::Secondary
-                                    },
-                                    None,
-                                    false,
+                                    hc,
                                     p,
-                                    dm,
-                                    &mono,
+                                    app.state.settings.motion,
                                     cx.listener(|this, _, _, cx| {
                                         this.state.toggle_high_contrast();
                                         cx.notify();

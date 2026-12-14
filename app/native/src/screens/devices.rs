@@ -11,12 +11,12 @@ use mistel_runtime::device::{
 
 use crate::app::MistelApp;
 use crate::components::{
-    btn_icon, inspector_shell, kv_row, list_row, page_head, row_line_icon, rule_box,
-    section_head_icon, state_badge, table_head, tag_chip, BtnVariant, Fit,
+    btn_icon, inspector_shell, kv_row, list_row, page_head, resize_handle_v, row_line_icon,
+    rule_box, section_head_icon, state_badge, table_head, tag_chip, BtnVariant, Fit,
 };
 use crate::icons::{icon, Icon};
 use crate::motion;
-use crate::state::InputId;
+use crate::state::{InputId, ResizeDrag};
 use crate::text_input::render_text_field;
 use crate::theme::{DensityMetrics, Palette};
 
@@ -1349,44 +1349,47 @@ fn render_inspector(
         .map(|s| format!("{s} s"))
         .unwrap_or_else(|| "-".to_string());
 
-    let mut pane = inspector_shell(340.0, p).p_4().gap_4().child(
-        div()
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_base()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p.ink)
-                            .truncate()
-                            .child(device_display_name(dev)),
-                    )
-                    .child(state_badge(reach_fit, reach_text.clone(), p)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(p.ink3)
-                            .truncate()
-                            .child(dev.serial.clone()),
-                    )
-                    .child(tag_chip(link_label(dev.link), mono, p)),
-            ),
-    );
+    let mut pane = inspector_shell(app.state.inspector_width, p)
+        .p_4()
+        .gap_4()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_base()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.ink)
+                                .truncate()
+                                .child(device_display_name(dev)),
+                        )
+                        .child(state_badge(reach_fit, reach_text.clone(), p)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(p.ink3)
+                                .truncate()
+                                .child(dev.serial.clone()),
+                        )
+                        .child(tag_chip(link_label(dev.link), mono, p)),
+                ),
+        );
 
     if let Some(err) = &app.state.devices_ui.last_error {
         pane = pane.child(
@@ -1780,6 +1783,7 @@ pub fn render(
         ))
         .child(list_scroll);
 
+    let insp_dragging = matches!(app.state.active_drag, Some(ResizeDrag::Inspector { .. }));
     div()
         .size_full()
         .min_h_0()
@@ -1794,6 +1798,20 @@ pub fn render(
                 .min_w_0()
                 .flex()
                 .child(main_col)
-                .when_some(inspector, |d, insp| d.child(insp)),
+                .when_some(inspector, |d, insp| {
+                    d.child(resize_handle_v(
+                        "dev-insp-resize",
+                        insp_dragging,
+                        p,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                            this.state.active_drag = Some(ResizeDrag::Inspector {
+                                start_x: f32::from(ev.position.x),
+                                start_w: this.state.inspector_width,
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(insp)
+                }),
         )
 }

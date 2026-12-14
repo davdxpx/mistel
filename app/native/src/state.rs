@@ -1,9 +1,10 @@
 //! Application state, navigation routes, setup state machine, keyboard input focus, and
 //! typed UI state for all Mistel Player & Studio screens.
 
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mistel_core::content_patch::{ContentListReport, ContentMergeReport};
 use mistel_core::display_plan::DisplayPlanReport;
@@ -191,6 +192,7 @@ impl SetupStep {
 
 /// Focus target for single/multi-line `TextField` inputs across all screens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum InputId {
     LibrarySearch,
     LibraryTargetName,
@@ -453,9 +455,105 @@ impl Default for DevicesUiState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ResizeDrag {
+    Inspector { start_x: f32, start_w: f32 },
+    Explorer { start_x: f32, start_w: f32 },
+    Drawer { start_y: f32, start_h: f32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusPopover {
+    Devices,
+    SigningKey,
+    Dumps,
+    Version,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectDialogKind {
+    SurveyIngest,
+    BuildPack,
+    SmokeTest,
+    ExportRelease,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppDialog {
+    DeviceConnected {
+        serial: String,
+        model: String,
+        is_wifi: bool,
+    },
+    NewProject,
+    ProjectAction(ProjectDialogKind),
+    QuickKeyCreate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawerTab {
+    Output,
+    Changes,
+    Device,
+    Problems,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevelFilter {
+    All,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivityEntry {
+    pub at: String,
+    pub level: Fit,
+    pub source: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileChangeEvent {
+    pub rel_path: String,
+    pub kind: &'static str,
+    pub at: String,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct ProjectFileNode {
+    pub rel_path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub depth: usize,
+    pub size_bytes: u64,
+    pub modified_recently: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceTab {
+    FilePreview,
+    Profile,
+    Patches,
+    Display,
+    Content,
+    Lab,
+}
+
+#[allow(dead_code)]
 pub struct ProjectsUiState {
     pub phase: usize,
     pub project: Option<StudioProjectInfo>,
+    pub tree_files: Vec<ProjectFileNode>,
+    pub open_file: Option<String>,
+    pub file_preview: String,
+    pub workspace_tab: WorkspaceTab,
+    pub recent_projects: Vec<PathBuf>,
+    pub new_proj_engine: String,
+    pub new_proj_step: usize,
+    pub file_snapshot: BTreeMap<String, (u64, u64)>,
+    pub selected_target_id: Option<String>,
     pub dump_report: Option<DumpReport>,
     pub survey_report: Option<RecompSurveyReport>,
     pub probe_report: Option<RecompProbeReport>,
@@ -486,6 +584,15 @@ impl Default for ProjectsUiState {
         Self {
             phase: 0,
             project: None,
+            tree_files: Vec::new(),
+            open_file: None,
+            file_preview: String::new(),
+            workspace_tab: WorkspaceTab::FilePreview,
+            recent_projects: Vec::new(),
+            new_proj_engine: "peanuts".to_string(),
+            new_proj_step: 0,
+            file_snapshot: BTreeMap::new(),
+            selected_target_id: None,
             dump_report: None,
             survey_report: None,
             probe_report: None,
@@ -670,6 +777,25 @@ pub struct MistelState {
     pub active_input: Option<InputId>,
     pub toast: Option<ToastState>,
     pub toast_seq: u64,
+    pub sidebar_collapsed: bool,
+    pub sidebar_brand_hovered: bool,
+    pub inspector_width: f32,
+    pub explorer_width: f32,
+    pub drawer_open: bool,
+    pub drawer_height: f32,
+    pub drawer_tab: DrawerTab,
+    pub drawer_filter: LogLevelFilter,
+    pub active_drag: Option<ResizeDrag>,
+    pub active_signing_key: Option<String>,
+    pub status_popover: Option<StatusPopover>,
+    pub active_dialog: Option<AppDialog>,
+    pub dialog_seq: u64,
+    pub popover_seq: u64,
+    pub known_device_serials: HashSet<String>,
+    pub adb_watcher_seeded: bool,
+    pub activity_log: Vec<ActivityEntry>,
+    pub live_changes: Vec<FileChangeEvent>,
+    pub watcher_active: bool,
     pub library_runs: Arc<Runs>,
     pub editor_state: Arc<EditorState>,
     pub convert_state: Arc<ConvertState>,
@@ -736,6 +862,30 @@ impl MistelState {
             active_input: None,
             toast: None,
             toast_seq: 0,
+            sidebar_collapsed: false,
+            sidebar_brand_hovered: false,
+            inspector_width: 340.0,
+            explorer_width: 248.0,
+            drawer_open: false,
+            drawer_height: 220.0,
+            drawer_tab: DrawerTab::Output,
+            drawer_filter: LogLevelFilter::All,
+            active_drag: None,
+            active_signing_key: None,
+            status_popover: None,
+            active_dialog: None,
+            dialog_seq: 0,
+            popover_seq: 0,
+            known_device_serials: HashSet::new(),
+            adb_watcher_seeded: false,
+            activity_log: vec![ActivityEntry {
+                at: utc_clock_hms(),
+                level: Fit::Ok,
+                source: "mistel".to_string(),
+                message: "Workbench ready.".to_string(),
+            }],
+            live_changes: Vec::new(),
+            watcher_active: true,
             library_runs: Arc::new(Runs::default()),
             editor_state: Arc::new(EditorState::default()),
             convert_state: Arc::new(ConvertState::default()),
@@ -770,6 +920,20 @@ impl MistelState {
         self.keychain = settings::keychain_state(&mistel_core::keystore::Keychain::new());
         self.settings_ui.key_rows = settings::key_rows(&keys, self.keychain.ok).unwrap_or_default();
         self.key_count = self.settings_ui.key_rows.len();
+        if self.active_signing_key.as_ref().is_none_or(|kid| {
+            !self
+                .settings_ui
+                .key_rows
+                .iter()
+                .any(|k| &k.info.key_id == kid && k.info.state != "revoked")
+        }) {
+            self.active_signing_key = self
+                .settings_ui
+                .key_rows
+                .iter()
+                .find(|k| k.info.state != "revoked")
+                .map(|k| k.info.key_id.clone());
+        }
         self.settings_ui.trust_list =
             settings::trust_keys(&self.paths.config_dir).unwrap_or_default();
     }
@@ -1032,6 +1196,210 @@ impl MistelState {
 
     pub fn update_pubkey(&self) -> Option<&'static str> {
         Some(DEFAULT_UPDATE_PUBKEY)
+    }
+
+    pub fn push_activity(&mut self, level: Fit, source: &str, message: impl Into<String>) {
+        self.activity_log.push(ActivityEntry {
+            at: utc_clock_hms(),
+            level,
+            source: source.to_string(),
+            message: message.into(),
+        });
+        if self.activity_log.len() > 300 {
+            let drain = self.activity_log.len() - 300;
+            self.activity_log.drain(0..drain);
+        }
+    }
+
+    pub fn open_dialog(&mut self, dlg: AppDialog) {
+        self.dialog_seq = self.dialog_seq.wrapping_add(1);
+        self.status_popover = None;
+        self.active_dialog = Some(dlg);
+    }
+
+    pub fn close_dialog(&mut self) {
+        self.active_dialog = None;
+        self.active_input = None;
+    }
+
+    pub fn toggle_popover(&mut self, pop: StatusPopover) {
+        self.popover_seq = self.popover_seq.wrapping_add(1);
+        if self.status_popover == Some(pop) {
+            self.status_popover = None;
+        } else {
+            self.status_popover = Some(pop);
+        }
+    }
+
+    pub fn close_popover(&mut self) {
+        self.status_popover = None;
+    }
+
+    pub fn apply_project_snapshot(
+        &mut self,
+        mut nodes: Vec<ProjectFileNode>,
+        new_map: BTreeMap<String, (u64, u64)>,
+        seed_only: bool,
+    ) {
+        let now_str = utc_clock_hms();
+        let mut changed_paths = HashSet::new();
+        if !seed_only {
+            for (path, meta) in &new_map {
+                match self.projects_ui.file_snapshot.get(path) {
+                    None => {
+                        changed_paths.insert(path.clone());
+                        self.live_changes.push(FileChangeEvent {
+                            rel_path: path.clone(),
+                            kind: "created",
+                            at: now_str.clone(),
+                        });
+                        self.push_activity(Fit::Ok, "watch", format!("Created {path}"));
+                    }
+                    Some(prev) if prev != meta => {
+                        changed_paths.insert(path.clone());
+                        self.live_changes.push(FileChangeEvent {
+                            rel_path: path.clone(),
+                            kind: "modified",
+                            at: now_str.clone(),
+                        });
+                        self.push_activity(Fit::Ok, "watch", format!("Modified {path}"));
+                    }
+                    _ => {}
+                }
+            }
+            let removed: Vec<String> = self
+                .projects_ui
+                .file_snapshot
+                .keys()
+                .filter(|old_path| !new_map.contains_key(*old_path))
+                .cloned()
+                .collect();
+            for old_path in removed {
+                self.live_changes.push(FileChangeEvent {
+                    rel_path: old_path.clone(),
+                    kind: "deleted",
+                    at: now_str.clone(),
+                });
+                self.push_activity(Fit::Warn, "watch", format!("Removed {old_path}"));
+            }
+            if self.live_changes.len() > 200 {
+                let drain = self.live_changes.len() - 200;
+                self.live_changes.drain(0..drain);
+            }
+        }
+        for node in &mut nodes {
+            if changed_paths.contains(&node.rel_path) {
+                node.modified_recently = true;
+            }
+        }
+        if let (Some(open_rel), Some(proj)) = (
+            self.projects_ui.open_file.as_ref(),
+            self.projects_ui.project.as_ref(),
+        ) {
+            if changed_paths.contains(open_rel) || seed_only {
+                let full = Path::new(&proj.project_dir).join(open_rel);
+                if let Ok(txt) = std::fs::read_to_string(&full) {
+                    self.projects_ui.file_preview = txt;
+                }
+            }
+        }
+        self.projects_ui.tree_files = nodes;
+        self.projects_ui.file_snapshot = new_map;
+    }
+
+    pub fn reload_project_tree_now(&mut self) {
+        let Some(proj) = self.projects_ui.project.as_ref() else {
+            return;
+        };
+        let dir = PathBuf::from(&proj.project_dir);
+        let (nodes, map) = collect_project_snapshot(&dir);
+        if self.projects_ui.open_file.is_none() {
+            if let Some(first_file) = nodes.iter().find(|n| !n.is_dir) {
+                self.projects_ui.open_file = Some(first_file.rel_path.clone());
+            }
+        }
+        self.apply_project_snapshot(nodes, map, true);
+    }
+}
+
+pub fn utc_clock_hms() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let day = secs % 86_400;
+    let h = day / 3600;
+    let m = (day % 3600) / 60;
+    let s = day % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+pub fn collect_project_snapshot(
+    root: &Path,
+) -> (Vec<ProjectFileNode>, BTreeMap<String, (u64, u64)>) {
+    let mut nodes = Vec::new();
+    let mut map = BTreeMap::new();
+    walk_snapshot_dir(root, root, 0, &mut nodes, &mut map);
+    (nodes, map)
+}
+
+fn walk_snapshot_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    nodes: &mut Vec<ProjectFileNode>,
+    map: &mut BTreeMap<String, (u64, u64)>,
+) {
+    if depth > 4 || nodes.len() > 300 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| {
+        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        (!is_dir, e.file_name())
+    });
+
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules" | "build") {
+            continue;
+        }
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let (size_bytes, mtime_secs) = entry
+            .metadata()
+            .map(|m| {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                (m.len(), mt)
+            })
+            .unwrap_or((0, 0));
+        if !is_dir {
+            map.insert(rel.clone(), (mtime_secs, size_bytes));
+        }
+        nodes.push(ProjectFileNode {
+            rel_path: rel,
+            name,
+            is_dir,
+            depth,
+            size_bytes,
+            modified_recently: false,
+        });
+        if is_dir {
+            walk_snapshot_dir(root, &path, depth + 1, nodes, map);
+        }
     }
 }
 

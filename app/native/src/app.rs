@@ -1,10 +1,16 @@
-//! Root GPUI application entity: window chrome, morph animation driver, background task
-//! launchers, keyboard routing, and dispatch between Setup and the Mistel Shell.
+//! Root GPUI application entity: window chrome, morph driver, background hotplug & file watchers,
+//! drag-resize coordination, keyboard shortcuts, and interactive StatusBar.
+
+use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui::{
-    div, prelude::*, px, App, Context, Div, FocusHandle, KeyDownEvent, Window, WindowControlArea,
+    div, prelude::*, px, App, Context, Div, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent,
+    MouseUpEvent, Window, WindowControlArea,
 };
+use mistel_runtime::device::adb::{Link, Program, Reach};
 use mistel_runtime::device::install as adb_install;
+use mistel_runtime::device::{self, Seen};
 use mistel_runtime::library::{self, Config as LibConfig};
 use mistel_runtime::settings::AppMode;
 use mistel_runtime::toolchain;
@@ -12,11 +18,14 @@ use mistel_runtime::updater::{self, UpdateCheckResult};
 use mistel_runtime::AppPaths;
 
 use crate::assets::FontSet;
-use crate::components::{icon_segment, state_badge, toast_banner, Fit};
+use crate::components::{icon_segment, toast_banner, Fit};
 use crate::icons::{icon, mistel_mark, Icon};
 use crate::motion;
 use crate::setup::SegmentExt;
-use crate::state::{filter_palette_actions, AppStage, MistelState, ScreenId, SettingsSection};
+use crate::state::{
+    collect_project_snapshot, filter_palette_actions, AppDialog, AppStage, MistelState, ResizeDrag,
+    ScreenId, SettingsSection, StatusPopover,
+};
 use crate::theme::{DensityMetrics, Palette};
 
 pub struct MistelApp {
@@ -28,7 +37,6 @@ impl MistelApp {
     pub fn new(paths: AppPaths, fonts: FontSet, cx: &mut Context<Self>) -> Self {
         let mut state = MistelState::load(paths, fonts);
         if matches!(state.stage, AppStage::Shell) {
-            // Populate library counts on startup when already set up.
             let cfg = LibConfig {
                 folders: state.settings.folders.clone(),
                 dump_folders: state.settings.dump_folders.clone(),
@@ -37,12 +45,166 @@ impl MistelApp {
             if !cfg.folders.is_empty() {
                 let runs = state.library_runs.clone();
                 if let Ok(idx) = library::scan(&runs, &cfg, &|_, _| {}) {
+                    let count = idx.files.len() + idx.packs.len();
                     state.library_ui.index = Some(idx);
+                    state.push_activity(
+                        Fit::Ok,
+                        "library",
+                        format!("Indexed {count} item(s) on startup."),
+                    );
                 }
             }
         }
         let focus_handle = cx.focus_handle();
-        let _ = cx;
+
+        // Background watcher loop: live project tree watcher (every ~1.2s) + ADB device hotplug (~3.6s).
+        cx.spawn(async move |this, cx| {
+            let mut tick: u64 = 0;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1200))
+                    .await;
+                tick = tick.wrapping_add(1);
+
+                let maybe_job = this
+                    .update(cx, |app, _| {
+                        if !matches!(app.state.stage, AppStage::Shell) {
+                            return None;
+                        }
+                        let proj_dir = if app.state.watcher_active {
+                            app.state
+                                .projects_ui
+                                .project
+                                .as_ref()
+                                .map(|p| PathBuf::from(&p.project_dir))
+                        } else {
+                            None
+                        };
+                        let check_adb = tick.is_multiple_of(3);
+                        let adb_path = if check_adb {
+                            app.state.adb_path.as_ref().map(PathBuf::from)
+                        } else {
+                            None
+                        };
+                        let managed = app.state.devices_ui.adb_status.managed;
+                        if proj_dir.is_none() && adb_path.is_none() {
+                            None
+                        } else {
+                            Some((proj_dir, adb_path, managed))
+                        }
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some((proj_dir, adb_path, managed)) = maybe_job else {
+                    continue;
+                };
+
+                let snap_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let tree = proj_dir.as_deref().map(collect_project_snapshot);
+                        let disc = adb_path.map(|path| {
+                            let prog = Program(path.clone());
+                            device::discover_with(&prog, &path, managed, &Seen::default())
+                        });
+                        (tree, disc)
+                    })
+                    .await;
+
+                let ok = this
+                    .update(cx, |app, cx| {
+                        let mut dirty = false;
+                        if let Some((nodes, map)) = snap_res.0 {
+                            let prev_len = app.state.live_changes.len();
+                            let same = app.state.projects_ui.file_snapshot == map;
+                            if !same {
+                                let seed = app.state.projects_ui.file_snapshot.is_empty();
+                                app.state.apply_project_snapshot(nodes, map, seed);
+                                if app.state.live_changes.len() > prev_len {
+                                    dirty = true;
+                                }
+                            }
+                        }
+
+                        if let Some(disc) = snap_res.1 {
+                            let seeded = app.state.adb_watcher_seeded;
+                            if !seeded {
+                                for d in &disc.devices {
+                                    app.state.known_device_serials.insert(d.serial.clone());
+                                }
+                                app.state.adb_watcher_seeded = true;
+                                if app.state.devices_ui.selected_serial.is_none() {
+                                    if let Some(first) = disc
+                                        .devices
+                                        .iter()
+                                        .find(|d| d.reach == Reach::Ready)
+                                        .or_else(|| disc.devices.first())
+                                    {
+                                        app.state.devices_ui.selected_serial =
+                                            Some(first.serial.clone());
+                                    }
+                                }
+                                app.state.devices_ui.discovery = Some(disc);
+                                dirty = true;
+                            } else {
+                                let current_serials: std::collections::HashSet<String> =
+                                    disc.devices.iter().map(|d| d.serial.clone()).collect();
+                                let mut newly_connected = None;
+                                for d in &disc.devices {
+                                    if d.reach == Reach::Ready
+                                        && !app.state.known_device_serials.contains(&d.serial)
+                                    {
+                                        newly_connected = Some(d.clone());
+                                        break;
+                                    }
+                                }
+                                if let Some(dev) = newly_connected {
+                                    let model =
+                                        dev.model.clone().unwrap_or_else(|| dev.serial.clone());
+                                    let is_wifi = matches!(dev.link, Link::Network);
+                                    app.state.push_activity(
+                                        Fit::Ok,
+                                        "device",
+                                        format!("Connected {model} ({})", dev.serial),
+                                    );
+                                    if app.state.active_dialog.is_none() {
+                                        app.state.open_dialog(AppDialog::DeviceConnected {
+                                            serial: dev.serial.clone(),
+                                            model,
+                                            is_wifi,
+                                        });
+                                    }
+                                    dirty = true;
+                                }
+                                if app
+                                    .state
+                                    .devices_ui
+                                    .discovery
+                                    .as_ref()
+                                    .map(|prev| prev.devices.len())
+                                    != Some(disc.devices.len())
+                                {
+                                    dirty = true;
+                                }
+                                app.state.known_device_serials = current_serials;
+                                app.state.devices_ui.discovery = Some(disc);
+                            }
+                        }
+
+                        if dirty {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
             state,
             focus_handle,
@@ -64,6 +226,8 @@ impl MistelApp {
         self.state.library_ui.scanning = true;
         self.state.library_ui.scan_error = None;
         self.state.library_ui.scan_progress = (0, 0);
+        self.state
+            .push_activity(Fit::Ok, "library", "Scanning configured folders...");
         cx.notify();
 
         let runs = self.state.library_runs.clone();
@@ -88,12 +252,15 @@ impl MistelApp {
                         if count > 0 && app.state.library_ui.selected_idx.is_none() {
                             app.state.library_ui.selected_idx = Some(0);
                         }
-                        app.state
-                            .set_toast(Fit::Ok, format!("Scanned {count} entries in library."));
+                        let msg = format!("Scanned {count} entries in library.");
+                        app.state.push_activity(Fit::Ok, "library", msg.clone());
+                        app.state.set_toast(Fit::Ok, msg);
                     }
                     Err(e) => {
                         let msg = e.to_string();
                         app.state.library_ui.scan_error = Some(msg.clone());
+                        app.state
+                            .push_activity(Fit::Bad, "library", format!("Scan failed: {msg}"));
                         app.state.set_toast(Fit::Bad, format!("Scan failed: {msg}"));
                     }
                 }
@@ -118,6 +285,8 @@ impl MistelApp {
         self.state.settings_ui.toolchain_installing = true;
         self.state.settings_ui.toolchain_stage = Some("Starting...".to_string());
         self.state.settings_ui.toolchain_log.clear();
+        self.state
+            .push_activity(Fit::Ok, "toolchain", "Installing managed toolchain...");
         cx.notify();
 
         let cfg_dir = self.state.paths.config_dir.clone();
@@ -145,7 +314,11 @@ impl MistelApp {
                         Ok(prog) => {
                             let _ = this.update(cx, |app, cx| {
                                 app.state.settings_ui.toolchain_stage = Some(prog.message.clone());
-                                app.state.settings_ui.toolchain_log.push(prog.message);
+                                app.state
+                                    .settings_ui
+                                    .toolchain_log
+                                    .push(prog.message.clone());
+                                app.state.push_activity(Fit::Ok, "toolchain", prog.message);
                                 if let Some(total) = prog.total_bytes {
                                     app.state.settings_ui.toolchain_progress =
                                         (prog.done_bytes, total);
@@ -164,7 +337,7 @@ impl MistelApp {
                     break;
                 }
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(80))
+                    .timer(Duration::from_millis(80))
                     .await;
             }
 
@@ -184,10 +357,16 @@ impl MistelApp {
                                 done.warnings[0]
                             )
                         };
+                        app.state.push_activity(Fit::Ok, "toolchain", msg.clone());
                         app.state.set_toast(Fit::Ok, msg);
                     }
                     Err(e) => {
                         app.state.settings_ui.toolchain_log.push(e.clone());
+                        app.state.push_activity(
+                            Fit::Bad,
+                            "toolchain",
+                            format!("Setup failed: {e}"),
+                        );
                         app.state
                             .set_toast(Fit::Bad, format!("Toolchain setup failed: {e}"));
                     }
@@ -204,6 +383,11 @@ impl MistelApp {
         }
         self.state.devices_ui.installing_adb = true;
         self.state.devices_ui.last_error = None;
+        self.state.push_activity(
+            Fit::Ok,
+            "device",
+            "Installing managed platform-tools (ADB)...",
+        );
         cx.notify();
 
         let data_dir = self.state.paths.data_dir.clone();
@@ -225,10 +409,17 @@ impl MistelApp {
                 match res {
                     Ok(ok) => {
                         let ver = ok.version.unwrap_or_else(|| "installed".to_string());
-                        app.state.set_toast(Fit::Ok, format!("ADB ready ({ver})"));
+                        let msg = format!("ADB ready ({ver})");
+                        app.state.push_activity(Fit::Ok, "device", msg.clone());
+                        app.state.set_toast(Fit::Ok, msg);
                     }
                     Err(e) => {
                         app.state.devices_ui.last_error = Some(e.clone());
+                        app.state.push_activity(
+                            Fit::Bad,
+                            "device",
+                            format!("ADB install failed: {e}"),
+                        );
                         app.state
                             .set_toast(Fit::Bad, format!("ADB install failed: {e}"));
                     }
@@ -263,6 +454,13 @@ impl MistelApp {
                 app.state.update_checking = false;
                 match res {
                     Ok(r) => {
+                        if let UpdateCheckResult::Available { ref version, .. } = r {
+                            app.state.push_activity(
+                                Fit::Ok,
+                                "updater",
+                                format!("Update available: Mistel {version}"),
+                            );
+                        }
                         app.state.update_result = Some(r);
                         app.state.update_error = None;
                     }
@@ -334,10 +532,16 @@ impl MistelApp {
                     Ok(dest) => {
                         let msg = format!("Verified update saved to {}", dest.display());
                         app.state.settings_ui.update_log.push(msg.clone());
+                        app.state.push_activity(Fit::Ok, "updater", msg.clone());
                         app.state.set_toast(Fit::Ok, msg);
                     }
                     Err(e) => {
                         app.state.settings_ui.update_log.push(e.clone());
+                        app.state.push_activity(
+                            Fit::Bad,
+                            "updater",
+                            format!("Download failed: {e}"),
+                        );
                         app.state.set_toast(Fit::Bad, format!("Update failed: {e}"));
                     }
                 }
@@ -397,6 +601,42 @@ impl MistelApp {
         cx.notify();
     }
 
+    fn handle_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.state.active_drag else {
+            return;
+        };
+        let mx = f32::from(ev.position.x);
+        let my = f32::from(ev.position.y);
+        match drag {
+            ResizeDrag::Inspector { start_x, start_w } => {
+                self.state.inspector_width = (start_w - (mx - start_x)).clamp(240.0, 560.0);
+            }
+            ResizeDrag::Explorer { start_x, start_w } => {
+                self.state.explorer_width = (start_w + (mx - start_x)).clamp(170.0, 440.0);
+            }
+            ResizeDrag::Drawer { start_y, start_h } => {
+                self.state.drawer_height = (start_h - (my - start_y)).clamp(110.0, 520.0);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_mouse_up(
+        &mut self,
+        _ev: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.active_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -411,6 +651,19 @@ impl MistelApp {
             self.state.palette_query.clear();
             self.state.palette_selected = 0;
             self.state.active_input = None;
+            self.state.status_popover = None;
+            cx.notify();
+            return;
+        }
+
+        if ctrl && key.eq_ignore_ascii_case("b") && matches!(self.state.stage, AppStage::Shell) {
+            self.state.sidebar_collapsed = !self.state.sidebar_collapsed;
+            cx.notify();
+            return;
+        }
+
+        if ctrl && key.eq_ignore_ascii_case("j") && matches!(self.state.stage, AppStage::Shell) {
+            self.state.drawer_open = !self.state.drawer_open;
             cx.notify();
             return;
         }
@@ -470,10 +723,22 @@ impl MistelApp {
             return;
         }
 
-        if key == "escape" && self.state.active_input.is_some() {
-            self.state.active_input = None;
-            cx.notify();
-            return;
+        if key == "escape" {
+            if self.state.active_dialog.is_some() {
+                self.state.close_dialog();
+                cx.notify();
+                return;
+            }
+            if self.state.status_popover.is_some() {
+                self.state.close_popover();
+                cx.notify();
+                return;
+            }
+            if self.state.active_input.is_some() {
+                self.state.active_input = None;
+                cx.notify();
+                return;
+            }
         }
 
         if let Some(field) = self.state.active_field_mut() {
@@ -602,6 +867,7 @@ impl MistelApp {
                             this.state.palette_query.clear();
                             this.state.palette_selected = 0;
                             this.state.active_input = None;
+                            this.state.status_popover = None;
                             cx.notify();
                         }))
                         .child(
@@ -685,100 +951,199 @@ impl MistelApp {
             )
     }
 
-    pub fn render_status_bar(&self, p: &Palette) -> Div {
-        let adb_label = if let Some(serial) = &self.state.devices_ui.selected_serial {
-            format!("Device {serial}")
+    pub fn render_status_bar(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let active_dev_name = self.state.devices_ui.selected_serial.as_ref().map(|ser| {
+            self.state
+                .devices_ui
+                .discovery
+                .as_ref()
+                .and_then(|d| d.devices.iter().find(|x| &x.serial == ser))
+                .and_then(|d| d.model.clone())
+                .unwrap_or_else(|| ser.clone())
+        });
+        let (dev_fit, dev_label) = if let Some(name) = active_dev_name {
+            (Fit::Ok, name)
         } else if self.state.adb_path.is_some() {
-            "ADB ready".to_string()
+            (Fit::Off, "No device".to_string())
         } else {
-            "ADB missing".to_string()
+            (Fit::Warn, "ADB missing".to_string())
         };
-        let adb_fit =
-            if self.state.devices_ui.selected_serial.is_some() || self.state.adb_path.is_some() {
-                Fit::Ok
+
+        let key_label = match &self.state.active_signing_key {
+            Some(kid) => {
+                let name = self
+                    .state
+                    .settings_ui
+                    .key_rows
+                    .iter()
+                    .find(|k| &k.info.key_id == kid)
+                    .map(|k| k.info.name.clone())
+                    .unwrap_or_else(|| kid.clone());
+                format!("Key: {name}")
+            }
+            None => "Key: Unsigned".to_string(),
+        };
+
+        let (mid_fit, mid_label) = if self.state.projects_ui.project.is_some() {
+            if self.state.watcher_active {
+                (Fit::Ok, "Watching project".to_string())
             } else {
-                Fit::Off
-            };
-
-        let mid_summary = match self.state.settings.app_mode {
-            AppMode::Player => {
-                let n = self
-                    .state
-                    .library_ui
-                    .index
-                    .as_ref()
-                    .map(|i| i.files.len() + i.packs.len())
-                    .unwrap_or(0);
-                format!(
-                    "{n} library items | {} dump folders",
-                    self.state.settings.dump_folders.len()
-                )
+                (Fit::Off, "Watcher paused".to_string())
             }
-            AppMode::Studio => {
-                let eng = self
-                    .state
-                    .active_engine()
-                    .map(|e| e.name.as_str())
-                    .unwrap_or("Universal");
-                format!("{eng} | {} dumps", self.state.settings.dump_folders.len())
-            }
-        };
-
-        let key_status = if self.state.key_count > 0 {
-            format!("{} signing keys", self.state.key_count)
         } else {
-            "No signing keys".to_string()
+            let dumps = self.state.settings.dump_folders.len();
+            (
+                if dumps > 0 { Fit::Ok } else { Fit::Off },
+                format!("Dumps: {dumps}"),
+            )
         };
 
-        let seg = |el: gpui::AnyElement| {
+        let update_avail = matches!(
+            self.state.update_result,
+            Some(UpdateCheckResult::Available { .. })
+        );
+        let log_count = self.state.activity_log.len();
+        let active_pop = self.state.status_popover;
+        let drawer_open = self.state.drawer_open;
+        let hover_bg = p.wash;
+        let active_bg = p.sel;
+
+        let status_btn = |id: &'static str, active: bool, inner: gpui::AnyElement| {
             div()
+                .id(id)
                 .h_full()
                 .px_2p5()
                 .border_r_1()
                 .border_color(p.bar_rule)
+                .bg(if active { active_bg } else { p.bar_bg })
                 .flex()
                 .items_center()
-                .child(el)
+                .cursor_pointer()
+                .hover(move |s| s.bg(if active { active_bg } else { hover_bg }))
+                .child(inner)
         };
 
         div()
             .w_full()
             .h(px(26.0))
             .flex_none()
+            .border_t_1()
+            .border_color(p.rule)
             .bg(p.bar_bg)
             .text_color(p.bar_text)
             .font_family(self.state.fonts.mono.clone())
             .text_xs()
             .flex()
             .items_center()
-            .child(seg(div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(state_badge(adb_fit, adb_label, p))
-                .into_any_element()))
-            .child(seg(div().child(mid_summary).into_any_element()))
-            .child(seg(div().child(key_status).into_any_element()))
+            .child(
+                status_btn(
+                    "sb-devices",
+                    active_pop == Some(StatusPopover::Devices),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .size(px(7.0))
+                                .rounded(px(4.0))
+                                .bg(dev_fit.square_color(p)),
+                        )
+                        .child(dev_label)
+                        .into_any_element(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.toggle_popover(StatusPopover::Devices);
+                    cx.notify();
+                })),
+            )
+            .child(
+                status_btn(
+                    "sb-signing-key",
+                    active_pop == Some(StatusPopover::SigningKey),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(icon(Icon::Key, 12.0, p.ink2))
+                        .child(key_label)
+                        .into_any_element(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.toggle_popover(StatusPopover::SigningKey);
+                    cx.notify();
+                })),
+            )
+            .child(
+                status_btn(
+                    "sb-dumps",
+                    active_pop == Some(StatusPopover::Dumps),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .size(px(7.0))
+                                .rounded(px(4.0))
+                                .bg(mid_fit.square_color(p)),
+                        )
+                        .child(mid_label)
+                        .into_any_element(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.toggle_popover(StatusPopover::Dumps);
+                    cx.notify();
+                })),
+            )
+            .child(
+                status_btn(
+                    "sb-console",
+                    drawer_open,
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(icon(
+                            Icon::PanelBottom,
+                            12.0,
+                            if drawer_open { p.ink } else { p.ink2 },
+                        ))
+                        .child(format!("Console ({log_count})"))
+                        .into_any_element(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.drawer_open = !this.state.drawer_open;
+                    this.state.status_popover = None;
+                    cx.notify();
+                })),
+            )
             .child(div().flex_1())
             .child(
                 div()
+                    .id("sb-version")
                     .h_full()
                     .px_3()
                     .border_l_1()
                     .border_color(p.bar_rule)
+                    .bg(if active_pop == Some(StatusPopover::Version) {
+                        active_bg
+                    } else {
+                        p.bar_bg
+                    })
                     .flex()
                     .items_center()
-                    .child(format!("Mistel {}", env!("CARGO_PKG_VERSION"))),
-            )
-            .child(
-                div()
-                    .h_full()
-                    .px_3()
-                    .border_l_1()
-                    .border_color(p.bar_rule)
-                    .flex()
-                    .items_center()
-                    .child("mncf/1"),
+                    .gap_1p5()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.toggle_popover(StatusPopover::Version);
+                        cx.notify();
+                    }))
+                    .when(update_avail, |d| {
+                        d.child(div().size(px(7.0)).rounded(px(4.0)).bg(p.cell_ok))
+                    })
+                    .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
             )
     }
 
@@ -869,6 +1234,9 @@ impl Render for MistelApp {
             .id("mistel-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_move(cx.listener(Self::handle_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .font_family(self.state.fonts.sans.clone())
             .size_full()
             .flex()
@@ -886,7 +1254,11 @@ impl Render for MistelApp {
             );
 
         if in_shell {
-            root = root.child(self.render_status_bar(&p));
+            root = root.child(self.render_status_bar(&p, cx));
+        }
+
+        if in_shell && self.state.status_popover.is_some() {
+            root = root.child(self.render_status_popover(&p, cx));
         }
 
         if let Some(toast) = self.state.toast.clone() {
@@ -914,7 +1286,10 @@ impl Render for MistelApp {
             root = root.child(self.render_command_palette(&p, cx));
         }
 
-        // Unused import guard for mistel_mark in app.rs if not used directly here.
+        if self.state.active_dialog.is_some() {
+            root = root.child(self.render_active_dialog(&p, cx));
+        }
+
         let _ = mistel_mark;
 
         root

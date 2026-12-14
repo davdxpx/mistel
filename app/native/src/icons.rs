@@ -57,6 +57,13 @@ pub enum Icon {
     Release,
     Disasm,
     Editor,
+    EnginePeanuts,
+    SidebarCollapse,
+    SidebarExpand,
+    PanelBottom,
+    FolderTree,
+    Activity,
+    Lock,
 }
 
 impl Icon {
@@ -105,6 +112,13 @@ impl Icon {
             Icon::Release => include_bytes!("../assets/icons/release.svg"),
             Icon::Disasm => include_bytes!("../assets/icons/disasm.svg"),
             Icon::Editor => include_bytes!("../assets/icons/editor.svg"),
+            Icon::EnginePeanuts => include_bytes!("../assets/icons/engine-peanuts.svg"),
+            Icon::SidebarCollapse => include_bytes!("../assets/icons/sidebar-collapse.svg"),
+            Icon::SidebarExpand => include_bytes!("../assets/icons/sidebar-expand.svg"),
+            Icon::PanelBottom => include_bytes!("../assets/icons/panel-bottom.svg"),
+            Icon::FolderTree => include_bytes!("../assets/icons/folder-tree.svg"),
+            Icon::Activity => include_bytes!("../assets/icons/activity.svg"),
+            Icon::Lock => include_bytes!("../assets/icons/lock.svg"),
         }
     }
 }
@@ -192,6 +206,13 @@ mod tests {
             Icon::Release,
             Icon::Disasm,
             Icon::Editor,
+            Icon::EnginePeanuts,
+            Icon::SidebarCollapse,
+            Icon::SidebarExpand,
+            Icon::PanelBottom,
+            Icon::FolderTree,
+            Icon::Activity,
+            Icon::Lock,
         ];
         for k in all {
             let text = std::str::from_utf8(k.bytes()).expect("utf8 svg");

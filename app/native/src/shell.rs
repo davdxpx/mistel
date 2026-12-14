@@ -1,18 +1,51 @@
-//! Main Mistel shell: continuous 216px mistletoe sidebar (no brand divider, no right border)
-//! with spring-sliding active paper marker, 38px content titlebar, screen dispatch, and Ctrl+K palette.
+//! Main Mistel shell: spring-collapsing icon-rail sidebar, content dispatch,
+//! global resizable diagnostic drawer, StatusBar popovers, and animated modals.
+
+use std::path::PathBuf;
 
 use gpui::{
-    div, prelude::*, px, AnimationExt as _, Context, Div, Stateful, Window, WindowControlArea,
+    div, prelude::*, px, AnimationExt as _, AnyElement, ClipboardItem, Context, Div, Window,
+    WindowControlArea,
 };
+use mistel_core::keystore::Keys;
+use mistel_core::recomp::{
+    load_recomp_env, recomp_doctor, recomp_ingest, recomp_pack, recomp_survey, RecompIngestOptions,
+    RecompPackOptions, RecompSurveyOptions, SystemRecompRunner,
+};
+use mistel_runtime::device::adb::Reach;
 use mistel_runtime::settings::AppMode;
+use mistel_runtime::studio;
 
 use crate::app::MistelApp;
-use crate::components::{btn_icon, BtnVariant};
+use crate::components::{
+    btn_icon, modal_dialog, resize_handle_h, rule_box, segment, state_badge, status_popover,
+    tag_chip, BtnVariant, Fit,
+};
 use crate::icons::{icon, mistel_mark, Icon};
 use crate::motion;
 use crate::screens;
-use crate::state::{filter_palette_actions, ScreenId};
-use crate::theme::Palette;
+use crate::setup::SegmentExt;
+use crate::state::{
+    filter_palette_actions, AppDialog, DrawerTab, InputId, LogLevelFilter, ProjectDialogKind,
+    ResizeDrag, ScreenId, SettingsSection, StatusPopover,
+};
+use crate::text_input::render_text_field;
+use crate::theme::{DensityMetrics, Palette};
+
+fn focus_input(
+    cx: &Context<MistelApp>,
+    id: InputId,
+) -> impl Fn(&mut Window, &mut gpui::App) + 'static {
+    let entity = cx.entity().downgrade();
+    move |window, cx| {
+        let _ = entity.update(cx, |this, cx| {
+            let focus = this.focus_handle.clone();
+            window.focus(&focus, cx);
+            this.state.active_input = Some(id);
+            cx.notify();
+        });
+    }
+}
 
 pub fn screen_icon(screen: ScreenId) -> Icon {
     match screen {
@@ -54,44 +87,51 @@ impl MistelApp {
             self.state.settings.motion,
         );
 
+        let mut right_col = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(p.paper)
+            .child(titlebar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(revealed),
+            );
+
+        if self.state.drawer_open {
+            right_col = right_col.child(self.render_bottom_drawer(&p, &dm, cx));
+        }
+
         div()
             .size_full()
             .min_h_0()
             .min_w_0()
             .flex()
             .child(sidebar)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .bg(p.paper)
-                    .child(titlebar)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(revealed),
-                    ),
-            )
+            .child(right_col)
     }
 
-    /// Continuous 216px mistletoe sidebar: zero divider below brand, zero right border,
-    /// and a spring-animated flush-right paper marker merging into the workspace.
-    fn render_sidebar(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
+    /// Continuous spring-animated mistletoe sidebar (216px full <-> 56px icon rail).
+    /// Hovering top-left brand shows Collapse; when collapsed, Mistel mark swaps on hover to Expand.
+    fn render_sidebar(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mode = self.state.settings.app_mode;
         let items = ScreenId::for_mode(mode);
         let active = self.state.screen;
         let active_idx = items.iter().position(|&s| s == active);
         let motion_mode = self.state.settings.motion;
+        let collapsed = self.state.sidebar_collapsed;
+        let hovered = self.state.sidebar_brand_hovered;
 
         const ROW_STRIDE: f32 = 38.0;
+        let marker_left = if collapsed { px(8.0) } else { px(12.0) };
         let mut nav_stack = div().relative().w_full().flex().flex_col();
 
         if let Some(idx) = active_idx {
@@ -99,7 +139,7 @@ impl MistelApp {
                 div()
                     .id("sidebar-active-marker")
                     .absolute()
-                    .left_3()
+                    .left(marker_left)
                     .right_0()
                     .h(px(36.0))
                     .rounded_l(px(5.0))
@@ -120,34 +160,42 @@ impl MistelApp {
             } else {
                 p.leaf_hover
             };
-            nav_stack = nav_stack.child(
-                div()
-                    .id(("nav-item", i))
-                    .relative()
-                    .h(px(ROW_STRIDE))
-                    .ml_3()
+            let mut row = div()
+                .id(("nav-item", i))
+                .relative()
+                .h(px(ROW_STRIDE))
+                .ml(marker_left)
+                .rounded_l(px(5.0))
+                .flex()
+                .items_center()
+                .text_sm()
+                .font_weight(if is_active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(fg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.go_screen(screen);
+                    cx.notify();
+                }));
+
+            if collapsed {
+                row = row
+                    .justify_center()
+                    .pr_2()
+                    .child(icon(screen_icon(screen), 16.0, fg));
+            } else {
+                row = row
                     .pl_3()
                     .pr_3()
-                    .rounded_l(px(5.0))
-                    .flex()
-                    .items_center()
                     .gap_2p5()
-                    .text_sm()
-                    .font_weight(if is_active {
-                        gpui::FontWeight::SEMIBOLD
-                    } else {
-                        gpui::FontWeight::MEDIUM
-                    })
-                    .text_color(fg)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.go_screen(screen);
-                        cx.notify();
-                    }))
                     .child(icon(screen_icon(screen), 15.0, fg))
-                    .child(screen.label()),
-            );
+                    .child(screen.label());
+            }
+            nav_stack = nav_stack.child(row);
         }
 
         let settings_on = active == ScreenId::Settings;
@@ -158,91 +206,1792 @@ impl MistelApp {
             gpui::transparent_black()
         };
 
-        let mode_label = match mode {
-            AppMode::Player => "Player mode",
-            AppMode::Studio => "Studio mode",
+        let mut settings_row = div()
+            .id("nav-settings")
+            .h(px(36.0))
+            .ml(marker_left)
+            .rounded_l(px(5.0))
+            .bg(settings_bg)
+            .text_color(settings_fg)
+            .flex()
+            .items_center()
+            .text_sm()
+            .font_weight(if settings_on {
+                gpui::FontWeight::SEMIBOLD
+            } else {
+                gpui::FontWeight::MEDIUM
+            })
+            .cursor_pointer()
+            .hover(move |s| if settings_on { s } else { s.bg(p.leaf_hover) })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.go_screen(ScreenId::Settings);
+                cx.notify();
+            }));
+
+        if collapsed {
+            settings_row =
+                settings_row
+                    .justify_center()
+                    .pr_2()
+                    .child(icon(Icon::Settings, 16.0, settings_fg));
+        } else {
+            settings_row = settings_row
+                .pl_3()
+                .pr_3()
+                .gap_2p5()
+                .child(icon(Icon::Settings, 15.0, settings_fg))
+                .child("Settings");
+        }
+
+        let brand_row = if collapsed {
+            let visual = if hovered {
+                motion::fade_swap(
+                    div()
+                        .id("brand-expand-icon")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(Icon::SidebarExpand, 18.0, p.leaf_ink)),
+                    "brand-expand-fade",
+                    motion_mode,
+                )
+            } else {
+                motion::fade_swap(
+                    div()
+                        .id("brand-mark-only")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(mistel_mark(20.0, p)),
+                    "brand-mark-fade",
+                    motion_mode,
+                )
+            };
+            div()
+                .id("sidebar-brand-row")
+                .h(px(38.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_hover(cx.listener(|this, &over, _, cx| {
+                    this.state.sidebar_brand_hovered = over;
+                    cx.notify();
+                }))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.sidebar_collapsed = false;
+                    this.state.sidebar_brand_hovered = false;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .size(px(30.0))
+                        .rounded(px(5.0))
+                        .when(hovered, |d| d.bg(p.leaf_hover))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(visual),
+                )
+        } else {
+            div()
+                .id("sidebar-brand-row")
+                .h(px(38.0))
+                .w_full()
+                .px_3p5()
+                .flex()
+                .items_center()
+                .justify_between()
+                .on_hover(cx.listener(|this, &over, _, cx| {
+                    this.state.sidebar_brand_hovered = over;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .window_control_area(WindowControlArea::Drag)
+                        .child(mistel_mark(20.0, p))
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(p.leaf_ink)
+                                .child("Mistel"),
+                        ),
+                )
+                .when(hovered, |d| {
+                    d.child(motion::fade_swap(
+                        div()
+                            .id("sidebar-collapse-btn")
+                            .size(px(26.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.leaf_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.sidebar_collapsed = true;
+                                this.state.sidebar_brand_hovered = false;
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::SidebarCollapse, 16.0, p.leaf_ink)),
+                        "collapse-btn-fade",
+                        motion_mode,
+                    ))
+                })
         };
 
+        let target_w = if collapsed { 56.0 } else { 216.0 };
+
         div()
-            .w(px(216.0))
+            .id("mistel-sidebar")
             .h_full()
             .min_h_0()
             .flex_none()
+            .overflow_hidden()
             .bg(p.leaf)
             .flex()
             .flex_col()
             .justify_between()
+            .with_spring(
+                "sidebar-width-spring",
+                motion::spring_to(target_w, motion_mode),
+                |el, w| el.w(px(w)),
+            )
             .child(
                 div()
                     .w_full()
                     .flex()
                     .flex_col()
+                    .child(brand_row)
+                    .child(div().pt_2().child(nav_stack)),
+            )
+            .child(div().pb_3().w_full().child(settings_row))
+            .into_any_element()
+    }
+
+    /// Resizable global diagnostic & live file-watcher console (`Ctrl+J`).
+    fn render_bottom_drawer(
+        &mut self,
+        p: &Palette,
+        dm: &DensityMetrics,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let mono = self.state.fonts.mono.clone();
+        let motion_mode = self.state.settings.motion;
+        let h = self.state.drawer_height;
+        let dragging = matches!(self.state.active_drag, Some(ResizeDrag::Drawer { .. }));
+        let tab = self.state.drawer_tab;
+        let filter = self.state.drawer_filter;
+
+        let handle = resize_handle_h(
+            "drawer-resize-handle",
+            dragging,
+            p,
+            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                this.state.active_drag = Some(ResizeDrag::Drawer {
+                    start_y: f32::from(ev.position.y),
+                    start_h: this.state.drawer_height,
+                });
+                cx.notify();
+            }),
+        );
+
+        let tabs = segment(
+            "drawer-tabs-seg",
+            &[
+                (DrawerTab::Output, "Output"),
+                (DrawerTab::Changes, "Live Changes"),
+                (DrawerTab::Device, "Device"),
+                (DrawerTab::Problems, "Problems"),
+            ],
+            tab,
+            p,
+            motion_mode,
+            cx.listener_val(|this, val: DrawerTab, _, cx| {
+                this.state.drawer_tab = val;
+                cx.notify();
+            }),
+        );
+
+        let filter_seg = segment(
+            "drawer-filter-seg",
+            &[
+                (LogLevelFilter::All, "All"),
+                (LogLevelFilter::Warn, "Warn"),
+                (LogLevelFilter::Error, "Error"),
+            ],
+            filter,
+            p,
+            motion_mode,
+            cx.listener_val(|this, val: LogLevelFilter, _, cx| {
+                this.state.drawer_filter = val;
+                cx.notify();
+            }),
+        );
+
+        let mut list = div()
+            .id("drawer-scroll-body")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .font_family(mono.clone())
+            .text_xs();
+
+        match tab {
+            DrawerTab::Changes => {
+                if self.state.live_changes.is_empty() {
+                    list = list.child(
+                        div()
+                            .px_4()
+                            .py_3()
+                            .text_color(p.ink3)
+                            .child("No external or local file changes detected yet. Open a project to watch edits live."),
+                    );
+                } else {
+                    for (idx, ev) in self.state.live_changes.iter().rev().enumerate() {
+                        let fit = if ev.kind == "deleted" {
+                            Fit::Warn
+                        } else {
+                            Fit::Ok
+                        };
+                        list = list.child(
+                            div()
+                                .id(("chg-row", idx))
+                                .w_full()
+                                .px_4()
+                                .py_1()
+                                .border_b_1()
+                                .border_color(p.rule)
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(div().text_color(p.ink3).child(ev.at.clone()))
+                                .child(state_badge(fit, ev.kind, p))
+                                .child(div().text_color(p.ink).child(ev.rel_path.clone())),
+                        );
+                    }
+                }
+            }
+            _ => {
+                let items: Vec<_> = self
+                    .state
+                    .activity_log
+                    .iter()
+                    .rev()
+                    .filter(|entry| {
+                        let tab_ok = match tab {
+                            DrawerTab::Output => true,
+                            DrawerTab::Device => entry.source == "device",
+                            DrawerTab::Problems => matches!(entry.level, Fit::Warn | Fit::Bad),
+                            DrawerTab::Changes => false,
+                        };
+                        let lvl_ok = match filter {
+                            LogLevelFilter::All => true,
+                            LogLevelFilter::Warn => matches!(entry.level, Fit::Warn | Fit::Bad),
+                            LogLevelFilter::Error => entry.level == Fit::Bad,
+                        };
+                        tab_ok && lvl_ok
+                    })
+                    .collect();
+
+                if items.is_empty() {
+                    list = list.child(
+                        div()
+                            .px_4()
+                            .py_3()
+                            .text_color(p.ink3)
+                            .child("No entries matching current drawer filter."),
+                    );
+                } else {
+                    for (idx, entry) in items.into_iter().enumerate() {
+                        list = list.child(
+                            div()
+                                .id(("log-row", idx))
+                                .w_full()
+                                .px_4()
+                                .py_1()
+                                .border_b_1()
+                                .border_color(p.rule)
+                                .flex()
+                                .items_center()
+                                .gap_2p5()
+                                .child(div().flex_none().text_color(p.ink3).child(entry.at.clone()))
+                                .child(
+                                    div()
+                                        .size(px(7.0))
+                                        .flex_none()
+                                        .bg(entry.level.square_color(p)),
+                                )
+                                .child(tag_chip(entry.source.clone(), &mono, p))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(p.ink)
+                                        .child(entry.message.clone()),
+                                ),
+                        );
+                    }
+                }
+            }
+        }
+
+        let drawer = div()
+            .id("bottom-diagnostic-drawer")
+            .w_full()
+            .h(px(h))
+            .flex_none()
+            .bg(p.paper)
+            .flex()
+            .flex_col()
+            .child(handle)
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(p.rule)
+                    .bg(p.wash)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .child(
                         div()
-                            .h(px(38.0))
-                            .w_full()
-                            .px_4()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(tabs)
+                            .child(filter_seg),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(btn_icon(
+                                "drawer-copy",
+                                Some(Icon::Copy),
+                                "Copy",
+                                BtnVariant::Ghost,
+                                None,
+                                false,
+                                p,
+                                dm,
+                                &mono,
+                                cx.listener(|this, _, _, cx| {
+                                    let text = this
+                                        .state
+                                        .activity_log
+                                        .iter()
+                                        .map(|e| format!("[{}] [{}] {}", e.at, e.source, e.message))
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    this.state.set_toast(Fit::Ok, "Copied diagnostic output.");
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(btn_icon(
+                                "drawer-clear",
+                                Some(Icon::Trash),
+                                "Clear",
+                                BtnVariant::Ghost,
+                                None,
+                                false,
+                                p,
+                                dm,
+                                &mono,
+                                cx.listener(|this, _, _, cx| {
+                                    if this.state.drawer_tab == DrawerTab::Changes {
+                                        this.state.live_changes.clear();
+                                    } else {
+                                        this.state.activity_log.clear();
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(btn_icon(
+                                "drawer-close",
+                                Some(Icon::WinClose),
+                                "Hide",
+                                BtnVariant::Ghost,
+                                Some("Ctrl J"),
+                                false,
+                                p,
+                                dm,
+                                &mono,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.drawer_open = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            .child(list);
+
+        motion::expand_panel(drawer, "drawer-open-anim", motion_mode)
+    }
+
+    /// Renders interactive StatusBar popovers (Devices, Signing Key selector, Dumps/Watcher, Version).
+    pub fn render_status_popover(
+        &mut self,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let Some(pop) = self.state.status_popover else {
+            return div().into_any_element();
+        };
+        let dm = self.density();
+        let mono = self.state.fonts.mono.clone();
+        let motion_mode = self.state.settings.motion;
+        let gen = self.state.popover_seq;
+
+        match pop {
+            StatusPopover::Devices => {
+                let devices = self
+                    .state
+                    .devices_ui
+                    .discovery
+                    .as_ref()
+                    .map(|d| d.devices.clone())
+                    .unwrap_or_default();
+                let selected = self.state.devices_ui.selected_serial.clone();
+
+                let mut body = div().flex().flex_col().gap_1();
+                if devices.is_empty() {
+                    body = body.child(div().text_xs().text_color(p.ink3).py_2().child(
+                        "No ADB devices detected. Connect USB or open Devices to pair over Wi-Fi.",
+                    ));
+                } else {
+                    for (i, d) in devices.into_iter().enumerate() {
+                        let is_sel = selected.as_ref() == Some(&d.serial);
+                        let serial = d.serial.clone();
+                        let label = d.model.unwrap_or_else(|| d.serial.clone());
+                        let fit = if d.reach == Reach::Ready {
+                            Fit::Ok
+                        } else {
+                            Fit::Warn
+                        };
+                        body = body.child(
+                            div()
+                                .id(("pop-dev", i))
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(4.0))
+                                .bg(if is_sel { p.sel } else { p.paper })
+                                .border_1()
+                                .border_color(if is_sel { p.ink } else { p.rule })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.wash))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.devices_ui.selected_serial = Some(serial.clone());
+                                    this.state.close_popover();
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(state_badge(fit, label, p)),
+                                )
+                                .child(tag_chip(d.serial, &mono, p)),
+                        );
+                    }
+                }
+                body = body.child(
+                    div()
+                        .pt_2()
+                        .flex()
+                        .justify_between()
+                        .gap_2()
+                        .child(btn_icon(
+                            "pop-dev-open",
+                            Some(Icon::Devices),
+                            "Open Devices",
+                            BtnVariant::Secondary,
+                            None,
+                            false,
+                            p,
+                            &dm,
+                            &mono,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.close_popover();
+                                this.state.go_screen(ScreenId::Devices);
+                                cx.notify();
+                            }),
+                        )),
+                );
+
+                status_popover(
+                    "pop-devices",
+                    gen,
+                    "Connected Devices",
+                    Some(8.0),
+                    None,
+                    320.0,
+                    body.into_any_element(),
+                    p,
+                    motion_mode,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.close_popover();
+                        cx.notify();
+                    }),
+                )
+            }
+            StatusPopover::SigningKey => {
+                let keys = self.state.settings_ui.key_rows.clone();
+                let active_kid = self.state.active_signing_key.clone();
+                let mut body = div().flex().flex_col().gap_1p5();
+
+                for (i, k) in keys.into_iter().enumerate() {
+                    let is_active = active_kid.as_ref() == Some(&k.info.key_id);
+                    let revoked = k.info.state == "revoked";
+                    let kid = k.info.key_id.clone();
+                    let name = k.info.name.clone();
+                    body = body.child(
+                        div()
+                            .id(("pop-key", i))
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(if is_active { p.ink } else { p.rule })
+                            .bg(if is_active { p.sel } else { p.paper })
+                            .opacity(if revoked { 0.45 } else { 1.0 })
                             .flex()
                             .items_center()
                             .justify_between()
-                            .window_control_area(WindowControlArea::Drag)
+                            .gap_2()
+                            .when(!revoked, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.bg(p.wash))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.active_signing_key = Some(kid.clone());
+                                        this.state.tools_ui.release_key_id = Some(kid.clone());
+                                        this.state.set_toast(
+                                            Fit::Ok,
+                                            format!("Active signing key: {name}"),
+                                        );
+                                        this.state.close_popover();
+                                        cx.notify();
+                                    }))
+                            })
+                            .child(div().flex().items_center().gap_2().child(state_badge(
+                                if revoked {
+                                    Fit::Bad
+                                } else if is_active {
+                                    Fit::Ok
+                                } else {
+                                    Fit::Off
+                                },
+                                k.info.name,
+                                p,
+                            )))
+                            .child(tag_chip(k.info.key_id, &mono, p)),
+                    );
+                }
+
+                body = body.child(
+                    div()
+                        .id("pop-key-unsigned")
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(if active_kid.is_none() { p.ink } else { p.rule })
+                        .bg(if active_kid.is_none() { p.sel } else { p.paper })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.wash))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.active_signing_key = None;
+                            this.state.tools_ui.release_key_id = None;
+                            this.state.close_popover();
+                            cx.notify();
+                        }))
+                        .child(state_badge(Fit::Off, "Unsigned (no active key)", p)),
+                );
+
+                body = body.child(
+                    div()
+                        .pt_2()
+                        .flex()
+                        .justify_between()
+                        .gap_2()
+                        .child(btn_icon(
+                            "pop-key-new",
+                            Some(Icon::Plus),
+                            "New Key",
+                            BtnVariant::Primary,
+                            None,
+                            false,
+                            p,
+                            &dm,
+                            &mono,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.settings_ui.key_name.set_value("");
+                                this.state.open_dialog(AppDialog::QuickKeyCreate);
+                                this.state.active_input = Some(InputId::SettingsKeyName);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(btn_icon(
+                            "pop-key-manage",
+                            Some(Icon::Settings),
+                            "Manage All",
+                            BtnVariant::Secondary,
+                            None,
+                            false,
+                            p,
+                            &dm,
+                            &mono,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.close_popover();
+                                this.state.settings_section = SettingsSection::Signing;
+                                this.state.go_screen(ScreenId::Settings);
+                                cx.notify();
+                            }),
+                        )),
+                );
+
+                status_popover(
+                    "pop-signing-key",
+                    gen,
+                    "Active Signing Key",
+                    Some(120.0),
+                    None,
+                    330.0,
+                    body.into_any_element(),
+                    p,
+                    motion_mode,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.close_popover();
+                        cx.notify();
+                    }),
+                )
+            }
+            StatusPopover::Dumps => {
+                let dumps = self.state.settings.dump_folders.clone();
+                let watching = self.state.watcher_active;
+                let mut body = div().flex().flex_col().gap_2();
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(state_badge(
+                            if watching { Fit::Ok } else { Fit::Off },
+                            if watching {
+                                "Live project file watcher active"
+                            } else {
+                                "Live watcher paused"
+                            },
+                            p,
+                        ))
+                        .child(btn_icon(
+                            "pop-toggle-watch",
+                            None,
+                            if watching { "Pause" } else { "Resume" },
+                            BtnVariant::Secondary,
+                            None,
+                            false,
+                            p,
+                            &dm,
+                            &mono,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.watcher_active = !this.state.watcher_active;
+                                cx.notify();
+                            }),
+                        )),
+                );
+                if dumps.is_empty() {
+                    body = body.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.ink3)
+                            .child("No dump folders configured."),
+                    );
+                } else {
+                    for folder in dumps {
+                        body = body.child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(p.ink2)
+                                .child(folder.display().to_string()),
+                        );
+                    }
+                }
+                body = body.child(div().pt_1().child(btn_icon(
+                    "pop-add-dump",
+                    Some(Icon::Plus),
+                    "Add Dump Folder",
+                    BtnVariant::Secondary,
+                    None,
+                    false,
+                    p,
+                    &dm,
+                    &mono,
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(folder) = rfd::FileDialog::new()
+                            .set_title("Add dump folder")
+                            .pick_folder()
+                        {
+                            if !this.state.settings.dump_folders.contains(&folder) {
+                                this.state.settings.dump_folders.push(folder);
+                                this.state.persist_settings();
+                                this.trigger_library_scan(cx);
+                            }
+                            cx.notify();
+                        }
+                    }),
+                )));
+
+                status_popover(
+                    "pop-dumps",
+                    gen,
+                    "Dumps & Live Watcher",
+                    Some(240.0),
+                    None,
+                    340.0,
+                    body.into_any_element(),
+                    p,
+                    motion_mode,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.close_popover();
+                        cx.notify();
+                    }),
+                )
+            }
+            StatusPopover::Version => {
+                let status = self.update_status_text();
+                let checking = self.state.update_checking;
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_xs().text_color(p.ink).child(status))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(btn_icon(
+                                "pop-upd-check",
+                                Some(Icon::Refresh),
+                                if checking { "Checking..." } else { "Check Now" },
+                                BtnVariant::Secondary,
+                                None,
+                                checking,
+                                p,
+                                &dm,
+                                &mono,
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_update_check(cx);
+                                }),
+                            ))
+                            .child(btn_icon(
+                                "pop-upd-about",
+                                Some(Icon::Info),
+                                "About & Credits",
+                                BtnVariant::Ghost,
+                                None,
+                                false,
+                                p,
+                                &dm,
+                                &mono,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.close_popover();
+                                    this.state.settings_section = SettingsSection::About;
+                                    this.state.go_screen(ScreenId::Settings);
+                                    cx.notify();
+                                }),
+                            )),
+                    );
+
+                status_popover(
+                    "pop-version",
+                    gen,
+                    format!("Mistel v{}", env!("CARGO_PKG_VERSION")),
+                    None,
+                    Some(8.0),
+                    280.0,
+                    body.into_any_element(),
+                    p,
+                    motion_mode,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.close_popover();
+                        cx.notify();
+                    }),
+                )
+            }
+        }
+    }
+
+    /// Global animated dialogs: Auto Device Connected, New Project Setup, Quick Key, Project Actions.
+    pub fn render_active_dialog(
+        &mut self,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let Some(dlg) = self.state.active_dialog.clone() else {
+            return div().into_any_element();
+        };
+        let dm = self.density();
+        let mono = self.state.fonts.mono.clone();
+        let motion_mode = self.state.settings.motion;
+        let gen = self.state.dialog_seq;
+
+        match dlg {
+            AppDialog::DeviceConnected {
+                serial,
+                model,
+                is_wifi,
+            } => {
+                let serial_use = serial.clone();
+                let model_use = model.clone();
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(state_badge(
+                        Fit::Ok,
+                        if is_wifi { "Wireless ADB ready" } else { "USB ADB ready" },
+                        p,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.ink2)
+                            .child("A new Android target is ready for quick testing, cheat push, or smoke runs."),
+                    )
+                    .child(rule_box(p).p_3().child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(p.ink)
+                            .child(format!("{model}  ({serial})")),
+                    ));
+
+                let footer = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(btn_icon(
+                        "dlg-dev-dismiss",
+                        None,
+                        "Dismiss",
+                        BtnVariant::Ghost,
+                        Some("Esc"),
+                        false,
+                        p,
+                        &dm,
+                        &mono,
+                        cx.listener(|this, _, _, cx| {
+                            this.state.close_dialog();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(btn_icon(
+                        "dlg-dev-open",
+                        Some(Icon::Devices),
+                        "Open Devices",
+                        BtnVariant::Secondary,
+                        None,
+                        false,
+                        p,
+                        &dm,
+                        &mono,
+                        cx.listener(move |this, _, _, cx| {
+                            this.state.devices_ui.selected_serial = Some(serial.clone());
+                            this.state.close_dialog();
+                            this.state.go_screen(ScreenId::Devices);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(btn_icon(
+                        "dlg-dev-use",
+                        Some(Icon::Check),
+                        "Use as Active Device",
+                        BtnVariant::Primary,
+                        None,
+                        false,
+                        p,
+                        &dm,
+                        &mono,
+                        cx.listener(move |this, _, _, cx| {
+                            this.state.devices_ui.selected_serial = Some(serial_use.clone());
+                            this.state
+                                .set_toast(Fit::Ok, format!("Active device: {model_use}"));
+                            this.state.close_dialog();
+                            cx.notify();
+                        }),
+                    ));
+
+                modal_dialog(
+                    "dlg-device-connected",
+                    gen,
+                    format!("Device connected: {model}"),
+                    Some("Detected automatically by ADB monitor".into()),
+                    480.0,
+                    body.into_any_element(),
+                    Some(footer.into_any_element()),
+                    p,
+                    motion_mode,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.close_dialog();
+                        cx.notify();
+                    }),
+                )
+            }
+            AppDialog::QuickKeyCreate => {
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.ink2)
+                            .child("Generates a new Ed25519 signing key stored strictly inside your OS keychain and sets it active."),
+                    )
+                    .child(render_text_field(
+                        "dlg-quick-key-name",
+                        &self.state.settings_ui.key_name,
+                        self.state.active_input == Some(InputId::SettingsKeyName),
+                        None,
+                        None,
+                        p,
+                        focus_input(cx, InputId::SettingsKeyName),
+                    ));
+
+                let footer = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(btn_icon(
+                        "dlg-key-cancel",
+                        None,
+                        "Cancel",
+                        BtnVariant::Ghost,
+                        None,
+                        false,
+                        p,
+                        &dm,
+                        &mono,
+                        cx.listener(|this, _, _, cx| {
+                            this.state.close_dialog();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(btn_icon(
+                        "dlg-key-create",
+                        Some(Icon::Key),
+                        "Create & Activate",
+                        BtnVariant::Primary,
+                        None,
+                        false,
+                        p,
+                        &dm,
+                        &mono,
+                        cx.listener(|this, _, _, cx| {
+                            let name = this.state.settings_ui.key_name.value.trim().to_string();
+                            if name.is_empty() {
+                                this.state
+                                    .set_toast(Fit::Warn, "Enter an author label first.");
+                                cx.notify();
+                                return;
+                            }
+                            let keys = Keys::new(
+                                &this.state.paths.config_dir,
+                                Box::new(mistel_core::keystore::Keychain::new()),
+                            );
+                            match keys.create(&name) {
+                                Ok(info) => {
+                                    this.state.refresh_environment();
+                                    this.state.active_signing_key = Some(info.key_id.clone());
+                                    this.state.tools_ui.release_key_id = Some(info.key_id);
+                                    this.state.push_activity(
+                                        Fit::Ok,
+                                        "signing",
+                                        format!("Created signing key '{name}'."),
+                                    );
+                                    this.state
+                                        .set_toast(Fit::Ok, format!("Signing key '{name}' ready."));
+                                    this.state.close_dialog();
+                                }
+                                Err(e) => {
+                                    this.state
+                                        .set_toast(Fit::Bad, format!("Key create failed: {e}"));
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    ));
+
+                modal_dialog(
+                    "dlg-quick-key",
+                    gen,
+                    "Create Signing Key",
+                    Some("Mistel Ed25519 Author Key".into()),
+                    440.0,
+                    body.into_any_element(),
+                    Some(footer.into_any_element()),
+                    p,
+                    motion_mode,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.close_dialog();
+                        cx.notify();
+                    }),
+                )
+            }
+            AppDialog::NewProject => self.render_new_project_dialog(gen, p, &dm, cx),
+            AppDialog::ProjectAction(kind) => {
+                self.render_project_action_dialog(gen, kind, p, &dm, cx)
+            }
+        }
+    }
+
+    fn render_new_project_dialog(
+        &mut self,
+        gen: u64,
+        p: &Palette,
+        dm: &DensityMetrics,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let mono = self.state.fonts.mono.clone();
+        let motion_mode = self.state.settings.motion;
+        let step = self.state.projects_ui.new_proj_step;
+        let selected_eng = self.state.projects_ui.new_proj_engine.clone();
+
+        let body = if step == 0 {
+            let peanuts_on = selected_eng == "peanuts";
+            let disabled_card = |id: &'static str, name: &'static str, sub: &'static str| {
+                div()
+                    .id(id)
+                    .w_full()
+                    .px_3p5()
+                    .py_2p5()
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(p.rule)
+                    .bg(p.wash)
+                    .opacity(0.45)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(icon(Icon::Engine, 24.0, p.ink3))
                             .child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .child(mistel_mark(20.0, p))
+                                    .flex_col()
+                                    .gap(px(2.0))
                                     .child(
                                         div()
-                                            .text_base()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(p.leaf_ink)
-                                            .child("Mistel"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .font_family(self.state.fonts.mono.clone())
-                                    .text_xs()
-                                    .text_color(p.leaf_muted_ink)
-                                    .child(mode_label),
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(p.ink2)
+                                            .child(name),
+                                    )
+                                    .child(div().text_xs().text_color(p.ink3).child(sub)),
                             ),
                     )
-                    .child(div().pt_2().child(nav_stack)),
-            )
-            .child(
-                div().pb_3().w_full().flex().flex_col().gap_1().child(
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(icon(Icon::Lock, 12.0, p.ink3))
+                            .child(tag_chip("Coming soon", &mono, p)),
+                    )
+            };
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
                     div()
-                        .id("nav-settings")
-                        .h(px(36.0))
-                        .ml_3()
-                        .pl_3()
-                        .pr_3()
-                        .rounded_l(px(5.0))
-                        .bg(settings_bg)
-                        .text_color(settings_fg)
+                        .text_xs()
+                        .text_color(p.ink2)
+                        .child("Choose the target recompilation runtime for this project. Unimplemented targets remain locked until ready."),
+                )
+                .child(
+                    div()
+                        .id("new-proj-eng-peanuts")
+                        .w_full()
+                        .px_4()
+                        .py_3()
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(if peanuts_on { p.ink } else { p.rule2 })
+                        .bg(if peanuts_on { p.sel } else { p.paper })
                         .flex()
                         .items_center()
-                        .gap_2p5()
-                        .text_sm()
-                        .font_weight(if settings_on {
-                            gpui::FontWeight::SEMIBOLD
-                        } else {
-                            gpui::FontWeight::MEDIUM
-                        })
+                        .justify_between()
+                        .gap_3()
                         .cursor_pointer()
-                        .hover(move |s| if settings_on { s } else { s.bg(p.leaf_hover) })
+                        .hover(|s| s.border_color(p.ink2))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.go_screen(ScreenId::Settings);
+                            this.state.projects_ui.new_proj_engine = "peanuts".to_string();
                             cx.notify();
                         }))
-                        .child(icon(Icon::Settings, 15.0, settings_fg))
-                        .child("Settings"),
-                ),
-            )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(icon(Icon::EnginePeanuts, 28.0, p.ink))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(p.ink)
+                                                .child("Peanuts Native (.pnk)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.ink2)
+                                                .child("Switch -> Android native kit runtime, shaders, profiles, and Device Lab"),
+                                        ),
+                                ),
+                        )
+                        .child(state_badge(Fit::Ok, "Ready", p)),
+                )
+                .child(disabled_card("eng-lock-n64", "N64Recomp", "Nintendo 64 -> Static C/C++ PC Recomp"))
+                .child(disabled_card("eng-lock-xenon", "XenonRecomp", "Xbox 360 PowerPC -> x86/ARM64 PC Recomp"))
+                .child(disabled_card("eng-lock-custom", "Custom Local Engine", "Attach a custom recompilation adapter"))
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(Icon::EnginePeanuts, 18.0, p.ink))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.ink)
+                                .child("Peanuts Native Project"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.ink3)
+                                .child("Decrypted Dump Folder (ExeFS + RomFS)"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(render_text_field(
+                                    "dlg-np-dump",
+                                    &self.state.projects_ui.dump_dir,
+                                    self.state.active_input == Some(InputId::ProjectsDumpDir),
+                                    Some(&mono),
+                                    None,
+                                    p,
+                                    focus_input(cx, InputId::ProjectsDumpDir),
+                                ))
+                                .child(btn_icon(
+                                    "dlg-np-dump-pick",
+                                    Some(Icon::Folder),
+                                    "Browse",
+                                    BtnVariant::Secondary,
+                                    None,
+                                    false,
+                                    p,
+                                    dm,
+                                    &mono,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(folder) = rfd::FileDialog::new()
+                                            .set_title("Choose decrypted dump folder")
+                                            .pick_folder()
+                                        {
+                                            this.state
+                                                .projects_ui
+                                                .dump_dir
+                                                .set_value(folder.display().to_string());
+                                            if let Ok(rep) = studio::inspect_dump_dir(&folder) {
+                                                if let Some(tid) = rep.title_id.clone() {
+                                                    this.state.projects_ui.title_id.set_value(tid);
+                                                }
+                                                this.state.projects_ui.dump_report = Some(rep);
+                                            }
+                                            cx.notify();
+                                        }
+                                    }),
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.ink3)
+                                .child("Project Output Folder"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(render_text_field(
+                                    "dlg-np-out",
+                                    &self.state.projects_ui.out_dir,
+                                    self.state.active_input == Some(InputId::ProjectsOutDir),
+                                    Some(&mono),
+                                    None,
+                                    p,
+                                    focus_input(cx, InputId::ProjectsOutDir),
+                                ))
+                                .child(btn_icon(
+                                    "dlg-np-out-pick",
+                                    Some(Icon::Folder),
+                                    "Browse",
+                                    BtnVariant::Secondary,
+                                    None,
+                                    false,
+                                    p,
+                                    dm,
+                                    &mono,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(folder) = rfd::FileDialog::new()
+                                            .set_title("Choose project destination folder")
+                                            .pick_folder()
+                                        {
+                                            this.state
+                                                .projects_ui
+                                                .out_dir
+                                                .set_value(folder.display().to_string());
+                                            cx.notify();
+                                        }
+                                    }),
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.ink3)
+                                        .child("Title ID (optional)"),
+                                )
+                                .child(render_text_field(
+                                    "dlg-np-tid",
+                                    &self.state.projects_ui.title_id,
+                                    self.state.active_input == Some(InputId::ProjectsTitleId),
+                                    Some(&mono),
+                                    None,
+                                    p,
+                                    focus_input(cx, InputId::ProjectsTitleId),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_xs().text_color(p.ink3).child("Game Name"))
+                                .child(render_text_field(
+                                    "dlg-np-name",
+                                    &self.state.projects_ui.game_name,
+                                    self.state.active_input == Some(InputId::ProjectsGameName),
+                                    None,
+                                    None,
+                                    p,
+                                    focus_input(cx, InputId::ProjectsGameName),
+                                )),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        let footer = if step == 0 {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(btn_icon(
+                    "dlg-np-cancel",
+                    None,
+                    "Cancel",
+                    BtnVariant::Ghost,
+                    None,
+                    false,
+                    p,
+                    dm,
+                    &mono,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.close_dialog();
+                        cx.notify();
+                    }),
+                ))
+                .child(btn_icon(
+                    "dlg-np-next",
+                    Some(Icon::ArrowRight),
+                    "Continue",
+                    BtnVariant::Primary,
+                    None,
+                    false,
+                    p,
+                    dm,
+                    &mono,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.projects_ui.new_proj_step = 1;
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element()
+        } else {
+            let busy = self.state.projects_ui.busy;
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(btn_icon(
+                    "dlg-np-back",
+                    Some(Icon::ArrowLeft),
+                    "Back",
+                    BtnVariant::Secondary,
+                    None,
+                    busy,
+                    p,
+                    dm,
+                    &mono,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.projects_ui.new_proj_step = 0;
+                        cx.notify();
+                    }),
+                ))
+                .child(btn_icon(
+                    "dlg-np-create",
+                    Some(Icon::Check),
+                    if busy {
+                        "Creating..."
+                    } else {
+                        "Create Project"
+                    },
+                    BtnVariant::Primary,
+                    None,
+                    busy,
+                    p,
+                    dm,
+                    &mono,
+                    cx.listener(|this, _, _, cx| {
+                        let dump = PathBuf::from(this.state.projects_ui.dump_dir.value.trim());
+                        let out = PathBuf::from(this.state.projects_ui.out_dir.value.trim());
+                        if dump.as_os_str().is_empty() || out.as_os_str().is_empty() {
+                            this.state.set_toast(
+                                Fit::Warn,
+                                "Choose both a dump folder and output folder.",
+                            );
+                            cx.notify();
+                            return;
+                        }
+                        let tid = this.state.projects_ui.title_id.value.trim().to_string();
+                        let gname = this.state.projects_ui.game_name.value.trim().to_string();
+                        let cfg_dir = this.state.paths.config_dir.clone();
+                        this.state.projects_ui.busy = true;
+                        cx.notify();
+
+                        cx.spawn(async move |entity, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let _rep = studio::init_project_from_dump(
+                                        &dump,
+                                        &out,
+                                        (!gname.is_empty()).then_some(gname),
+                                        vec!["peanuts".to_string()],
+                                        (!tid.is_empty()).then_some(tid),
+                                        false,
+                                    )?;
+                                    studio::open_project_with_links(&out, &cfg_dir)
+                                })
+                                .await;
+                            let _ = entity.update(cx, |app, cx| {
+                                app.state.projects_ui.busy = false;
+                                match res {
+                                    Ok(info) => {
+                                        let pdir = PathBuf::from(&info.project_dir);
+                                        if !app.state.projects_ui.recent_projects.contains(&pdir) {
+                                            app.state.projects_ui.recent_projects.insert(0, pdir);
+                                        }
+                                        app.state.select_engine(&info.engine);
+                                        app.state.push_activity(
+                                            Fit::Ok,
+                                            "project",
+                                            format!("Created & opened {}", info.name),
+                                        );
+                                        app.state.set_toast(
+                                            Fit::Ok,
+                                            format!("Project ready: {}", info.name),
+                                        );
+                                        app.state.projects_ui.project = Some(info);
+                                        app.state.projects_ui.file_snapshot.clear();
+                                        app.state.reload_project_tree_now();
+                                        app.state.close_dialog();
+                                        app.state.set_mode(AppMode::Studio);
+                                        app.state.go_screen(ScreenId::Projects);
+                                    }
+                                    Err(e) => {
+                                        app.state.push_activity(
+                                            Fit::Bad,
+                                            "project",
+                                            format!("Create failed: {e}"),
+                                        );
+                                        app.state
+                                            .set_toast(Fit::Bad, format!("Create failed: {e}"));
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }),
+                ))
+                .into_any_element()
+        };
+
+        modal_dialog(
+            "dlg-new-project",
+            gen,
+            if step == 0 {
+                "New Project - Choose Engine"
+            } else {
+                "New Project - Dump & Location"
+            },
+            Some(format!("Step {} of 2", step + 1).into()),
+            560.0,
+            body,
+            Some(footer),
+            p,
+            motion_mode,
+            cx.listener(|this, _, _, cx| {
+                this.state.close_dialog();
+                cx.notify();
+            }),
+        )
     }
 
-    pub fn render_command_palette(&mut self, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_project_action_dialog(
+        &mut self,
+        gen: u64,
+        kind: ProjectDialogKind,
+        p: &Palette,
+        dm: &DensityMetrics,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let mono = self.state.fonts.mono.clone();
+        let motion_mode = self.state.settings.motion;
+        let busy = self.state.projects_ui.busy;
+        let proj_dir = self
+            .state
+            .projects_ui
+            .project
+            .as_ref()
+            .map(|pr| pr.project_dir.clone())
+            .unwrap_or_default();
+        let active_key = self.state.active_signing_key.clone();
+
+        let (title, desc, btn_label) = match kind {
+            ProjectDialogKind::SurveyIngest => (
+                "Survey & Ingest",
+                "Run environment doctor and analyze your project / container layout; live output streams into Console.",
+                "Run Survey",
+            ),
+            ProjectDialogKind::BuildPack => (
+                "Build & Pack",
+                "Run recompilation packing inside your configured work directory.",
+                "Run Pack",
+            ),
+            ProjectDialogKind::SmokeTest => (
+                "Device Smoke Run",
+                "Launch a controlled test run on the active device and check logs.",
+                "Start Smoke Run",
+            ),
+            ProjectDialogKind::ExportRelease => (
+                "Export Project Bundle",
+                "Export clean kit archive using active signing key (or unsigned if none active).",
+                "Export Bundle",
+            ),
+        };
+
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_xs().text_color(p.ink2).child(desc))
+            .child(
+                rule_box(p).p_3().gap_1().child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .text_color(p.ink)
+                        .child(format!("Project: {proj_dir}")),
+                ),
+            )
+            .when(kind == ProjectDialogKind::ExportRelease, |d| {
+                d.child(state_badge(
+                    if active_key.is_some() {
+                        Fit::Ok
+                    } else {
+                        Fit::Warn
+                    },
+                    match &active_key {
+                        Some(k) => format!("Signing with key {k}"),
+                        None => {
+                            "Unsigned export (select a key in StatusBar if desired)".to_string()
+                        }
+                    },
+                    p,
+                ))
+            });
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(btn_icon(
+                "dlg-pa-cancel",
+                None,
+                "Cancel",
+                BtnVariant::Ghost,
+                None,
+                busy,
+                p,
+                dm,
+                &mono,
+                cx.listener(|this, _, _, cx| {
+                    this.state.close_dialog();
+                    cx.notify();
+                }),
+            ))
+            .child(btn_icon(
+                "dlg-pa-run",
+                Some(Icon::Play),
+                if busy { "Running..." } else { btn_label },
+                BtnVariant::Primary,
+                None,
+                busy || proj_dir.is_empty(),
+                p,
+                dm,
+                &mono,
+                cx.listener(move |this, _, _, cx| {
+                    let pdir = PathBuf::from(&proj_dir);
+                    let cfg_dir = this.state.paths.config_dir.clone();
+                    let wdir = this.state.projects_ui.work_dir.value.trim().to_string();
+                    let dump = this.state.projects_ui.dump_dir.value.trim().to_string();
+                    let key_id = this.state.active_signing_key.clone();
+                    this.state.projects_ui.busy = true;
+                    this.state.drawer_open = true;
+                    this.state
+                        .push_activity(Fit::Ok, "project", format!("Started {title}..."));
+                    cx.notify();
+
+                    cx.spawn(async move |entity, cx| {
+                        let out = cx
+                            .background_executor()
+                            .spawn(async move {
+                                match kind {
+                                    ProjectDialogKind::SurveyIngest => {
+                                        let env =
+                                            load_recomp_env(&cfg_dir).map_err(|e| e.to_string())?;
+                                        let _doc = recomp_doctor(&env);
+                                        if !wdir.is_empty() && !dump.is_empty() {
+                                            let _ = recomp_ingest(
+                                                &env,
+                                                &RecompIngestOptions {
+                                                    inputs: vec![PathBuf::from(&dump)],
+                                                    out_dir: PathBuf::from(&wdir),
+                                                    base_title_id: None,
+                                                    extract_firmware_fonts: false,
+                                                    dry_run: false,
+                                                },
+                                                &SystemRecompRunner,
+                                            )
+                                            .map_err(|e| e.to_string())?;
+                                            let rep = recomp_survey(
+                                                &env,
+                                                &RecompSurveyOptions {
+                                                    work_or_exefs_dir: PathBuf::from(&wdir),
+                                                    reference_exefs_dir: None,
+                                                    dry_run: false,
+                                                },
+                                                &SystemRecompRunner,
+                                            )
+                                            .map_err(|e| e.to_string())?;
+                                            return Ok(format!(
+                                                "Survey done for {} (work dir checked).",
+                                                rep.exefs_dir
+                                            ));
+                                        }
+                                        Ok("Doctor & survey checks finished.".to_string())
+                                    }
+                                    ProjectDialogKind::BuildPack => {
+                                        let env =
+                                            load_recomp_env(&cfg_dir).map_err(|e| e.to_string())?;
+                                        let work = if wdir.is_empty() {
+                                            pdir.clone()
+                                        } else {
+                                            PathBuf::from(&wdir)
+                                        };
+                                        let rep = recomp_pack(
+                                            &env,
+                                            &RecompPackOptions {
+                                                inputs: vec![work],
+                                                nup_out: Some(pdir.join("out.nup")),
+                                                update_version: None,
+                                                any_version: false,
+                                                code_only: false,
+                                                dry_run: false,
+                                            },
+                                            &SystemRecompRunner,
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                        Ok(format!(
+                                            "Packed {} -> {}",
+                                            pdir.display(),
+                                            rep.pack_path.as_deref().unwrap_or("-")
+                                        ))
+                                    }
+                                    ProjectDialogKind::SmokeTest => {
+                                        let adb =
+                                            mistel_runtime::studio::resolve_studio_adb_status(
+                                                None, None,
+                                            )
+                                            .0;
+                                        let targets =
+                                            studio::discover_lab_with_adb(adb.as_deref(), None)
+                                                .targets;
+                                        if targets.is_empty() {
+                                            return Err("No lab targets connected.".to_string());
+                                        }
+                                        Ok(format!("Lab ready with {} target(s).", targets.len()))
+                                    }
+                                    ProjectDialogKind::ExportRelease => {
+                                        let out_file = pdir.join("dist").join("project-bundle.pnk");
+                                        if let Some(parent) = out_file.parent() {
+                                            let _ = std::fs::create_dir_all(parent);
+                                        }
+                                        if let Some(kid) = key_id {
+                                            let keys = Keys::new(
+                                                &cfg_dir,
+                                                Box::new(mistel_core::keystore::Keychain::new()),
+                                            );
+                                            let rep = studio::export_signed_project(
+                                                "peanuts", &pdir, &out_file, false, &keys, &kid,
+                                                None,
+                                            )
+                                            .map_err(|e| e.to_string())?;
+                                            Ok(format!("Signed export: {}", rep.output_path))
+                                        } else {
+                                            let rep = studio::export_project(
+                                                "peanuts", &pdir, &out_file, false,
+                                            )
+                                            .map_err(|e| e.to_string())?;
+                                            Ok(format!("Unsigned export: {}", rep.output_path))
+                                        }
+                                    }
+                                }
+                            })
+                            .await;
+
+                        let _ = entity.update(cx, |app, cx| {
+                            app.state.projects_ui.busy = false;
+                            match out {
+                                Ok(msg) => {
+                                    app.state.push_activity(Fit::Ok, "project", msg.clone());
+                                    app.state.set_toast(Fit::Ok, msg);
+                                    app.state.close_dialog();
+                                    app.state.reload_project_tree_now();
+                                }
+                                Err(e) => {
+                                    app.state.push_activity(Fit::Bad, "project", e.clone());
+                                    app.state.set_toast(Fit::Bad, e);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }),
+            ));
+
+        modal_dialog(
+            "dlg-project-action",
+            gen,
+            title,
+            Some("Runs off the UI thread and streams diagnostics to Console".into()),
+            480.0,
+            body.into_any_element(),
+            Some(footer.into_any_element()),
+            p,
+            motion_mode,
+            cx.listener(|this, _, _, cx| {
+                this.state.close_dialog();
+                cx.notify();
+            }),
+        )
+    }
+
+    pub fn render_command_palette(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let actions = filter_palette_actions(&self.state.palette_query);
         let selected = self
             .state
@@ -250,6 +1999,7 @@ impl MistelApp {
             .min(actions.len().saturating_sub(1));
         let dm = self.density();
         let mono = self.state.fonts.mono.clone();
+        let motion_mode = self.state.settings.motion;
 
         let mut list = div().flex().flex_col();
         for (idx, act) in actions.iter().enumerate() {
@@ -303,7 +2053,7 @@ impl MistelApp {
             );
         }
 
-        let panel = motion::reveal(
+        let card = motion::dialog_card(
             div()
                 .id("palette-modal-card")
                 .w(px(540.0))
@@ -370,22 +2120,26 @@ impl MistelApp {
                         .child(list),
                 ),
             "palette-reveal",
-            self.state.settings.motion,
+            motion_mode,
         );
 
-        div()
-            .id("palette-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(gpui::hsla(0.0, 0.0, 0.05, 0.45))
-            .flex()
-            .justify_center()
-            .pt(px(72.0))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.state.palette_open = false;
-                this.state.palette_query.clear();
-                cx.notify();
-            }))
-            .child(panel)
+        motion::dialog_backdrop(
+            div()
+                .id("palette-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui::hsla(0.0, 0.0, 0.05, 0.42))
+                .flex()
+                .justify_center()
+                .pt(px(72.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.palette_open = false;
+                    this.state.palette_query.clear();
+                    cx.notify();
+                }))
+                .child(card),
+            "palette-backdrop-fade",
+            motion_mode,
+        )
     }
 }

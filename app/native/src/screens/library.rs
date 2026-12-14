@@ -7,13 +7,14 @@ use mistel_runtime::settings::{AppMode, Target};
 
 use crate::app::MistelApp;
 use crate::components::{
-    btn_icon, fit_strip, inspector_shell, kv_row, list_row, page_head, row_line_icon, rule_box,
-    section_head_icon, segment, state_badge, table_head, tag_chip, BtnVariant, Fit,
+    btn_icon, fit_strip, inspector_shell, kv_row, list_row, page_head, resize_handle_v,
+    row_line_icon, rule_box, section_head_icon, segment, state_badge, table_head, tag_chip,
+    BtnVariant, Fit,
 };
 use crate::icons::Icon;
 use crate::motion;
 use crate::setup::SegmentExt;
-use crate::state::{InputId, LibraryFitFilter, ScreenId, ToolsTab};
+use crate::state::{InputId, LibraryFitFilter, ResizeDrag, ScreenId, ToolsTab};
 use crate::text_input::render_text_field;
 use crate::theme::{DensityMetrics, Palette};
 
@@ -266,29 +267,32 @@ fn render_inspector(
     let targets = app.state.settings.targets.clone();
     let active_input = app.state.active_input;
 
-    let mut pane = inspector_shell(340.0, p).p_4().gap_4().child(
-        div()
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_base()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p.ink)
-                            .child(title),
-                    )
-                    .child(state_badge(overall_fit, fit_label, p)),
-            )
-            .child(div().text_xs().text_color(p.ink2).child(game_title.clone())),
-    );
+    let mut pane = inspector_shell(app.state.inspector_width, p)
+        .p_4()
+        .gap_4()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_base()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.ink)
+                                .child(title),
+                        )
+                        .child(state_badge(overall_fit, fit_label, p)),
+                )
+                .child(div().text_xs().text_color(p.ink2).child(game_title.clone())),
+        );
 
     if let Some(err) = &file.error {
         pane = pane.child(
@@ -1102,6 +1106,7 @@ pub fn render(
         ))
         .child(list_scroll);
 
+    let insp_dragging = matches!(app.state.active_drag, Some(ResizeDrag::Inspector { .. }));
     div()
         .size_full()
         .min_h_0()
@@ -1116,6 +1121,20 @@ pub fn render(
                 .min_w_0()
                 .flex()
                 .child(main_col)
-                .when_some(inspector, |d, insp| d.child(insp)),
+                .when_some(inspector, |d, insp| {
+                    d.child(resize_handle_v(
+                        "lib-insp-resize",
+                        insp_dragging,
+                        p,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                            this.state.active_drag = Some(ResizeDrag::Inspector {
+                                start_x: f32::from(ev.position.x),
+                                start_w: this.state.inspector_width,
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(insp)
+                }),
         )
 }

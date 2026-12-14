@@ -6,13 +6,13 @@ use mistel_runtime::editor::{self, Check, CheckRequest, Edit, Parsed, PlaceRow, 
 
 use crate::app::MistelApp;
 use crate::components::{
-    btn_icon, inspector_shell, kv_row, list_row, page_head, rule_box, section_head_icon, segment,
-    state_badge, table_head, tag_chip, BtnVariant, Fit,
+    btn_icon, inspector_shell, kv_row, list_row, page_head, resize_handle_v, rule_box,
+    section_head_icon, segment, state_badge, table_head, tag_chip, BtnVariant, Fit,
 };
 use crate::icons::{icon, Icon};
 use crate::motion;
 use crate::setup::SegmentExt;
-use crate::state::{EditorTab, InputId};
+use crate::state::{EditorTab, InputId, ResizeDrag};
 use crate::text_input::render_text_field;
 use crate::theme::{DensityMetrics, Palette};
 
@@ -633,6 +633,7 @@ pub fn render(
 
     let main_pane = render_main_pane(app, p, dm, &mono, cx);
     let inspector = render_inspector(app, p, dm, &mono, checking, motion_mode, active_tab, cx);
+    let insp_dragging = matches!(app.state.active_drag, Some(ResizeDrag::Inspector { .. }));
 
     div()
         .size_full()
@@ -649,6 +650,18 @@ pub fn render(
                 .min_w_0()
                 .flex()
                 .child(main_pane)
+                .child(resize_handle_v(
+                    "ed-insp-resize",
+                    insp_dragging,
+                    p,
+                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                        this.state.active_drag = Some(ResizeDrag::Inspector {
+                            start_x: f32::from(ev.position.x),
+                            start_w: this.state.inspector_width,
+                        });
+                        cx.notify();
+                    }),
+                ))
                 .child(inspector),
         )
 }
@@ -1513,7 +1526,7 @@ fn render_inspector(
         }
     }
 
-    let insp = inspector_shell(340.0, p).child(
+    let insp = inspector_shell(app.state.inspector_width, p).child(
         div()
             .w_full()
             .p_4()
