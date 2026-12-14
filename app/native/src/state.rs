@@ -445,7 +445,7 @@ impl Default for DevicesUiState {
             device_state: None,
             installing_adb: false,
             busy: false,
-            address: TextField::new("<device ip>:5555 or host:port"),
+            address: TextField::new("<device ip>:<port> or host:port"),
             pair_code: TextField::new("6-digit Wi-Fi pairing code"),
             push_title: TextField::new("Game title ID filter (optional)"),
             last_error: None,
