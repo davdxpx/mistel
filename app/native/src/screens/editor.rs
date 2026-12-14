@@ -9,15 +9,15 @@ use crate::components::{
     btn_icon, inspector_shell, kv_row, list_row, page_head, resize_handle_v, rule_box,
     section_head_icon, segment, state_badge, table_head, tag_chip, BtnVariant, Fit,
 };
-use crate::icons::{icon, Icon};
+use crate::icons::Icon;
 use crate::motion;
 use crate::setup::SegmentExt;
 use crate::state::{EditorTab, InputId, ResizeDrag};
 use crate::text_input::render_text_field;
 use crate::theme::{DensityMetrics, Palette};
 
-/// Saves the currently active editor tab to disk, prompting with a file dialog if untitled.
-pub fn save_active_tab(app: &mut MistelApp) {
+/// Saves the currently active editor tab to disk, prompting with an async save dialog if untitled.
+pub fn save_active_tab(app: &mut MistelApp, cx: &mut Context<MistelApp>) {
     let idx = app.state.editor_ui.active_tab;
     let Some((existing_path, text)) = app
         .state
@@ -30,20 +30,53 @@ pub fn save_active_tab(app: &mut MistelApp) {
         return;
     };
 
-    let path = match existing_path {
-        Some(p) => p,
-        None => {
-            let Some(picked) = rfd::FileDialog::new()
-                .add_filter("Mistel cheat", &["mncf"])
-                .save_file()
-            else {
-                return;
-            };
-            if let Some(tab) = app.state.editor_ui.tabs.get_mut(idx) {
-                tab.path = Some(picked.clone());
-            }
-            picked
-        }
+    let Some(path) = existing_path else {
+        let default_name = app
+            .state
+            .editor_ui
+            .tabs
+            .get(idx)
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| "cheat.mncf".to_string());
+        app.spawn_save_file(
+            "Save cheat file",
+            default_name,
+            "Mistel cheat",
+            &["mncf"],
+            cx,
+            move |app, picked, _cx| {
+                let Some(text_now) = app
+                    .state
+                    .editor_ui
+                    .tabs
+                    .get(idx)
+                    .map(|t| t.source.value.clone())
+                else {
+                    return;
+                };
+                match editor::save(&picked, &text_now) {
+                    Ok(()) => {
+                        let title = picked
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("cheat.mncf")
+                            .to_string();
+                        if let Some(tab) = app.state.editor_ui.tabs.get_mut(idx) {
+                            tab.path = Some(picked);
+                            tab.dirty = false;
+                            tab.title = title.clone();
+                        }
+                        app.state.editor_ui.last_error = None;
+                        app.state.set_toast(Fit::Ok, format!("Saved {title}."));
+                    }
+                    Err(err) => {
+                        app.state.editor_ui.last_error = Some(err.clone());
+                        app.state.set_toast(Fit::Bad, format!("Save failed: {err}"));
+                    }
+                }
+            },
+        );
+        return;
     };
 
     match editor::save(&path, &text) {
@@ -77,7 +110,7 @@ fn focus_input(cx: &Context<MistelApp>, id: InputId) -> impl Fn(&mut Window, &mu
     }
 }
 
-fn sync_form_name(app: &mut MistelApp) {
+pub fn sync_form_name(app: &mut MistelApp) {
     let idx = app.state.editor_ui.active_tab;
     let name = app
         .state
@@ -430,15 +463,17 @@ pub fn render(
             dm,
             &mono,
             cx.listener(|this, _, _, cx| {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Mistel cheat", &["mncf", "toml"])
-                    .pick_file()
-                {
-                    this.state.open_file_in_editor(path);
-                    sync_form_name(this);
-                    this.state.editor_ui.disasm_lines.clear();
-                    cx.notify();
-                }
+                this.spawn_pick_file(
+                    "Open .mncf file",
+                    "Mistel cheat",
+                    &["mncf", "toml"],
+                    cx,
+                    |app, path, _cx| {
+                        app.state.open_file_in_editor(path);
+                        sync_form_name(app);
+                        app.state.editor_ui.disasm_lines.clear();
+                    },
+                );
             }),
         ))
         .child(btn_icon(
@@ -472,7 +507,7 @@ pub fn render(
             dm,
             &mono,
             cx.listener(|this, _, _, cx| {
-                save_active_tab(this);
+                save_active_tab(this, cx);
                 cx.notify();
             }),
         ))
@@ -508,129 +543,6 @@ pub fn render(
         p,
     );
 
-    let mut tab_strip = div()
-        .w_full()
-        .h(px(36.0))
-        .flex_none()
-        .px_6()
-        .border_b_1()
-        .border_color(p.rule)
-        .bg(p.wash)
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .overflow_hidden();
-
-    if app.state.editor_ui.tabs.is_empty() {
-        tab_strip = tab_strip.child(div().text_xs().text_color(p.ink3).child("No open tabs"));
-    } else {
-        for (idx, tab) in app.state.editor_ui.tabs.iter().enumerate() {
-            let is_active = idx == active_tab;
-            let bg = if is_active {
-                p.paper
-            } else {
-                gpui::transparent_black()
-            };
-            let border = if is_active {
-                p.rule2
-            } else {
-                gpui::transparent_black()
-            };
-            let fg = if is_active { p.ink } else { p.ink2 };
-            let hover_bg = if is_active { p.paper } else { p.sel };
-
-            tab_strip = tab_strip.child(
-                div()
-                    .h(px(26.0))
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(border)
-                    .bg(bg)
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .id(("editor-tab", idx))
-                            .h_full()
-                            .pl_2p5()
-                            .pr_1p5()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .font_weight(if is_active {
-                                gpui::FontWeight::MEDIUM
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .text_color(fg)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.editor_ui.active_tab = idx;
-                                this.state.editor_ui.disasm_lines.clear();
-                                if matches!(
-                                    this.state.active_input,
-                                    Some(InputId::EditorSource | InputId::EditorFormName)
-                                ) {
-                                    this.state.active_input = None;
-                                }
-                                sync_form_name(this);
-                                cx.notify();
-                            }))
-                            .child(icon(Icon::File, 12.0, fg))
-                            .child(tab.title.clone())
-                            .when(tab.dirty, |d| {
-                                d.child(
-                                    div()
-                                        .font_family(mono.clone())
-                                        .text_xs()
-                                        .text_color(p.warn)
-                                        .child("*"),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(("editor-tab-close", idx))
-                            .h_full()
-                            .px_1p5()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(p.ink3)
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(p.bad))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if idx < this.state.editor_ui.tabs.len() {
-                                    this.state.editor_ui.tabs.remove(idx);
-                                    let len = this.state.editor_ui.tabs.len();
-                                    if len == 0 {
-                                        this.state.editor_ui.active_tab = 0;
-                                    } else if this.state.editor_ui.active_tab >= len {
-                                        this.state.editor_ui.active_tab = len - 1;
-                                    } else if idx < this.state.editor_ui.active_tab {
-                                        this.state.editor_ui.active_tab -= 1;
-                                    }
-                                    this.state.editor_ui.disasm_lines.clear();
-                                    if matches!(
-                                        this.state.active_input,
-                                        Some(InputId::EditorSource | InputId::EditorFormName)
-                                    ) {
-                                        this.state.active_input = None;
-                                    }
-                                    sync_form_name(this);
-                                }
-                                cx.notify();
-                            }))
-                            .child("x"),
-                    ),
-            );
-        }
-    }
-
     let main_pane = render_main_pane(app, p, dm, &mono, cx);
     let inspector = render_inspector(app, p, dm, &mono, checking, motion_mode, active_tab, cx);
     let insp_dragging = matches!(app.state.active_drag, Some(ResizeDrag::Inspector { .. }));
@@ -642,7 +554,6 @@ pub fn render(
         .flex()
         .flex_col()
         .child(head)
-        .child(tab_strip)
         .child(
             div()
                 .flex_1()
@@ -732,14 +643,16 @@ fn render_main_pane(
                         dm,
                         mono,
                         cx.listener(|this, _, _, cx| {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Mistel cheat", &["mncf", "toml"])
-                                .pick_file()
-                            {
-                                this.state.open_file_in_editor(path);
-                                sync_form_name(this);
-                                cx.notify();
-                            }
+                            this.spawn_pick_file(
+                                "Open .mncf file",
+                                "Mistel cheat",
+                                &["mncf", "toml"],
+                                cx,
+                                |app, path, _cx| {
+                                    app.state.open_file_in_editor(path);
+                                    sync_form_name(app);
+                                },
+                            );
                         }),
                     )),
             );

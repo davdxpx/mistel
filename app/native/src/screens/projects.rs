@@ -77,12 +77,9 @@ fn render_project_hub(
             dm,
             &mono,
             cx.listener(|this, _, _, cx| {
-                if let Some(folder) = rfd::FileDialog::new()
-                    .set_title("Open Mistel project folder")
-                    .pick_folder()
-                {
-                    open_project_folder(this, folder, cx);
-                }
+                this.spawn_pick_folder("Open Mistel project folder", cx, |app, folder, cx| {
+                    open_project_folder(app, folder, cx);
+                });
             }),
         ))
         .child(btn_icon(
@@ -1154,16 +1151,18 @@ fn render_tab_content(
                     dm,
                     mono,
                     cx.listener(|this, _, _, cx| {
-                        if let Some(file) = rfd::FileDialog::new()
-                            .set_title("Choose content recipe")
-                            .pick_file()
-                        {
-                            this.state
-                                .projects_ui
-                                .recipe_path
-                                .set_value(file.display().to_string());
-                            cx.notify();
-                        }
+                        this.spawn_pick_file(
+                            "Choose content recipe",
+                            "Recipe / Target",
+                            &["toml", "json", "mncp", "nsp"],
+                            cx,
+                            |app, file, _cx| {
+                                app.state
+                                    .projects_ui
+                                    .recipe_path
+                                    .set_value(file.display().to_string());
+                            },
+                        );
                     }),
                 ))
                 .child(btn_icon(
@@ -1422,23 +1421,22 @@ fn render_project_inspector(
                         dm,
                         mono,
                         cx.listener(move |this, _, _, cx| {
-                            if let Some(dump) = rfd::FileDialog::new()
-                                .set_title("Choose decrypted game dump folder")
-                                .pick_folder()
-                            {
-                                match studio::link_project_dump(
-                                    &this.state.paths.config_dir,
-                                    &pdir,
+                            let proj_dir = pdir.clone();
+                            this.spawn_pick_folder(
+                                "Choose decrypted game dump folder",
+                                cx,
+                                move |app, dump, _cx| match studio::link_project_dump(
+                                    &app.state.paths.config_dir,
+                                    &proj_dir,
                                     &dump,
                                 ) {
                                     Ok(info) => {
-                                        this.state.projects_ui.project = Some(info);
-                                        this.state.set_toast(Fit::Ok, "Linked game dump.");
+                                        app.state.projects_ui.project = Some(info);
+                                        app.state.set_toast(Fit::Ok, "Linked game dump.");
                                     }
-                                    Err(e) => this.state.set_toast(Fit::Bad, e.to_string()),
-                                }
-                                cx.notify();
-                            }
+                                    Err(e) => app.state.set_toast(Fit::Bad, e.to_string()),
+                                },
+                            );
                         }),
                     )),
             )

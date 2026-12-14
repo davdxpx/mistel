@@ -4169,6 +4169,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "yaxpeax-arch",
+ "yaxpeax-arm",
  "zeroize",
 ]
 

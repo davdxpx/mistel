@@ -219,6 +219,156 @@ impl MistelApp {
         DensityMetrics::from_density(self.state.settings.density)
     }
 
+    /// Launches a native folder picker off the GPUI App borrow thread to prevent nested-loop `RefCell` panics.
+    pub fn spawn_pick_folder(
+        &mut self,
+        title: &'static str,
+        cx: &mut Context<Self>,
+        on_picked: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) + 'static,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new().set_title(title).pick_folder();
+            let _ = tx.send(picked);
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { rx.recv().ok().flatten() })
+                .await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |app, cx| {
+                    on_picked(app, path, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Launches a native single-file picker off the GPUI App borrow thread.
+    pub fn spawn_pick_file(
+        &mut self,
+        title: &'static str,
+        filter_name: &'static str,
+        extensions: &'static [&'static str],
+        cx: &mut Context<Self>,
+        on_picked: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) + 'static,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
+        std::thread::spawn(move || {
+            let mut dlg = rfd::FileDialog::new().set_title(title);
+            if !extensions.is_empty() {
+                dlg = dlg.add_filter(filter_name, extensions);
+            }
+            let _ = tx.send(dlg.pick_file());
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { rx.recv().ok().flatten() })
+                .await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |app, cx| {
+                    on_picked(app, path, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Launches a native multi-file picker off the GPUI App borrow thread.
+    pub fn spawn_pick_files(
+        &mut self,
+        title: &'static str,
+        filter_name: &'static str,
+        extensions: &'static [&'static str],
+        cx: &mut Context<Self>,
+        on_picked: impl FnOnce(&mut Self, Vec<PathBuf>, &mut Context<Self>) + 'static,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<PathBuf>>>();
+        std::thread::spawn(move || {
+            let mut dlg = rfd::FileDialog::new().set_title(title);
+            if !extensions.is_empty() {
+                dlg = dlg.add_filter(filter_name, extensions);
+            }
+            let _ = tx.send(dlg.pick_files());
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { rx.recv().ok().flatten() })
+                .await;
+            if let Some(paths) = picked {
+                if !paths.is_empty() {
+                    let _ = this.update(cx, |app, cx| {
+                        on_picked(app, paths, cx);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Launches a native save-file dialog off the GPUI App borrow thread.
+    #[allow(dead_code)]
+    pub fn spawn_save_file(
+        &mut self,
+        title: &'static str,
+        default_name: String,
+        filter_name: &'static str,
+        extensions: &'static [&'static str],
+        cx: &mut Context<Self>,
+        on_picked: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) + 'static,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
+        std::thread::spawn(move || {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title(title)
+                .set_file_name(&default_name);
+            if !extensions.is_empty() {
+                dlg = dlg.add_filter(filter_name, extensions);
+            }
+            let _ = tx.send(dlg.save_file());
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move { rx.recv().ok().flatten() })
+                .await;
+            if let Some(path) = picked {
+                let _ = this.update(cx, |app, cx| {
+                    on_picked(app, path, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Writes `text` to clipboard and turns matching `copy_btn` into a checkmark for ~1.5s.
+    pub fn trigger_copy_feedback(&mut self, tag: &str, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        self.state.copy_seq = self.state.copy_seq.wrapping_add(1);
+        let seq = self.state.copy_seq;
+        self.state.copied_tag = Some(tag.to_string());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.state.copy_seq == seq {
+                    app.state.copied_tag = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn trigger_library_scan(&mut self, cx: &mut Context<Self>) {
         if self.state.library_ui.scanning {
             return;
@@ -552,8 +702,7 @@ impl MistelApp {
     }
 
     pub fn run_palette_action(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.state.palette_open = false;
-        self.state.palette_query.clear();
+        self.state.close_palette();
         self.state.palette_selected = 0;
         match id {
             "go-projects" => {
@@ -647,11 +796,11 @@ impl MistelApp {
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
 
         if ctrl && key.eq_ignore_ascii_case("k") && matches!(self.state.stage, AppStage::Shell) {
-            self.state.palette_open = !self.state.palette_open;
-            self.state.palette_query.clear();
-            self.state.palette_selected = 0;
-            self.state.active_input = None;
-            self.state.status_popover = None;
+            if self.state.palette_open {
+                self.state.close_palette();
+            } else {
+                self.state.open_palette();
+            }
             cx.notify();
             return;
         }
@@ -663,13 +812,13 @@ impl MistelApp {
         }
 
         if ctrl && key.eq_ignore_ascii_case("j") && matches!(self.state.stage, AppStage::Shell) {
-            self.state.drawer_open = !self.state.drawer_open;
+            self.state.toggle_drawer();
             cx.notify();
             return;
         }
 
         if ctrl && key.eq_ignore_ascii_case("s") && self.state.screen == ScreenId::Editor {
-            crate::screens::editor::save_active_tab(self);
+            crate::screens::editor::save_active_tab(self, cx);
             cx.notify();
             return;
         }
@@ -677,8 +826,7 @@ impl MistelApp {
         if self.state.palette_open {
             match key {
                 "escape" => {
-                    self.state.palette_open = false;
-                    self.state.palette_query.clear();
+                    self.state.close_palette();
                     cx.notify();
                 }
                 "backspace" => {
@@ -797,6 +945,93 @@ impl MistelApp {
         }
     }
 
+    fn advance_closing_animations(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ClosingFrames {
+        let motion_mode = self.state.settings.motion;
+        let mut need_frame = false;
+
+        let dialog_t = if let Some((_, started)) = &self.state.closing_dialog {
+            let (t, done) = motion::close_progress(*started, motion_mode);
+            if done {
+                self.state.closing_dialog = None;
+                None
+            } else {
+                need_frame = true;
+                Some(t)
+            }
+        } else {
+            None
+        };
+
+        let popover_t = if let Some((_, started)) = &self.state.closing_popover {
+            let (t, done) = motion::close_progress(*started, motion_mode);
+            if done {
+                self.state.closing_popover = None;
+                None
+            } else {
+                need_frame = true;
+                Some(t)
+            }
+        } else {
+            None
+        };
+
+        let toast_t = if let Some((_, started)) = &self.state.closing_toast {
+            let (t, done) = motion::close_progress(*started, motion_mode);
+            if done {
+                self.state.closing_toast = None;
+                None
+            } else {
+                need_frame = true;
+                Some(t)
+            }
+        } else {
+            None
+        };
+
+        let palette_t = if let Some(started) = self.state.closing_palette {
+            let (t, done) = motion::close_progress(started, motion_mode);
+            if done {
+                self.state.closing_palette = None;
+                None
+            } else {
+                need_frame = true;
+                Some(t)
+            }
+        } else {
+            None
+        };
+
+        let drawer_t = if let Some(started) = self.state.closing_drawer {
+            let (t, done) = motion::close_progress(started, motion_mode);
+            if done {
+                self.state.closing_drawer = None;
+                None
+            } else {
+                need_frame = true;
+                Some(t)
+            }
+        } else {
+            None
+        };
+
+        if need_frame {
+            let entity = cx.entity_id();
+            window.on_next_frame(move |_, cx| cx.notify(entity));
+        }
+
+        ClosingFrames {
+            dialog_t,
+            popover_t,
+            toast_t,
+            palette_t,
+            drawer_t,
+        }
+    }
+
     /// Top `38px` bar over the right content column ONLY (sidebar runs uninterrupted to top-left).
     pub fn render_content_titlebar(
         &mut self,
@@ -863,11 +1098,7 @@ impl MistelApp {
                         .cursor_pointer()
                         .hover(|s| s.border_color(p.rule2).bg(p.paper))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.palette_open = true;
-                            this.state.palette_query.clear();
-                            this.state.palette_selected = 0;
-                            this.state.active_input = None;
-                            this.state.status_popover = None;
+                            this.state.open_palette();
                             cx.notify();
                         }))
                         .child(
@@ -1113,8 +1344,8 @@ impl MistelApp {
                         .into_any_element(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.drawer_open = !this.state.drawer_open;
-                    this.state.status_popover = None;
+                    this.state.toggle_drawer();
+                    this.state.close_popover();
                     cx.notify();
                 })),
             )
@@ -1215,17 +1446,27 @@ fn win_control_btn(
     }
 }
 
+#[derive(Default)]
+pub struct ClosingFrames {
+    pub dialog_t: Option<f32>,
+    pub popover_t: Option<f32>,
+    pub toast_t: Option<f32>,
+    pub palette_t: Option<f32>,
+    pub drawer_t: Option<f32>,
+}
+
 impl Render for MistelApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette(window);
         let morph_t = self.advance_morph(window, cx);
+        let closing = self.advance_closing_animations(window, cx);
         let win_width = f32::from(window.viewport_size().width).max(900.0);
         let setup_w = (win_width * 0.38).clamp(280.0, 440.0);
 
         let in_shell = matches!(self.state.stage, AppStage::Shell);
 
         let main_row = if in_shell {
-            self.render_shell(window, cx)
+            self.render_shell(closing.drawer_t, window, cx)
         } else {
             self.render_setup(&p, morph_t, setup_w, window, cx)
         };
@@ -1257,8 +1498,8 @@ impl Render for MistelApp {
             root = root.child(self.render_status_bar(&p, cx));
         }
 
-        if in_shell && self.state.status_popover.is_some() {
-            root = root.child(self.render_status_popover(&p, cx));
+        if in_shell && (self.state.status_popover.is_some() || closing.popover_t.is_some()) {
+            root = root.child(self.render_status_popover(&p, closing.popover_t, cx));
         }
 
         if let Some(toast) = self.state.toast.clone() {
@@ -1266,10 +1507,11 @@ impl Render for MistelApp {
                 toast.gen,
                 toast.kind,
                 &toast.message,
+                None,
                 &p,
                 self.state.settings.motion,
                 cx.listener(|this, _, _, cx| {
-                    this.state.toast = None;
+                    this.state.dismiss_toast();
                     cx.notify();
                 }),
             );
@@ -1280,14 +1522,31 @@ impl Render for MistelApp {
                     .bottom(px(if in_shell { 38.0 } else { 18.0 }))
                     .child(banner),
             );
+        } else if let (Some((toast, _)), Some(ct)) = (&self.state.closing_toast, closing.toast_t) {
+            let banner = toast_banner(
+                toast.gen,
+                toast.kind,
+                &toast.message,
+                Some(ct),
+                &p,
+                self.state.settings.motion,
+                |_, _, _| {},
+            );
+            root = root.child(
+                div()
+                    .absolute()
+                    .right_4()
+                    .bottom(px(if in_shell { 38.0 } else { 18.0 }))
+                    .child(banner),
+            );
         }
 
-        if self.state.palette_open && in_shell {
-            root = root.child(self.render_command_palette(&p, cx));
+        if in_shell && (self.state.palette_open || closing.palette_t.is_some()) {
+            root = root.child(self.render_command_palette(&p, closing.palette_t, cx));
         }
 
-        if self.state.active_dialog.is_some() {
-            root = root.child(self.render_active_dialog(&p, cx));
+        if self.state.active_dialog.is_some() || closing.dialog_t.is_some() {
+            root = root.child(self.render_active_dialog(&p, closing.dialog_t, cx));
         }
 
         let _ = mistel_mark;

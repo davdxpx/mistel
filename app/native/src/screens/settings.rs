@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use gpui::{div, prelude::*, px, ClipboardItem, Context, Div, FontWeight, Window};
+use gpui::{div, prelude::*, px, Context, Div, FontWeight, Window};
 use mistel_core::recomp::{load_recomp_env, save_recomp_env};
 use mistel_core::trust::{read_key_file, TrustFile};
 use mistel_core::Zeroizing;
@@ -16,8 +16,8 @@ use mistel_runtime::updater::UpdateCheckResult;
 
 use crate::app::MistelApp;
 use crate::components::{
-    btn_icon, engine_icon, icon_segment, kv_row, page_head, row_line_icon, rule_box,
-    section_head_icon, segment, state_badge, tag_chip, toggle_switch, BtnVariant, Fit,
+    btn_icon, btn_icon_spin, copy_btn, engine_icon, icon_segment, kv_row, page_head, row_line_icon,
+    rule_box, section_head_icon, segment, state_badge, tag_chip, toggle_switch, BtnVariant, Fit,
 };
 use crate::icons::{icon, mistel_mark, Icon};
 use crate::motion;
@@ -161,7 +161,7 @@ pub fn render(
         div()
             .id(("settings-section-box", active_idx))
             .w_full()
-            .max_w(px(760.0))
+            .max_w(px(1160.0))
             .flex()
             .flex_col()
             .gap_6()
@@ -405,15 +405,15 @@ fn render_workspace(
                                     dm,
                                     &mono,
                                     cx.listener(|this, _, _, cx| {
-                                        if let Some(folder) = rfd::FileDialog::new()
-                                            .set_title("Choose Mistel workspace root")
-                                            .pick_folder()
-                                        {
-                                            this.state.set_workspace_root(folder);
-                                            this.state
-                                                .set_toast(Fit::Ok, "Workspace root updated.");
-                                            cx.notify();
-                                        }
+                                        this.spawn_pick_folder(
+                                            "Choose Mistel workspace root",
+                                            cx,
+                                            |app, folder, _cx| {
+                                                app.state.set_workspace_root(folder);
+                                                app.state
+                                                    .set_toast(Fit::Ok, "Workspace root updated.");
+                                            },
+                                        );
                                     }),
                                 ))
                                 .when(has_ws, |d| {
@@ -457,15 +457,16 @@ fn render_workspace(
                                     dm,
                                     &mono,
                                     cx.listener(|this, _, _, cx| {
-                                        if let Some(folder) = rfd::FileDialog::new()
-                                            .set_title("Choose release output folder")
-                                            .pick_folder()
-                                        {
-                                            this.state.settings.output_folder = Some(folder);
-                                            this.state.persist_settings();
-                                            this.state.set_toast(Fit::Ok, "Output folder updated.");
-                                            cx.notify();
-                                        }
+                                        this.spawn_pick_folder(
+                                            "Choose release output folder",
+                                            cx,
+                                            |app, folder, _cx| {
+                                                app.state.settings.output_folder = Some(folder);
+                                                app.state.persist_settings();
+                                                app.state
+                                                    .set_toast(Fit::Ok, "Output folder updated.");
+                                            },
+                                        );
                                     }),
                                 ))
                                 .when(has_out, |d| {
@@ -512,17 +513,17 @@ fn render_workspace(
                             dm,
                             &mono,
                             cx.listener(|this, _, _, cx| {
-                                if let Some(folder) = rfd::FileDialog::new()
-                                    .set_title("Add library folder")
-                                    .pick_folder()
-                                {
-                                    if !this.state.settings.folders.contains(&folder) {
-                                        this.state.settings.folders.push(folder);
-                                        this.state.persist_settings();
-                                        this.state.set_toast(Fit::Ok, "Added library folder.");
-                                    }
-                                    cx.notify();
-                                }
+                                this.spawn_pick_folder(
+                                    "Add library folder",
+                                    cx,
+                                    |app, folder, _cx| {
+                                        if !app.state.settings.folders.contains(&folder) {
+                                            app.state.settings.folders.push(folder);
+                                            app.state.persist_settings();
+                                            app.state.set_toast(Fit::Ok, "Added library folder.");
+                                        }
+                                    },
+                                );
                             }),
                         )
                         .into_any_element(),
@@ -551,17 +552,17 @@ fn render_workspace(
                             dm,
                             &mono,
                             cx.listener(|this, _, _, cx| {
-                                if let Some(folder) = rfd::FileDialog::new()
-                                    .set_title("Add game dump folder")
-                                    .pick_folder()
-                                {
-                                    if !this.state.settings.dump_folders.contains(&folder) {
-                                        this.state.settings.dump_folders.push(folder);
-                                        this.state.persist_settings();
-                                        this.state.set_toast(Fit::Ok, "Added dump folder.");
-                                    }
-                                    cx.notify();
-                                }
+                                this.spawn_pick_folder(
+                                    "Add game dump folder",
+                                    cx,
+                                    |app, folder, _cx| {
+                                        if !app.state.settings.dump_folders.contains(&folder) {
+                                            app.state.settings.dump_folders.push(folder);
+                                            app.state.persist_settings();
+                                            app.state.set_toast(Fit::Ok, "Added dump folder.");
+                                        }
+                                    },
+                                );
                             }),
                         )
                         .into_any_element(),
@@ -590,27 +591,27 @@ fn render_workspace(
                             dm,
                             &mono,
                             cx.listener(|this, _, _, cx| {
-                                if let Some(folder) = rfd::FileDialog::new()
-                                    .set_title("Add copy target folder")
-                                    .pick_folder()
-                                {
-                                    let name = folder_title(&folder);
-                                    let already = this
-                                        .state
-                                        .settings
-                                        .targets
-                                        .iter()
-                                        .any(|t| t.path == folder);
-                                    if !already {
-                                        this.state
+                                this.spawn_pick_folder(
+                                    "Add copy target folder",
+                                    cx,
+                                    |app, folder, _cx| {
+                                        let name = folder_title(&folder);
+                                        let already = app
+                                            .state
                                             .settings
                                             .targets
-                                            .push(Target { name, path: folder });
-                                        this.state.persist_settings();
-                                        this.state.set_toast(Fit::Ok, "Added copy target.");
-                                    }
-                                    cx.notify();
-                                }
+                                            .iter()
+                                            .any(|t| t.path == folder);
+                                        if !already {
+                                            app.state
+                                                .settings
+                                                .targets
+                                                .push(Target { name, path: folder });
+                                            app.state.persist_settings();
+                                            app.state.set_toast(Fit::Ok, "Added copy target.");
+                                        }
+                                    },
+                                );
                             }),
                         )
                         .into_any_element(),
@@ -639,7 +640,6 @@ fn render_engines(
         let is_active = eng.id == active_id;
         let eng_id_use = eng.id.clone();
         let eng_id_link = eng.id.clone();
-        let eng_name = eng.name.clone();
         let preview = eng.support == EngineSupport::Preview;
         let badge = if preview {
             tag_chip("Coming soon", &mono, p).into_any_element()
@@ -705,13 +705,14 @@ fn render_engines(
                                 dm,
                                 &mono,
                                 cx.listener(move |this, _, _, cx| {
-                                    if let Some(folder) = rfd::FileDialog::new()
-                                        .set_title(format!("Link local {eng_name} folder"))
-                                        .pick_folder()
-                                    {
-                                        this.state.link_engine_folder(&eng_id_link, folder);
-                                        cx.notify();
-                                    }
+                                    let eng_id = eng_id_link.clone();
+                                    this.spawn_pick_folder(
+                                        "Link local engine folder",
+                                        cx,
+                                        move |app, folder, _cx| {
+                                            app.state.link_engine_folder(&eng_id, folder);
+                                        },
+                                    );
                                 }),
                             ))
                         })
@@ -983,26 +984,29 @@ fn render_engines(
                                 dm,
                                 &mono,
                                 cx.listener(|this, _, _, cx| {
-                                    if let Some(file) = rfd::FileDialog::new()
-                                        .set_title("Select Switch prod.keys")
-                                        .pick_file()
-                                    {
-                                        match load_recomp_env(&this.state.paths.config_dir) {
+                                    this.spawn_pick_file(
+                                        "Select Switch prod.keys",
+                                        "Keys",
+                                        &["keys"],
+                                        cx,
+                                        |app, file, _cx| match load_recomp_env(
+                                            &app.state.paths.config_dir,
+                                        ) {
                                             Ok(mut env) => {
                                                 env.prod_keys = Some(file.display().to_string());
                                                 match save_recomp_env(
-                                                    &this.state.paths.config_dir,
+                                                    &app.state.paths.config_dir,
                                                     &env,
                                                 ) {
                                                     Ok(_) => {
-                                                        this.state.refresh_environment();
-                                                        this.state.set_toast(
+                                                        app.state.refresh_environment();
+                                                        app.state.set_toast(
                                                             Fit::Ok,
                                                             "Saved prod.keys path.",
                                                         );
                                                     }
                                                     Err(e) => {
-                                                        this.state.set_toast(
+                                                        app.state.set_toast(
                                                             Fit::Bad,
                                                             format!("Save failed: {e}"),
                                                         );
@@ -1010,14 +1014,13 @@ fn render_engines(
                                                 }
                                             }
                                             Err(e) => {
-                                                this.state.set_toast(
+                                                app.state.set_toast(
                                                     Fit::Bad,
                                                     format!("Could not load recomp-env: {e}"),
                                                 );
                                             }
-                                        }
-                                        cx.notify();
-                                    }
+                                        },
+                                    );
                                 }),
                             ))
                             .when(has_keys, |d| {
@@ -1061,8 +1064,10 @@ fn render_devices(
     cx: &mut Context<MistelApp>,
 ) -> Div {
     let mono = app.state.fonts.mono.clone();
+    let motion_mode = app.state.settings.motion;
     let adb_status = &app.state.devices_ui.adb_status;
     let installing = app.state.devices_ui.installing_adb;
+    let busy = app.state.devices_ui.busy;
     let managed_exists = adb_install::managed_dir(&app.state.paths.data_dir).exists();
     let custom_adb = app
         .state
@@ -1070,8 +1075,9 @@ fn render_devices(
         .adb_path
         .as_ref()
         .map(|path| path.display().to_string())
-        .unwrap_or_else(|| "Not set (using managed or system adb)".to_string());
+        .unwrap_or_else(|| "Using Mistel-managed or system adb".to_string());
     let has_custom = app.state.settings.adb_path.is_some();
+    let ask_unknown = app.state.settings.ask_unknown_keys;
 
     let adb_badge = if adb_status.found {
         state_badge(
@@ -1099,21 +1105,28 @@ fn render_devices(
                 .unwrap_or("Not found in PATH or Mistel data directory."),
             div()
                 .flex()
+                .flex_wrap()
                 .flex_none()
                 .items_center()
                 .gap_2()
                 .child(adb_badge)
                 .child(btn_icon(
                     "settings-install-adb",
-                    Some(Icon::Devices),
+                    Some(if managed_exists {
+                        Icon::Check
+                    } else {
+                        Icon::Devices
+                    }),
                     if installing {
                         "Installing..."
+                    } else if managed_exists {
+                        "Managed ADB Installed"
                     } else {
-                        "Install ADB"
+                        "Install Managed ADB"
                     },
                     BtnVariant::Secondary,
                     None,
-                    installing,
+                    installing || managed_exists,
                     p,
                     dm,
                     &mono,
@@ -1125,7 +1138,7 @@ fn render_devices(
                     d.child(btn_icon(
                         "settings-uninstall-adb",
                         Some(Icon::Trash),
-                        "Uninstall Managed ADB",
+                        "Uninstall",
                         BtnVariant::Danger,
                         None,
                         installing,
@@ -1153,17 +1166,18 @@ fn render_devices(
         ))
         .child(row_line_icon(
             Some(Icon::File),
-            "Custom adb binary",
+            "The adb program",
             custom_adb,
             div()
                 .flex()
+                .flex_wrap()
                 .flex_none()
                 .items_center()
                 .gap_2()
                 .child(btn_icon(
                     "settings-pick-adb",
                     Some(Icon::Folder),
-                    "Choose binary",
+                    "Choose adb...",
                     BtnVariant::Secondary,
                     None,
                     false,
@@ -1171,38 +1185,56 @@ fn render_devices(
                     dm,
                     &mono,
                     cx.listener(|this, _, _, cx| {
-                        if let Some(file) = rfd::FileDialog::new()
-                            .set_title("Select adb executable")
-                            .pick_file()
-                        {
-                            this.state.settings.adb_path = Some(file);
-                            this.state.persist_settings();
-                            this.state.refresh_environment();
-                            this.state.set_toast(Fit::Ok, "Saved custom adb path.");
-                            cx.notify();
-                        }
+                        this.spawn_pick_file(
+                            "Select adb executable",
+                            "Executable",
+                            &["exe"],
+                            cx,
+                            |app, file, _cx| {
+                                app.state.settings.adb_path = Some(file);
+                                app.state.persist_settings();
+                                app.state.refresh_environment();
+                                app.state.set_toast(Fit::Ok, "Saved custom adb path.");
+                            },
+                        );
                     }),
                 ))
-                .when(has_custom, |d| {
-                    d.child(btn_icon(
-                        "settings-clear-adb",
-                        None,
-                        "Clear",
-                        BtnVariant::Ghost,
-                        None,
-                        false,
-                        p,
-                        dm,
-                        &mono,
-                        cx.listener(|this, _, _, cx| {
-                            this.state.settings.adb_path = None;
-                            this.state.persist_settings();
-                            this.state.refresh_environment();
-                            this.state.set_toast(Fit::Ok, "Cleared custom adb path.");
-                            cx.notify();
-                        }),
-                    ))
-                })
+                .child(btn_icon(
+                    "settings-use-mistel-adb",
+                    Some(Icon::Devices),
+                    "Use Mistel ADB",
+                    BtnVariant::Secondary,
+                    None,
+                    !has_custom,
+                    p,
+                    dm,
+                    &mono,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.settings.adb_path = None;
+                        this.state.persist_settings();
+                        this.state.refresh_environment();
+                        this.state.set_toast(Fit::Ok, "Using Mistel default ADB.");
+                        cx.notify();
+                    }),
+                ))
+                .child(btn_icon_spin(
+                    "settings-look-devices",
+                    Icon::Refresh,
+                    busy,
+                    if busy {
+                        "Scanning..."
+                    } else {
+                        "Look for devices"
+                    },
+                    BtnVariant::Primary,
+                    busy || !adb_status.found,
+                    p,
+                    dm,
+                    motion_mode,
+                    cx.listener(|this, _, _, cx| {
+                        crate::screens::devices::run_discover(this, cx);
+                    }),
+                ))
                 .into_any_element(),
             p,
             dm,
@@ -1228,19 +1260,93 @@ fn render_devices(
         );
     }
 
-    div().w_full().flex().flex_col().gap_5().child(
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_head_icon(
+    let seen_devices = app
+        .state
+        .devices_ui
+        .discovery
+        .as_ref()
+        .map(|d| d.devices.clone())
+        .unwrap_or_default();
+    let mut devices_box = rule_box(p);
+    if seen_devices.is_empty() {
+        devices_box = devices_box.child(row_line_icon(
+            Some(Icon::Devices),
+            "No devices seen yet",
+            "Connect Android over USB or Wi-Fi and click Look for devices.",
+            state_badge(Fit::Off, "Idle", p).into_any_element(),
+            p,
+            dm,
+        ));
+    } else {
+        for dev in seen_devices {
+            let title = dev.model.unwrap_or_else(|| dev.serial.clone());
+            let fit = if dev.reach == mistel_runtime::device::adb::Reach::Ready {
+                Fit::Ok
+            } else {
+                Fit::Warn
+            };
+            devices_box = devices_box.child(row_line_icon(
                 Some(Icon::Devices),
-                "Device tools & ADB",
-                None,
+                title,
+                dev.serial,
+                state_badge(fit, format!("{:?}", dev.reach), p).into_any_element(),
                 p,
-            ))
-            .child(box_el),
-    )
+                dm,
+            ));
+        }
+    }
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_5()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(section_head_icon(
+                    Some(Icon::Devices),
+                    "Device tools & ADB",
+                    None,
+                    p,
+                ))
+                .child(box_el),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(section_head_icon(
+                    Some(Icon::Devices),
+                    "Detected devices & push prompt",
+                    None,
+                    p,
+                ))
+                .child(devices_box)
+                .child(rule_box(p).child(row_line_icon(
+                    Some(Icon::Shield),
+                    "Ask before installing cheats from unknown keys",
+                    "Prompt on device pushes when a pack signature belongs to an unfamiliar author.",
+                    toggle_switch(
+                        "settings-dev-ask-unknown",
+                        ask_unknown,
+                        p,
+                        motion_mode,
+                        cx.listener(|this, _, _, cx| {
+                            this.state.settings.ask_unknown_keys =
+                                !this.state.settings.ask_unknown_keys;
+                            this.state.persist_settings();
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                    p,
+                    dm,
+                ))),
+        )
 }
 
 fn render_signing(
@@ -1250,8 +1356,13 @@ fn render_signing(
     cx: &mut Context<MistelApp>,
 ) -> Div {
     let mono = app.state.fonts.mono.clone();
+    let motion_mode = app.state.settings.motion;
     let active_input = app.state.active_input;
     let kc = &app.state.keychain;
+    let copied_tag = app.state.copied_tag.clone();
+    let newly_added_kid = app.state.newly_added_key_id.clone();
+    let ask_unknown = app.state.settings.ask_unknown_keys;
+    let trust_all = app.state.settings.trust_all_authors;
 
     let mut own_keys_box = rule_box(p).child(
         div()
@@ -1291,6 +1402,7 @@ fn render_signing(
                             match keys.create(&name) {
                                 Ok(info) => {
                                     this.state.settings_ui.key_name.set_value("");
+                                    this.state.newly_added_key_id = Some(info.key_id.clone());
                                     this.state.refresh_environment();
                                     this.state.set_toast(
                                         Fit::Ok,
@@ -1315,25 +1427,29 @@ fn render_signing(
                         dm,
                         &mono,
                         cx.listener(|this, _, _, cx| {
-                            if let Some(file) = rfd::FileDialog::new()
-                                .set_title("Import secret signing key (.key)")
-                                .pick_file()
-                            {
-                                let keys = settings::app_keys(&this.state.paths.config_dir);
-                                match settings::import(&keys, &file) {
-                                    Ok(brought) => {
-                                        this.state.refresh_environment();
-                                        this.state.set_toast(
-                                            Fit::Ok,
-                                            format!("Imported key {}.", brought.info.name),
-                                        );
+                            this.spawn_pick_file(
+                                "Import secret signing key (.key)",
+                                "Secret key",
+                                &["key", "txt"],
+                                cx,
+                                |app, file, _cx| {
+                                    let keys = settings::app_keys(&app.state.paths.config_dir);
+                                    match settings::import(&keys, &file) {
+                                        Ok(brought) => {
+                                            app.state.newly_added_key_id =
+                                                Some(brought.info.key_id.clone());
+                                            app.state.refresh_environment();
+                                            app.state.set_toast(
+                                                Fit::Ok,
+                                                format!("Imported key {}.", brought.info.name),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            app.state.set_toast(Fit::Bad, e.to_string());
+                                        }
                                     }
-                                    Err(e) => {
-                                        this.state.set_toast(Fit::Bad, e.to_string());
-                                    }
-                                }
-                                cx.notify();
-                            }
+                                },
+                            );
                         }),
                     )),
             )
@@ -1371,26 +1487,30 @@ fn render_signing(
                                 cx.notify();
                                 return;
                             }
-                            if let Some(file) = rfd::FileDialog::new()
-                                .set_title("Restore encrypted key backup")
-                                .pick_file()
-                            {
-                                let keys = settings::app_keys(&this.state.paths.config_dir);
-                                match settings::restore(&keys, &file, Zeroizing::new(pass)) {
-                                    Ok(brought) => {
-                                        this.state.settings_ui.key_pass.set_value("");
-                                        this.state.refresh_environment();
-                                        this.state.set_toast(
-                                            Fit::Ok,
-                                            format!("Restored key {}.", brought.info.name),
-                                        );
+                            this.spawn_pick_file(
+                                "Restore encrypted key backup",
+                                "Key backup",
+                                &["keybackup", "txt"],
+                                cx,
+                                move |app, file, _cx| {
+                                    let keys = settings::app_keys(&app.state.paths.config_dir);
+                                    match settings::restore(&keys, &file, Zeroizing::new(pass)) {
+                                        Ok(brought) => {
+                                            app.state.settings_ui.key_pass.set_value("");
+                                            app.state.newly_added_key_id =
+                                                Some(brought.info.key_id.clone());
+                                            app.state.refresh_environment();
+                                            app.state.set_toast(
+                                                Fit::Ok,
+                                                format!("Restored key {}.", brought.info.name),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            app.state.set_toast(Fit::Bad, e.to_string());
+                                        }
                                     }
-                                    Err(e) => {
-                                        this.state.set_toast(Fit::Bad, e.to_string());
-                                    }
-                                }
-                                cx.notify();
-                            }
+                                },
+                            );
                         }),
                     )),
             ),
@@ -1416,9 +1536,12 @@ fn render_signing(
         {
             let (fit, label) = key_state_badge(&row.info.state);
             let is_revoked = row.info.state == "revoked";
+            let is_new = newly_added_kid.as_ref() == Some(&row.info.key_id);
+            let kid_copy = row.info.key_id.clone();
             let kid_export = row.info.key_id.clone();
             let kid_backup = row.info.key_id.clone();
             let kid_revoke = row.info.key_id.clone();
+            let copy_tag = format!("pub-key-{}", row.info.key_id);
             let sub = format!(
                 "{} | Created {} | Keychain: {}",
                 row.info.key_id,
@@ -1426,20 +1549,52 @@ fn render_signing(
                 if row.keychain { "ready" } else { "unavailable" }
             );
 
-            own_keys_box = own_keys_box.child(row_line_icon(
+            let row_el = row_line_icon(
                 Some(Icon::Key),
                 row.info.name,
                 sub,
                 div()
                     .flex()
+                    .flex_wrap()
                     .flex_none()
                     .items_center()
                     .gap_2()
                     .child(state_badge(fit, label, p))
+                    .child(copy_btn(
+                        match idx {
+                            0 => "key-copy-0",
+                            1 => "key-copy-1",
+                            2 => "key-copy-2",
+                            3 => "key-copy-3",
+                            _ => "key-copy-n",
+                        },
+                        &copy_tag,
+                        copied_tag.as_deref(),
+                        "Copy Public Key",
+                        p,
+                        dm,
+                        motion_mode,
+                        cx.listener(move |this, _, _, cx| {
+                            let keys = settings::app_keys(&this.state.paths.config_dir);
+                            match keys.export_public(&kid_copy) {
+                                Ok(pub_text) => {
+                                    this.trigger_copy_feedback(
+                                        &format!("pub-key-{kid_copy}"),
+                                        pub_text,
+                                        cx,
+                                    );
+                                }
+                                Err(e) => {
+                                    this.state.set_toast(Fit::Bad, e.to_string());
+                                    cx.notify();
+                                }
+                            }
+                        }),
+                    ))
                     .child(btn_icon(
                         ("key-export", idx),
                         Some(Icon::Save),
-                        "Export Public Key",
+                        "Save Public Key",
                         BtnVariant::Secondary,
                         None,
                         false,
@@ -1447,25 +1602,28 @@ fn render_signing(
                         dm,
                         &mono,
                         cx.listener(move |this, _, _, cx| {
-                            if let Some(dest) = rfd::FileDialog::new()
-                                .set_title("Export public key (.pub)")
-                                .set_file_name(format!("{kid_export}.pub"))
-                                .save_file()
-                            {
-                                let keys = settings::app_keys(&this.state.paths.config_dir);
-                                match settings::save_public(&keys, &kid_export, &dest) {
-                                    Ok(()) => {
-                                        this.state.set_toast(
-                                            Fit::Ok,
-                                            format!("Saved public key to {}.", dest.display()),
-                                        );
+                            let kid = kid_export.clone();
+                            this.spawn_save_file(
+                                "Export public key (.pub)",
+                                format!("{kid}.pub"),
+                                "Public key",
+                                &["pub"],
+                                cx,
+                                move |app, dest, _cx| {
+                                    let keys = settings::app_keys(&app.state.paths.config_dir);
+                                    match settings::save_public(&keys, &kid, &dest) {
+                                        Ok(()) => {
+                                            app.state.set_toast(
+                                                Fit::Ok,
+                                                format!("Saved public key to {}.", dest.display()),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            app.state.set_toast(Fit::Bad, e.to_string());
+                                        }
                                     }
-                                    Err(e) => {
-                                        this.state.set_toast(Fit::Bad, e.to_string());
-                                    }
-                                }
-                                cx.notify();
-                            }
+                                },
+                            );
                         }),
                     ))
                     .child(btn_icon(
@@ -1488,31 +1646,34 @@ fn render_signing(
                                 cx.notify();
                                 return;
                             }
-                            if let Some(dest) = rfd::FileDialog::new()
-                                .set_title("Save encrypted key backup")
-                                .set_file_name(format!("{kid_backup}.keybackup"))
-                                .save_file()
-                            {
-                                let keys = settings::app_keys(&this.state.paths.config_dir);
-                                match settings::backup(
-                                    &keys,
-                                    &kid_backup,
-                                    Zeroizing::new(pass),
-                                    &dest,
-                                ) {
-                                    Ok(()) => {
-                                        this.state.settings_ui.key_pass.set_value("");
-                                        this.state.set_toast(
-                                            Fit::Ok,
-                                            format!("Encrypted backup saved to {}.", dest.display()),
-                                        );
+                            let kid = kid_backup.clone();
+                            this.spawn_save_file(
+                                "Save encrypted key backup",
+                                format!("{kid}.keybackup"),
+                                "Key backup",
+                                &["keybackup"],
+                                cx,
+                                move |app, dest, _cx| {
+                                    let keys = settings::app_keys(&app.state.paths.config_dir);
+                                    match settings::backup(
+                                        &keys,
+                                        &kid,
+                                        Zeroizing::new(pass),
+                                        &dest,
+                                    ) {
+                                        Ok(()) => {
+                                            app.state.settings_ui.key_pass.set_value("");
+                                            app.state.set_toast(
+                                                Fit::Ok,
+                                                format!("Encrypted backup saved to {}.", dest.display()),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            app.state.set_toast(Fit::Bad, e.to_string());
+                                        }
                                     }
-                                    Err(e) => {
-                                        this.state.set_toast(Fit::Bad, e.to_string());
-                                    }
-                                }
-                                cx.notify();
-                            }
+                                },
+                            );
                         }),
                     ))
                     .child(btn_icon(
@@ -1545,7 +1706,16 @@ fn render_signing(
                     .into_any_element(),
                 p,
                 dm,
-            ));
+            );
+            if is_new {
+                own_keys_box = own_keys_box.child(motion::expand_panel(
+                    row_el.id(("key-row-new", idx)),
+                    ("key-new-anim", idx),
+                    motion_mode,
+                ));
+            } else {
+                own_keys_box = own_keys_box.child(row_el);
+            }
         }
     }
 
@@ -1583,6 +1753,9 @@ fn render_signing(
                     match settings::trust_add(&keys, &trust_file, &raw, None) {
                         Ok(added) => {
                             this.state.settings_ui.trust_text.set_value("");
+                            if let Some(first) = added.first() {
+                                this.state.newly_added_key_id = Some(first.key_id.clone());
+                            }
                             this.state.refresh_environment();
                             this.state.set_toast(
                                 Fit::Ok,
@@ -1607,33 +1780,37 @@ fn render_signing(
                 dm,
                 &mono,
                 cx.listener(|this, _, _, cx| {
-                    if let Some(file) = rfd::FileDialog::new()
-                        .set_title("Import public key (.pub) or trust list")
-                        .pick_file()
-                    {
-                        match read_key_file(&file) {
+                    this.spawn_pick_file(
+                        "Import public key (.pub) or trust list",
+                        "Public keys",
+                        &["pub", "txt"],
+                        cx,
+                        |app, file, _cx| match read_key_file(&file) {
                             Ok(text) => {
-                                let keys = settings::app_keys(&this.state.paths.config_dir);
-                                let trust_file = TrustFile::new(&this.state.paths.config_dir);
+                                let keys = settings::app_keys(&app.state.paths.config_dir);
+                                let trust_file = TrustFile::new(&app.state.paths.config_dir);
                                 match settings::trust_add(&keys, &trust_file, &text, None) {
                                     Ok(added) => {
-                                        this.state.refresh_environment();
-                                        this.state.set_toast(
+                                        if let Some(first) = added.first() {
+                                            app.state.newly_added_key_id =
+                                                Some(first.key_id.clone());
+                                        }
+                                        app.state.refresh_environment();
+                                        app.state.set_toast(
                                             Fit::Ok,
                                             format!("Added {} trusted key(s).", added.len()),
                                         );
                                     }
                                     Err(e) => {
-                                        this.state.set_toast(Fit::Bad, e.to_string());
+                                        app.state.set_toast(Fit::Bad, e.to_string());
                                     }
                                 }
                             }
                             Err(e) => {
-                                this.state.set_toast(Fit::Bad, e.to_string());
+                                app.state.set_toast(Fit::Bad, e.to_string());
                             }
-                        }
-                        cx.notify();
-                    }
+                        },
+                    );
                 }),
             )),
     );
@@ -1657,7 +1834,8 @@ fn render_signing(
             .enumerate()
         {
             let kid_rm = tk.key_id.clone();
-            trust_box = trust_box.child(row_line_icon(
+            let is_new = newly_added_kid.as_ref() == Some(&tk.key_id);
+            let row_el = row_line_icon(
                 Some(Icon::Key),
                 tk.name,
                 tk.key_id,
@@ -1689,9 +1867,64 @@ fn render_signing(
                 .into_any_element(),
                 p,
                 dm,
-            ));
+            );
+            if is_new {
+                trust_box = trust_box.child(motion::expand_panel(
+                    row_el.id(("trust-row-new", idx)),
+                    ("trust-new-anim", idx),
+                    motion_mode,
+                ));
+            } else {
+                trust_box = trust_box.child(row_el);
+            }
         }
     }
+
+    let policy_box = rule_box(p)
+        .child(row_line_icon(
+            Some(Icon::Shield),
+            "Trust all authors",
+            "Accept signed cheats and kits from any author key without checking your trust list.",
+            toggle_switch(
+                "settings-trust-all",
+                trust_all,
+                p,
+                motion_mode,
+                cx.listener(|this, _, _, cx| {
+                    this.state.settings.trust_all_authors = !this.state.settings.trust_all_authors;
+                    if this.state.settings.trust_all_authors {
+                        this.state.settings.ask_unknown_keys = false;
+                    }
+                    this.state.persist_settings();
+                    cx.notify();
+                }),
+            )
+            .into_any_element(),
+            p,
+            dm,
+        ))
+        .child(row_line_icon(
+            Some(Icon::Key),
+            "Ask before unknown signing keys",
+            "Show a confirmation prompt when verifying or pushing a pack signed by an unknown key.",
+            toggle_switch(
+                "settings-trust-ask-unknown",
+                ask_unknown,
+                p,
+                motion_mode,
+                cx.listener(|this, _, _, cx| {
+                    this.state.settings.ask_unknown_keys = !this.state.settings.ask_unknown_keys;
+                    if this.state.settings.ask_unknown_keys {
+                        this.state.settings.trust_all_authors = false;
+                    }
+                    this.state.persist_settings();
+                    cx.notify();
+                }),
+            )
+            .into_any_element(),
+            p,
+            dm,
+        ));
 
     div()
         .w_full()
@@ -1740,7 +1973,13 @@ fn render_signing(
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(section_head_icon(Some(Icon::Shield), "Trust list", None, p))
+                .child(section_head_icon(
+                    Some(Icon::Shield),
+                    "Trust list & policy",
+                    None,
+                    p,
+                ))
+                .child(policy_box)
                 .child(trust_box),
         )
 }
@@ -1888,26 +2127,17 @@ fn render_appearance(
                             Some(Icon::Eye),
                             "High contrast",
                             "Strengthen hairline rules and secondary text contrast.",
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(state_badge(
-                                    if hc { Fit::Ok } else { Fit::Off },
-                                    if hc { "On" } else { "Off" },
-                                    p,
-                                ))
-                                .child(toggle_switch(
-                                    "settings-hc-toggle",
-                                    hc,
-                                    p,
-                                    app.state.settings.motion,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.state.toggle_high_contrast();
-                                        cx.notify();
-                                    }),
-                                ))
-                                .into_any_element(),
+                            toggle_switch(
+                                "settings-hc-toggle",
+                                hc,
+                                p,
+                                app.state.settings.motion,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.toggle_high_contrast();
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element(),
                             p,
                             dm,
                         )),
@@ -2071,16 +2301,16 @@ fn render_updates(
                                 .items_center()
                                 .gap_2()
                                 .child(state_badge(status_fit, status_word, p))
-                                .child(btn_icon(
+                                .child(btn_icon_spin(
                                     "settings-upd-check",
-                                    Some(Icon::Refresh),
+                                    Icon::Refresh,
+                                    checking,
                                     if checking { "Checking..." } else { "Check Now" },
                                     BtnVariant::Secondary,
-                                    None,
                                     checking,
                                     p,
                                     dm,
-                                    &mono,
+                                    motion_mode,
                                     cx.listener(|this, _, _, cx| {
                                         this.trigger_update_check(cx);
                                     }),
@@ -2171,6 +2401,9 @@ fn render_about(
         ));
     }
 
+    let motion_mode = app.state.settings.motion;
+    let copied_tag = app.state.copied_tag.as_deref();
+
     div()
         .w_full()
         .flex()
@@ -2184,17 +2417,21 @@ fn render_about(
                         .border_b_1()
                         .border_color(p.rule)
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_4()
                         .child(
                             div()
+                                .min_w(px(260.0))
+                                .flex_1()
                                 .flex()
                                 .items_center()
                                 .gap_3()
                                 .child(mistel_mark(36.0, p))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
                                         .gap(px(2.0))
@@ -2223,19 +2460,17 @@ fn render_about(
                         .child(
                             div()
                                 .flex()
-                                .flex_none()
+                                .flex_wrap()
                                 .items_center()
                                 .gap_2()
-                                .child(btn_icon(
+                                .child(copy_btn(
                                     "settings-copy-sysinfo",
-                                    Some(Icon::Copy),
+                                    "about-sysinfo",
+                                    copied_tag,
                                     "Copy System Info",
-                                    BtnVariant::Secondary,
-                                    None,
-                                    false,
                                     p,
                                     dm,
-                                    &mono,
+                                    motion_mode,
                                     cx.listener(|this, _, _, cx| {
                                         let ver = env!("CARGO_PKG_VERSION");
                                         let info = format_system_info(
@@ -2244,10 +2479,7 @@ fn render_about(
                                             std::env::consts::OS,
                                             std::env::consts::ARCH,
                                         );
-                                        cx.write_to_clipboard(ClipboardItem::new_string(info));
-                                        this.state
-                                            .set_toast(Fit::Ok, "Copied system info to clipboard.");
-                                        cx.notify();
+                                        this.trigger_copy_feedback("about-sysinfo", info, cx);
                                     }),
                                 ))
                                 .child(btn_icon(

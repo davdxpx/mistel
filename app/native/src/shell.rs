@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use gpui::{
-    div, prelude::*, px, AnimationExt as _, AnyElement, ClipboardItem, Context, Div, Window,
+    div, prelude::*, px, AnimationExt as _, AnyElement, Context, Div, MouseButton, Window,
     WindowControlArea,
 };
 use mistel_core::keystore::Keys;
@@ -18,8 +18,8 @@ use mistel_runtime::studio;
 
 use crate::app::MistelApp;
 use crate::components::{
-    btn_icon, modal_dialog, resize_handle_h, rule_box, segment, state_badge, status_popover,
-    tag_chip, BtnVariant, Fit,
+    btn_icon, btn_icon_spin, copy_btn, modal_dialog, resize_handle_h, rule_box, segment,
+    state_badge, status_popover, tab_strip, tag_chip, BtnVariant, Fit, TabItemView,
 };
 use crate::icons::{icon, mistel_mark, Icon};
 use crate::motion;
@@ -60,12 +60,29 @@ pub fn screen_icon(screen: ScreenId) -> Icon {
 }
 
 impl MistelApp {
-    pub fn render_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub fn render_shell(
+        &mut self,
+        closing_drawer_t: Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let p = self.palette(window);
         let dm = self.density();
 
         let sidebar = self.render_sidebar(&p, cx);
         let titlebar = self.render_content_titlebar(&p, true, window, cx);
+        let show_global_tabs = self.state.screen == ScreenId::Editor
+            || self
+                .state
+                .editor_ui
+                .tabs
+                .iter()
+                .any(|t| t.path.is_some() || t.dirty);
+        let global_tabs = if show_global_tabs && !self.state.editor_ui.tabs.is_empty() {
+            Some(self.render_global_tab_strip(&p, &dm, cx))
+        } else {
+            None
+        };
         let screen_body = match self.state.screen {
             ScreenId::Projects => screens::projects::render(self, &p, &dm, cx),
             ScreenId::Library => screens::library::render(self, &p, &dm, cx),
@@ -96,6 +113,7 @@ impl MistelApp {
             .flex_col()
             .bg(p.paper)
             .child(titlebar)
+            .when_some(global_tabs, |d, strip| d.child(strip))
             .child(
                 div()
                     .flex_1()
@@ -106,8 +124,8 @@ impl MistelApp {
                     .child(revealed),
             );
 
-        if self.state.drawer_open {
-            right_col = right_col.child(self.render_bottom_drawer(&p, &dm, cx));
+        if self.state.drawer_open || closing_drawer_t.is_some() {
+            right_col = right_col.child(self.render_bottom_drawer(closing_drawer_t, &p, &dm, cx));
         }
 
         div()
@@ -117,6 +135,119 @@ impl MistelApp {
             .flex()
             .child(sidebar)
             .child(right_col)
+    }
+
+    fn render_global_tab_strip(
+        &mut self,
+        p: &Palette,
+        dm: &DensityMetrics,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let active_idx = self.state.editor_ui.active_tab;
+        let is_editor = self.state.screen == ScreenId::Editor;
+        let motion_mode = self.state.settings.motion;
+        let mono = self.state.fonts.mono.clone();
+
+        let views: Vec<TabItemView> = self
+            .state
+            .editor_ui
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| TabItemView {
+                title: tab.title.clone().into(),
+                tab_icon: if tab.path.is_some() {
+                    Icon::Editor
+                } else {
+                    Icon::File
+                },
+                dirty: tab.dirty,
+                active: is_editor && i == active_idx,
+            })
+            .collect();
+
+        let aside = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(btn_icon(
+                "global-tab-new",
+                Some(Icon::Plus),
+                "New Tab",
+                BtnVariant::Ghost,
+                None,
+                false,
+                p,
+                dm,
+                &mono,
+                cx.listener(|this, _, _, cx| {
+                    this.state
+                        .editor_ui
+                        .tabs
+                        .push(crate::state::EditorTab::new_untitled());
+                    this.state.editor_ui.active_tab = this.state.editor_ui.tabs.len() - 1;
+                    this.state.editor_ui.last_error = None;
+                    this.state.editor_ui.disasm_lines.clear();
+                    this.state.set_mode(AppMode::Studio);
+                    this.state.go_screen(ScreenId::Editor);
+                    crate::screens::editor::sync_form_name(this);
+                    cx.notify();
+                }),
+            ))
+            .into_any_element();
+
+        let entity_sel = cx.entity().downgrade();
+        let entity_cls = cx.entity().downgrade();
+
+        tab_strip(
+            "global-shell-tabs",
+            &views,
+            Some(aside),
+            p,
+            motion_mode,
+            move |idx, _, cx| {
+                let _ = entity_sel.update(cx, |this, cx| {
+                    if idx < this.state.editor_ui.tabs.len() {
+                        this.state.editor_ui.active_tab = idx;
+                        this.state.editor_ui.disasm_lines.clear();
+                        if matches!(
+                            this.state.active_input,
+                            Some(InputId::EditorSource | InputId::EditorFormName)
+                        ) {
+                            this.state.active_input = None;
+                        }
+                        this.state.set_mode(AppMode::Studio);
+                        this.state.go_screen(ScreenId::Editor);
+                        crate::screens::editor::sync_form_name(this);
+                        cx.notify();
+                    }
+                });
+            },
+            move |idx, _, cx| {
+                let _ = entity_cls.update(cx, |this, cx| {
+                    if idx < this.state.editor_ui.tabs.len() {
+                        this.state.editor_ui.tabs.remove(idx);
+                        let len = this.state.editor_ui.tabs.len();
+                        if len == 0 {
+                            this.state.editor_ui.active_tab = 0;
+                        } else if this.state.editor_ui.active_tab >= len {
+                            this.state.editor_ui.active_tab = len - 1;
+                        } else if idx < this.state.editor_ui.active_tab {
+                            this.state.editor_ui.active_tab -= 1;
+                        }
+                        this.state.editor_ui.disasm_lines.clear();
+                        if matches!(
+                            this.state.active_input,
+                            Some(InputId::EditorSource | InputId::EditorFormName)
+                        ) {
+                            this.state.active_input = None;
+                        }
+                        crate::screens::editor::sync_form_name(this);
+                        cx.notify();
+                    }
+                });
+            },
+        )
     }
 
     /// Continuous spring-animated mistletoe sidebar (216px full <-> 56px icon rail).
@@ -379,6 +510,7 @@ impl MistelApp {
     /// Resizable global diagnostic & live file-watcher console (`Ctrl+J`).
     fn render_bottom_drawer(
         &mut self,
+        closing_drawer_t: Option<f32>,
         p: &Palette,
         dm: &DensityMetrics,
         cx: &mut Context<Self>,
@@ -386,6 +518,10 @@ impl MistelApp {
         let mono = self.state.fonts.mono.clone();
         let motion_mode = self.state.settings.motion;
         let h = self.state.drawer_height;
+        let effective_h = match closing_drawer_t {
+            Some(ct) => (h * (1.0 - ct)).max(0.0),
+            None => h,
+        };
         let dragging = matches!(self.state.active_drag, Some(ResizeDrag::Drawer { .. }));
         let tab = self.state.drawer_tab;
         let filter = self.state.drawer_filter;
@@ -544,11 +680,12 @@ impl MistelApp {
             }
         }
 
-        let drawer = div()
+        let mut drawer = div()
             .id("bottom-diagnostic-drawer")
             .w_full()
-            .h(px(h))
+            .h(px(effective_h))
             .flex_none()
+            .overflow_hidden()
             .bg(p.paper)
             .flex()
             .flex_col()
@@ -578,16 +715,14 @@ impl MistelApp {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .child(btn_icon(
+                            .child(copy_btn(
                                 "drawer-copy",
-                                Some(Icon::Copy),
+                                "drawer-log",
+                                self.state.copied_tag.as_deref(),
                                 "Copy",
-                                BtnVariant::Ghost,
-                                None,
-                                false,
                                 p,
                                 dm,
-                                &mono,
+                                motion_mode,
                                 cx.listener(|this, _, _, cx| {
                                     let text = this
                                         .state
@@ -596,9 +731,7 @@ impl MistelApp {
                                         .map(|e| format!("[{}] [{}] {}", e.at, e.source, e.message))
                                         .collect::<Vec<_>>()
                                         .join("\n");
-                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                    this.state.set_toast(Fit::Ok, "Copied diagnostic output.");
-                                    cx.notify();
+                                    this.trigger_copy_feedback("drawer-log", text, cx);
                                 }),
                             ))
                             .child(btn_icon(
@@ -631,7 +764,7 @@ impl MistelApp {
                                 dm,
                                 &mono,
                                 cx.listener(|this, _, _, cx| {
-                                    this.state.drawer_open = false;
+                                    this.state.toggle_drawer();
                                     cx.notify();
                                 }),
                             )),
@@ -639,17 +772,27 @@ impl MistelApp {
             )
             .child(list);
 
-        motion::expand_panel(drawer, "drawer-open-anim", motion_mode)
+        if let Some(ct) = closing_drawer_t {
+            drawer = drawer.opacity((1.0 - ct).clamp(0.0, 1.0));
+            drawer.into_any_element()
+        } else {
+            motion::expand_panel(drawer, "drawer-open-anim", motion_mode)
+        }
     }
 
     /// Renders interactive StatusBar popovers (Devices, Signing Key selector, Dumps/Watcher, Version).
     pub fn render_status_popover(
         &mut self,
         p: &Palette,
+        closing_t: Option<f32>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let Some(pop) = self.state.status_popover else {
-            return div().into_any_element();
+        let (pop, ct) = match self.state.status_popover {
+            Some(p_active) => (p_active, None),
+            None => match (&self.state.closing_popover, closing_t) {
+                (Some((p_closing, _)), Some(t)) => (*p_closing, Some(t)),
+                _ => return div().into_any_element(),
+            },
         };
         let dm = self.density();
         let mono = self.state.fonts.mono.clone();
@@ -744,6 +887,7 @@ impl MistelApp {
                     None,
                     320.0,
                     body.into_any_element(),
+                    ct,
                     p,
                     motion_mode,
                     cx.listener(|this, _, _, cx| {
@@ -878,6 +1022,7 @@ impl MistelApp {
                     None,
                     330.0,
                     body.into_any_element(),
+                    ct,
                     p,
                     motion_mode,
                     cx.listener(|this, _, _, cx| {
@@ -949,17 +1094,13 @@ impl MistelApp {
                     &dm,
                     &mono,
                     cx.listener(|this, _, _, cx| {
-                        if let Some(folder) = rfd::FileDialog::new()
-                            .set_title("Add dump folder")
-                            .pick_folder()
-                        {
-                            if !this.state.settings.dump_folders.contains(&folder) {
-                                this.state.settings.dump_folders.push(folder);
-                                this.state.persist_settings();
-                                this.trigger_library_scan(cx);
+                        this.spawn_pick_folder("Add dump folder", cx, |app, folder, cx| {
+                            if !app.state.settings.dump_folders.contains(&folder) {
+                                app.state.settings.dump_folders.push(folder);
+                                app.state.persist_settings();
+                                app.trigger_library_scan(cx);
                             }
-                            cx.notify();
-                        }
+                        });
                     }),
                 )));
 
@@ -971,6 +1112,7 @@ impl MistelApp {
                     None,
                     340.0,
                     body.into_any_element(),
+                    ct,
                     p,
                     motion_mode,
                     cx.listener(|this, _, _, cx| {
@@ -992,16 +1134,16 @@ impl MistelApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(btn_icon(
+                            .child(btn_icon_spin(
                                 "pop-upd-check",
-                                Some(Icon::Refresh),
+                                Icon::Refresh,
+                                checking,
                                 if checking { "Checking..." } else { "Check Now" },
                                 BtnVariant::Secondary,
-                                None,
                                 checking,
                                 p,
                                 &dm,
-                                &mono,
+                                motion_mode,
                                 cx.listener(|this, _, _, cx| {
                                     this.trigger_update_check(cx);
                                 }),
@@ -1033,6 +1175,7 @@ impl MistelApp {
                     Some(8.0),
                     280.0,
                     body.into_any_element(),
+                    ct,
                     p,
                     motion_mode,
                     cx.listener(|this, _, _, cx| {
@@ -1048,10 +1191,15 @@ impl MistelApp {
     pub fn render_active_dialog(
         &mut self,
         p: &Palette,
+        closing_t: Option<f32>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let Some(dlg) = self.state.active_dialog.clone() else {
-            return div().into_any_element();
+        let (dlg, ct) = match self.state.active_dialog.clone() {
+            Some(d) => (d, None),
+            None => match (&self.state.closing_dialog, closing_t) {
+                (Some((d_closing, _)), Some(t)) => (d_closing.clone(), Some(t)),
+                _ => return div().into_any_element(),
+            },
         };
         let dm = self.density();
         let mono = self.state.fonts.mono.clone();
@@ -1152,6 +1300,7 @@ impl MistelApp {
                     480.0,
                     body.into_any_element(),
                     Some(footer.into_any_element()),
+                    ct,
                     p,
                     motion_mode,
                     cx.listener(|this, _, _, cx| {
@@ -1224,6 +1373,7 @@ impl MistelApp {
                             );
                             match keys.create(&name) {
                                 Ok(info) => {
+                                    this.state.newly_added_key_id = Some(info.key_id.clone());
                                     this.state.refresh_environment();
                                     this.state.active_signing_key = Some(info.key_id.clone());
                                     this.state.tools_ui.release_key_id = Some(info.key_id);
@@ -1253,6 +1403,7 @@ impl MistelApp {
                     440.0,
                     body.into_any_element(),
                     Some(footer.into_any_element()),
+                    ct,
                     p,
                     motion_mode,
                     cx.listener(|this, _, _, cx| {
@@ -1261,9 +1412,9 @@ impl MistelApp {
                     }),
                 )
             }
-            AppDialog::NewProject => self.render_new_project_dialog(gen, p, &dm, cx),
+            AppDialog::NewProject => self.render_new_project_dialog(gen, ct, p, &dm, cx),
             AppDialog::ProjectAction(kind) => {
-                self.render_project_action_dialog(gen, kind, p, &dm, cx)
+                self.render_project_action_dialog(gen, kind, ct, p, &dm, cx)
             }
         }
     }
@@ -1271,6 +1422,7 @@ impl MistelApp {
     fn render_new_project_dialog(
         &mut self,
         gen: u64,
+        closing_t: Option<f32>,
         p: &Palette,
         dm: &DensityMetrics,
         cx: &mut Context<Self>,
@@ -1445,22 +1597,25 @@ impl MistelApp {
                                     dm,
                                     &mono,
                                     cx.listener(|this, _, _, cx| {
-                                        if let Some(folder) = rfd::FileDialog::new()
-                                            .set_title("Choose decrypted dump folder")
-                                            .pick_folder()
-                                        {
-                                            this.state
-                                                .projects_ui
-                                                .dump_dir
-                                                .set_value(folder.display().to_string());
-                                            if let Ok(rep) = studio::inspect_dump_dir(&folder) {
-                                                if let Some(tid) = rep.title_id.clone() {
-                                                    this.state.projects_ui.title_id.set_value(tid);
+                                        this.spawn_pick_folder(
+                                            "Choose decrypted dump folder",
+                                            cx,
+                                            |app, folder, _cx| {
+                                                app.state
+                                                    .projects_ui
+                                                    .dump_dir
+                                                    .set_value(folder.display().to_string());
+                                                if let Ok(rep) = studio::inspect_dump_dir(&folder) {
+                                                    if let Some(tid) = rep.title_id.clone() {
+                                                        app.state
+                                                            .projects_ui
+                                                            .title_id
+                                                            .set_value(tid);
+                                                    }
+                                                    app.state.projects_ui.dump_report = Some(rep);
                                                 }
-                                                this.state.projects_ui.dump_report = Some(rep);
-                                            }
-                                            cx.notify();
-                                        }
+                                            },
+                                        );
                                     }),
                                 )),
                         ),
@@ -1501,16 +1656,16 @@ impl MistelApp {
                                     dm,
                                     &mono,
                                     cx.listener(|this, _, _, cx| {
-                                        if let Some(folder) = rfd::FileDialog::new()
-                                            .set_title("Choose project destination folder")
-                                            .pick_folder()
-                                        {
-                                            this.state
-                                                .projects_ui
-                                                .out_dir
-                                                .set_value(folder.display().to_string());
-                                            cx.notify();
-                                        }
+                                        this.spawn_pick_folder(
+                                            "Choose project destination folder",
+                                            cx,
+                                            |app, folder, _cx| {
+                                                app.state
+                                                    .projects_ui
+                                                    .out_dir
+                                                    .set_value(folder.display().to_string());
+                                            },
+                                        );
                                     }),
                                 )),
                         ),
@@ -1721,6 +1876,7 @@ impl MistelApp {
             560.0,
             body,
             Some(footer),
+            closing_t,
             p,
             motion_mode,
             cx.listener(|this, _, _, cx| {
@@ -1734,6 +1890,7 @@ impl MistelApp {
         &mut self,
         gen: u64,
         kind: ProjectDialogKind,
+        closing_t: Option<f32>,
         p: &Palette,
         dm: &DensityMetrics,
         cx: &mut Context<Self>,
@@ -1982,6 +2139,7 @@ impl MistelApp {
             480.0,
             body.into_any_element(),
             Some(footer.into_any_element()),
+            closing_t,
             p,
             motion_mode,
             cx.listener(|this, _, _, cx| {
@@ -1991,7 +2149,12 @@ impl MistelApp {
         )
     }
 
-    pub fn render_command_palette(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_command_palette(
+        &mut self,
+        p: &Palette,
+        closing_t: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let actions = filter_palette_actions(&self.state.palette_query);
         let selected = self
             .state
@@ -2053,9 +2216,10 @@ impl MistelApp {
             );
         }
 
-        let card = motion::dialog_card(
+        let card = motion::dialog_card_frame(
             div()
                 .id("palette-modal-card")
+                .occlude()
                 .w(px(540.0))
                 .rounded(px(5.0))
                 .border_1()
@@ -2063,7 +2227,8 @@ impl MistelApp {
                 .bg(p.paper)
                 .flex()
                 .flex_col()
-                .on_click(|_, _, _| {})
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .px_3p5()
@@ -2106,8 +2271,8 @@ impl MistelApp {
                             &dm,
                             &mono,
                             cx.listener(|this, _, _, cx| {
-                                this.state.palette_open = false;
-                                this.state.palette_query.clear();
+                                cx.stop_propagation();
+                                this.state.close_palette();
                                 cx.notify();
                             }),
                         )),
@@ -2120,25 +2285,29 @@ impl MistelApp {
                         .child(list),
                 ),
             "palette-reveal",
+            closing_t,
             motion_mode,
         );
 
-        motion::dialog_backdrop(
+        motion::dialog_backdrop_frame(
             div()
                 .id("palette-backdrop")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(gpui::hsla(0.0, 0.0, 0.05, 0.42))
                 .flex()
                 .justify_center()
                 .pt(px(72.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.palette_open = false;
-                    this.state.palette_query.clear();
+                    cx.stop_propagation();
+                    this.state.close_palette();
                     cx.notify();
                 }))
                 .child(card),
             "palette-backdrop-fade",
+            closing_t,
             motion_mode,
         )
     }

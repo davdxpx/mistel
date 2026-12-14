@@ -7,8 +7,9 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    ease_out_quint, prelude::*, px, AnimationExt as _, AnyElement, ElementId, SpringAnimation,
-    SpringConfig, SpringPlayback, Stateful,
+    ease_out_quint, prelude::*, px, AnimationExt as _, AnyElement, ElementId, Hsla,
+    SpringAnimation, SpringConfig, SpringPlayback, Stateful, Svg, TimedTransformation,
+    Transformation,
 };
 use mistel_runtime::settings::MotionMode;
 
@@ -44,6 +45,44 @@ pub fn morph_progress(started_at: Instant, mode: MotionMode) -> (f32, bool) {
     }
     let raw = (started_at.elapsed().as_secs_f32() * 1000.0 / dur as f32).clamp(0.0, 1.0);
     (ease_out_quart(raw), raw >= 1.0)
+}
+
+/// Evaluates the normalized progress `(t, finished)` of a fast exit animation (`FAST_MS`).
+pub fn close_progress(started_at: Instant, mode: MotionMode) -> (f32, bool) {
+    let dur = duration_ms(FAST_MS, mode);
+    if dur == 0 {
+        return (1.0, true);
+    }
+    let raw = (started_at.elapsed().as_secs_f32() * 1000.0 / dur as f32).clamp(0.0, 1.0);
+    (ease_out_quart(raw), raw >= 1.0)
+}
+
+/// Monochrome SVG with optional continuous rotation for sync/scan/update indicators.
+pub fn spinning_svg(
+    bytes: &'static [u8],
+    size_px: f32,
+    spinning: bool,
+    color: Hsla,
+    mode: MotionMode,
+) -> Svg {
+    let svg = gpui::svg()
+        .size(px(size_px))
+        .flex_none()
+        .data(bytes)
+        .text_color(color);
+    if spinning && mode != MotionMode::Off {
+        let period_ms = match mode {
+            MotionMode::Full => 850,
+            MotionMode::Reduced => 1400,
+            MotionMode::Off => 850,
+        };
+        svg.with_timed_transformation(TimedTransformation::rotation(
+            Duration::from_millis(period_ms),
+            Transformation::default(),
+        ))
+    } else {
+        svg
+    }
 }
 
 /// Mistel's physical slide spring (for navigation markers, sidebar width, and segments).
@@ -153,6 +192,19 @@ pub fn dialog_backdrop(
     .into_any_element()
 }
 
+/// Modal backdrop enter or exit transition (`closing_t = Some(0..1)` when closing).
+pub fn dialog_backdrop_frame(
+    el: Stateful<gpui::Div>,
+    id: impl Into<ElementId>,
+    closing_t: Option<f32>,
+    mode: MotionMode,
+) -> AnyElement {
+    if let Some(t) = closing_t {
+        return el.opacity((1.0 - t).clamp(0.0, 1.0)).into_any_element();
+    }
+    dialog_backdrop(el, id, mode)
+}
+
 /// Modal dialog entrance (subtle upward rise + opacity fade).
 pub fn dialog_card(
     el: Stateful<gpui::Div>,
@@ -175,6 +227,23 @@ pub fn dialog_card(
     .into_any_element()
 }
 
+/// Modal card enter or exit transition (`closing_t = Some(0..1)` when closing).
+pub fn dialog_card_frame(
+    el: Stateful<gpui::Div>,
+    id: impl Into<ElementId>,
+    closing_t: Option<f32>,
+    mode: MotionMode,
+) -> AnyElement {
+    if let Some(t) = closing_t {
+        let drop_y = if mode == MotionMode::Full { 10.0 } else { 2.0 };
+        return el
+            .opacity((1.0 - 0.85 * t).clamp(0.0, 1.0))
+            .mt(px(drop_y * t))
+            .into_any_element();
+    }
+    dialog_card(el, id, mode)
+}
+
 /// Upward popover entrance for interactive StatusBar menus.
 pub fn popover_up(
     el: Stateful<gpui::Div>,
@@ -195,6 +264,23 @@ pub fn popover_up(
         },
     )
     .into_any_element()
+}
+
+/// Popover enter or downward exit transition (`closing_t = Some(0..1)` when closing).
+pub fn popover_up_frame(
+    el: Stateful<gpui::Div>,
+    id: impl Into<ElementId>,
+    closing_t: Option<f32>,
+    mode: MotionMode,
+) -> AnyElement {
+    if let Some(t) = closing_t {
+        let drop_down = if mode == MotionMode::Full { 8.0 } else { 2.0 };
+        return el
+            .opacity((1.0 - 0.85 * t).clamp(0.0, 1.0))
+            .mb(px(-drop_down * t))
+            .into_any_element();
+    }
+    popover_up(el, id, mode)
 }
 
 /// Accordion / drawer expansion reveal.
@@ -250,6 +336,22 @@ pub fn toast_enter(
         move |node, delta| node.opacity(delta).mb(px(6.0 * (1.0 - delta))),
     )
     .into_any_element()
+}
+
+/// Toast enter or slide-down exit transition (`closing_t = Some(0..1)` when closing).
+pub fn toast_frame(
+    el: Stateful<gpui::Div>,
+    id: impl Into<ElementId>,
+    closing_t: Option<f32>,
+    mode: MotionMode,
+) -> AnyElement {
+    if let Some(t) = closing_t {
+        return el
+            .opacity((1.0 - t).clamp(0.0, 1.0))
+            .mb(px(-6.0 * t))
+            .into_any_element();
+    }
+    toast_enter(el, id, mode)
 }
 
 #[cfg(test)]

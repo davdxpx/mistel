@@ -7,7 +7,7 @@ use gpui::{
 };
 use mistel_runtime::settings::MotionMode;
 
-use crate::icons::{icon, Icon};
+use crate::icons::{icon, icon_spin, Icon};
 use crate::motion;
 use crate::theme::{DensityMetrics, Palette};
 
@@ -126,6 +126,115 @@ pub fn btn_icon(
             .hover(move |s| s.bg(hover_bg))
             .on_click(on_click)
     }
+}
+
+/// Secondary/primary button whose leading icon spins cleanly while `spinning` is true.
+#[allow(clippy::too_many_arguments)]
+pub fn btn_icon_spin(
+    id: impl Into<ElementId>,
+    lead_icon: Icon,
+    spinning: bool,
+    label: impl Into<SharedString>,
+    variant: BtnVariant,
+    disabled: bool,
+    p: &Palette,
+    dm: &DensityMetrics,
+    motion_mode: MotionMode,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (bg, border, fg, hover_bg) = match variant {
+        BtnVariant::Primary => (p.ink, p.ink, p.pri_text, p.ink_hover),
+        BtnVariant::Secondary => (p.paper, p.rule2, p.ink, p.wash),
+        BtnVariant::Ghost => (
+            gpui::transparent_black(),
+            gpui::transparent_black(),
+            p.ink2,
+            p.wash,
+        ),
+        BtnVariant::Danger => (p.paper, p.bad_line, p.bad, p.bad_bg),
+    };
+
+    let el = div()
+        .id(id)
+        .h(dm.btn_h)
+        .px_3()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_color(fg)
+        .text_sm()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .child(icon_spin(lead_icon, 14.0, spinning, fg, motion_mode))
+        .child(label.into());
+
+    if disabled {
+        el.opacity(0.45)
+    } else {
+        el.cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(on_click)
+    }
+}
+
+/// Editorial copy button that briefly transforms its icon into a crisp checkmark (`Icon::Check`) with fade motion.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_btn(
+    id: &'static str,
+    tag: &str,
+    copied_tag: Option<&str>,
+    label: &str,
+    p: &Palette,
+    dm: &DensityMetrics,
+    motion_mode: MotionMode,
+    on_copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let is_copied = copied_tag == Some(tag);
+    let (bg, border, fg) = if is_copied {
+        (p.ok_bg, p.ok_line, p.ok)
+    } else {
+        (p.paper, p.rule2, p.ink)
+    };
+    let hover_bg = if is_copied { p.ok_bg } else { p.wash };
+    let ic = if is_copied { Icon::Check } else { Icon::Copy };
+    let text = if is_copied { "Copied" } else { label };
+    let swap_gen = if is_copied { 901usize } else { 900usize };
+
+    div()
+        .id(id)
+        .h(dm.btn_h)
+        .px_3()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_color(fg)
+        .text_sm()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(on_copy)
+        .child(motion::fade_swap(
+            div()
+                .id((id, swap_gen))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(icon(ic, 14.0, fg))
+                .child(text.to_string()),
+            (id, swap_gen + 100),
+            motion_mode,
+        ))
 }
 
 /// Editorial `.phead`: page header bar with title, calm subtitle, and right actions (`border-b rule`).
@@ -490,11 +599,12 @@ pub fn tag_chip(label: impl Into<SharedString>, mono: &SharedString, p: &Palette
         .child(label.into())
 }
 
-/// Bottom-right animated status toast (`motion::toast_enter`).
+/// Bottom-right animated status toast (`motion::toast_frame`).
 pub fn toast_banner(
     gen: u64,
     kind: Fit,
     message: &str,
+    closing_t: Option<f32>,
     p: &Palette,
     motion_mode: MotionMode,
     on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -506,6 +616,7 @@ pub fn toast_banner(
     };
     let el = div()
         .id(("toast-banner", gen as usize))
+        .occlude()
         .max_w(px(420.0))
         .px_3p5()
         .py_2p5()
@@ -528,14 +639,20 @@ pub fn toast_banner(
         .child(
             div()
                 .id(("toast-close", gen as usize))
-                .px_1()
+                .size(px(20.0))
+                .rounded(px(3.0))
+                .flex()
+                .items_center()
+                .justify_center()
                 .cursor_pointer()
-                .text_xs()
-                .text_color(fg)
-                .child("x")
-                .on_click(on_dismiss),
+                .hover(|s| s.opacity(0.7))
+                .on_click(move |ev, w, cx| {
+                    cx.stop_propagation();
+                    on_dismiss(ev, w, cx);
+                })
+                .child(icon(Icon::WinClose, 10.0, fg)),
         );
-    motion::toast_enter(el, ("toast-anim", gen as usize), motion_mode)
+    motion::toast_frame(el, ("toast-anim", gen as usize), closing_t, motion_mode)
 }
 
 /// Official engine emblem icon for built-in/planned engines.
@@ -589,7 +706,7 @@ pub fn toggle_switch(
         )
 }
 
-/// Editorial modal dialog with animated backdrop fade and card entrance.
+/// Editorial modal dialog with animated backdrop fade, card entrance/exit, and strict click occlusion.
 #[allow(clippy::too_many_arguments)]
 pub fn modal_dialog(
     id: &'static str,
@@ -599,6 +716,7 @@ pub fn modal_dialog(
     width_px: f32,
     body: AnyElement,
     footer: Option<AnyElement>,
+    closing_t: Option<f32>,
     p: &Palette,
     motion_mode: MotionMode,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -608,13 +726,15 @@ pub fn modal_dialog(
     let close_bg = close_cb;
     let card = div()
         .id((id, (gen as usize).wrapping_add(10)))
+        .occlude()
         .w(px(width_px))
         .max_w_full()
         .rounded(px(5.0))
         .border_1()
         .border_color(p.rule2)
         .bg(p.paper)
-        .on_click(|_, _, _| {})
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
         .flex()
         .flex_col()
         .child(
@@ -654,7 +774,10 @@ pub fn modal_dialog(
                         .justify_center()
                         .cursor_pointer()
                         .hover(|s| s.bg(p.wash))
-                        .on_click(move |ev, window, cx| close_top(ev, window, cx))
+                        .on_click(move |ev, window, cx| {
+                            cx.stop_propagation();
+                            close_top(ev, window, cx);
+                        })
                         .child(icon(Icon::WinClose, 12.0, p.ink2)),
                 ),
         )
@@ -675,10 +798,15 @@ pub fn modal_dialog(
             )
         });
 
-    let animated_card =
-        motion::dialog_card(card, (id, (gen as usize).wrapping_add(12)), motion_mode);
+    let animated_card = motion::dialog_card_frame(
+        card,
+        (id, (gen as usize).wrapping_add(12)),
+        closing_t,
+        motion_mode,
+    );
     let backdrop = div()
         .id((id, gen as usize))
+        .occlude()
         .absolute()
         .inset_0()
         .bg(gpui::hsla(0.0, 0.0, 0.05, 0.42))
@@ -686,13 +814,22 @@ pub fn modal_dialog(
         .items_center()
         .justify_center()
         .p_6()
-        .on_click(move |ev, window, cx| close_bg(ev, window, cx))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |ev, window, cx| {
+            cx.stop_propagation();
+            close_bg(ev, window, cx);
+        })
         .child(animated_card);
 
-    motion::dialog_backdrop(backdrop, (id, (gen as usize).wrapping_add(13)), motion_mode)
+    motion::dialog_backdrop_frame(
+        backdrop,
+        (id, (gen as usize).wrapping_add(13)),
+        closing_t,
+        motion_mode,
+    )
 }
 
-/// Upward-animating StatusBar popover anchored cleanly above the bottom status bar.
+/// Upward-animating StatusBar popover anchored cleanly above the bottom status bar with strict occlusion.
 #[allow(clippy::too_many_arguments)]
 pub fn status_popover(
     id: &'static str,
@@ -702,6 +839,7 @@ pub fn status_popover(
     right_px: Option<f32>,
     width_px: f32,
     body: AnyElement,
+    closing_t: Option<f32>,
     p: &Palette,
     motion_mode: MotionMode,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -710,12 +848,14 @@ pub fn status_popover(
     let close_x = close_cb.clone();
     let card = div()
         .id((id, (gen as usize).wrapping_add(1)))
+        .occlude()
         .w(px(width_px))
         .rounded(px(5.0))
         .border_1()
         .border_color(p.rule2)
         .bg(p.paper)
-        .on_click(|_, _, _| {})
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
         .flex()
         .flex_col()
         .child(
@@ -738,19 +878,29 @@ pub fn status_popover(
                 .child(
                     div()
                         .id((id, (gen as usize).wrapping_add(2)))
-                        .px_1()
+                        .size(px(22.0))
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
-                        .text_xs()
-                        .text_color(p.ink3)
-                        .hover(|s| s.text_color(p.ink))
-                        .on_click(move |ev, w, cx| close_x(ev, w, cx))
-                        .child(icon(Icon::WinClose, 11.0, p.ink3)),
+                        .hover(|s| s.bg(p.paper))
+                        .on_click(move |ev, w, cx| {
+                            cx.stop_propagation();
+                            close_x(ev, w, cx);
+                        })
+                        .child(icon(Icon::WinClose, 11.0, p.ink2)),
                 ),
         )
         .child(div().p_3().flex().flex_col().gap_2().child(body));
 
-    let animated = motion::popover_up(card, (id, (gen as usize).wrapping_add(3)), motion_mode);
-    let mut wrap = div().absolute().bottom(px(30.0));
+    let animated = motion::popover_up_frame(
+        card,
+        (id, (gen as usize).wrapping_add(3)),
+        closing_t,
+        motion_mode,
+    );
+    let mut wrap = div().occlude().absolute().bottom(px(32.0));
     if let Some(l) = left_px {
         wrap = wrap.left(px(l));
     }
@@ -760,11 +910,177 @@ pub fn status_popover(
 
     div()
         .id((id, (gen as usize).wrapping_add(4)))
+        .occlude()
         .absolute()
         .inset_0()
-        .on_click(move |ev, w, cx| close_cb(ev, w, cx))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |ev, w, cx| {
+            cx.stop_propagation();
+            close_cb(ev, w, cx);
+        })
         .child(wrap.child(animated))
         .into_any_element()
+}
+
+/// View model for one tab inside Mistel's global 38px `tab_strip` (`TabStrip.svelte` geometry).
+pub struct TabItemView {
+    pub title: SharedString,
+    pub tab_icon: Icon,
+    pub dirty: bool,
+    pub active: bool,
+}
+
+/// Authentic Mistel `TabStrip` bar (`38px` `wash` bar, active `paper` tab fusing down via `-1px` bottom margin).
+#[allow(clippy::too_many_arguments)]
+pub fn tab_strip(
+    id: &'static str,
+    tabs: &[TabItemView],
+    aside: Option<AnyElement>,
+    p: &Palette,
+    motion_mode: MotionMode,
+    on_select: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
+    on_close: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let mut row = div()
+        .h(px(38.0))
+        .w_full()
+        .flex_none()
+        .bg(p.wash)
+        .border_b_1()
+        .border_color(p.rule)
+        .flex()
+        .items_stretch();
+
+    let mut list = div()
+        .id((id, 1usize))
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .overflow_x_scroll()
+        .flex()
+        .items_stretch();
+
+    for (idx, t) in tabs.iter().enumerate() {
+        let on_sel = on_select.clone();
+        let on_cls_mid = on_close.clone();
+        let on_cls_btn = on_close.clone();
+
+        let tab_bg = if t.active {
+            p.paper
+        } else {
+            gpui::transparent_black()
+        };
+        let tab_fg = if t.active { p.ink } else { p.ink2 };
+        let icon_fg = if t.active { p.leaf_accent } else { p.ink3 };
+        let hover_bg = if t.active { p.paper } else { p.sel };
+        let group_id: SharedString = format!("{id}-tab-{idx}").into();
+        let fw = if t.active {
+            gpui::FontWeight::SEMIBOLD
+        } else {
+            gpui::FontWeight::NORMAL
+        };
+
+        let close_btn = div()
+            .id((id, 1000usize + idx))
+            .size(px(18.0))
+            .flex_none()
+            .rounded(px(3.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(p.rule))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, w, cx| {
+                cx.stop_propagation();
+                on_cls_btn(idx, w, cx);
+            })
+            .child(if t.dirty {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .size(px(6.0))
+                            .rounded(px(3.0))
+                            .bg(p.ink)
+                            .group_hover(group_id.clone(), |s| s.w_0().h_0().opacity(0.0)),
+                    )
+                    .child(
+                        div()
+                            .opacity(0.0)
+                            .w_0()
+                            .h_0()
+                            .overflow_hidden()
+                            .group_hover(group_id.clone(), |s| {
+                                s.opacity(1.0).w(px(10.0)).h(px(10.0))
+                            })
+                            .child(icon(Icon::WinClose, 10.0, p.ink2)),
+                    )
+                    .into_any_element()
+            } else {
+                motion::fade_swap(
+                    div()
+                        .id((id, 3000usize + idx))
+                        .opacity(if t.active { 0.72 } else { 0.0 })
+                        .group_hover(group_id.clone(), |s| s.opacity(1.0))
+                        .child(icon(Icon::WinClose, 10.0, p.ink2)),
+                    (id, 4000usize + idx),
+                    motion_mode,
+                )
+            });
+
+        let mut tab_el = div()
+            .id((id, 5000usize + idx))
+            .group(group_id)
+            .h_full()
+            .min_w(px(110.0))
+            .max_w(px(210.0))
+            .px_2p5()
+            .border_r_1()
+            .border_color(p.rule)
+            .bg(tab_bg)
+            .text_color(tab_fg)
+            .text_xs()
+            .font_weight(fw)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .on_mouse_down(MouseButton::Middle, move |_, w, cx| {
+                cx.stop_propagation();
+                on_cls_mid(idx, w, cx);
+            })
+            .on_click(move |_, w, cx| on_sel(idx, w, cx))
+            .child(icon(t.tab_icon, 13.0, icon_fg))
+            .child(div().flex_1().min_w_0().truncate().child(t.title.clone()))
+            .child(close_btn);
+
+        if t.active {
+            tab_el = tab_el.mb(px(-1.0));
+        }
+
+        list = list.child(tab_el);
+    }
+
+    row = row.child(list);
+    if let Some(a) = aside {
+        row = row.child(
+            div()
+                .flex_none()
+                .h_full()
+                .px_3()
+                .border_l_1()
+                .border_color(p.rule)
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(a),
+        );
+    }
+    row
 }
 
 /// Interactive vertical split-pane resize handle (5px hit area, 1px hairline indicator).

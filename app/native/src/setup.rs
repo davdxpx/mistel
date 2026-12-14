@@ -441,13 +441,13 @@ impl MistelApp {
                             dm,
                             &mono,
                             cx.listener(|this, _, _, cx| {
-                                if let Some(folder) = rfd::FileDialog::new()
-                                    .set_title("Choose Mistel workspace folder")
-                                    .pick_folder()
-                                {
-                                    this.state.set_workspace_root(folder);
-                                    cx.notify();
-                                }
+                                this.spawn_pick_folder(
+                                    "Choose Mistel workspace folder",
+                                    cx,
+                                    |app, folder, _cx| {
+                                        app.state.set_workspace_root(folder);
+                                    },
+                                );
                             }),
                         )
                         .into_any_element(),
@@ -469,16 +469,16 @@ impl MistelApp {
                             dm,
                             &mono,
                             cx.listener(|this, _, _, cx| {
-                                if let Some(folder) = rfd::FileDialog::new()
-                                    .set_title("Add cheats or packs folder")
-                                    .pick_folder()
-                                {
-                                    if !this.state.settings.folders.contains(&folder) {
-                                        this.state.settings.folders.push(folder);
-                                        this.state.persist_settings();
-                                    }
-                                    cx.notify();
-                                }
+                                this.spawn_pick_folder(
+                                    "Add cheats or packs folder",
+                                    cx,
+                                    |app, folder, _cx| {
+                                        if !app.state.settings.folders.contains(&folder) {
+                                            app.state.settings.folders.push(folder);
+                                            app.state.persist_settings();
+                                        }
+                                    },
+                                );
                             }),
                         )
                         .into_any_element(),
@@ -500,16 +500,16 @@ impl MistelApp {
                             dm,
                             &mono,
                             cx.listener(|this, _, _, cx| {
-                                if let Some(folder) = rfd::FileDialog::new()
-                                    .set_title("Add game dumps folder")
-                                    .pick_folder()
-                                {
-                                    if !this.state.settings.dump_folders.contains(&folder) {
-                                        this.state.settings.dump_folders.push(folder);
-                                        this.state.persist_settings();
-                                    }
-                                    cx.notify();
-                                }
+                                this.spawn_pick_folder(
+                                    "Add game dumps folder",
+                                    cx,
+                                    |app, folder, _cx| {
+                                        if !app.state.settings.dump_folders.contains(&folder) {
+                                            app.state.settings.dump_folders.push(folder);
+                                            app.state.persist_settings();
+                                        }
+                                    },
+                                );
                             }),
                         )
                         .into_any_element(),
@@ -579,7 +579,6 @@ impl MistelApp {
             let preview = eng.support == EngineSupport::Preview;
             let eng_id_select = eng.id.clone();
             let eng_id_link = eng.id.clone();
-            let eng_name = eng.name.clone();
             let eng_ic = engine_icon(&eng.id);
             let badge = if preview {
                 state_badge(Fit::Off, "Coming soon", p)
@@ -635,13 +634,14 @@ impl MistelApp {
                         dm,
                         &mono,
                         cx.listener(move |this, _, _, cx| {
-                            if let Some(folder) = rfd::FileDialog::new()
-                                .set_title(format!("Locate local {eng_name} folder"))
-                                .pick_folder()
-                            {
-                                this.state.link_engine_folder(&eng_id_link, folder);
-                                cx.notify();
-                            }
+                            let eng_id = eng_id_link.clone();
+                            this.spawn_pick_folder(
+                                "Locate local engine folder",
+                                cx,
+                                move |app, folder, _cx| {
+                                    app.state.link_engine_folder(&eng_id, folder);
+                                },
+                            );
                         }),
                     ))
                 })
@@ -758,23 +758,28 @@ impl MistelApp {
                                 dm,
                                 &mono,
                                 cx.listener(|this, _, _, cx| {
-                                    if let Some(file) = rfd::FileDialog::new()
-                                        .set_title("Select Switch prod.keys")
-                                        .pick_file()
-                                    {
-                                        if let Ok(mut env) = mistel_core::recomp::load_recomp_env(
-                                            &this.state.paths.config_dir,
-                                        ) {
-                                            env.prod_keys = Some(file.display().to_string());
-                                            let _ = mistel_core::recomp::save_recomp_env(
-                                                &this.state.paths.config_dir,
-                                                &env,
-                                            );
-                                            this.state.refresh_environment();
-                                            this.state.set_toast(Fit::Ok, "Saved prod.keys path.");
-                                        }
-                                        cx.notify();
-                                    }
+                                    this.spawn_pick_file(
+                                        "Select Switch prod.keys",
+                                        "Keys",
+                                        &["keys"],
+                                        cx,
+                                        |app, file, _cx| {
+                                            if let Ok(mut env) =
+                                                mistel_core::recomp::load_recomp_env(
+                                                    &app.state.paths.config_dir,
+                                                )
+                                            {
+                                                env.prod_keys = Some(file.display().to_string());
+                                                let _ = mistel_core::recomp::save_recomp_env(
+                                                    &app.state.paths.config_dir,
+                                                    &env,
+                                                );
+                                                app.state.refresh_environment();
+                                                app.state
+                                                    .set_toast(Fit::Ok, "Saved prod.keys path.");
+                                            }
+                                        },
+                                    );
                                 }),
                             )
                             .into_any_element(),

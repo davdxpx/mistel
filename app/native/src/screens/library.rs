@@ -7,9 +7,9 @@ use mistel_runtime::settings::{AppMode, Target};
 
 use crate::app::MistelApp;
 use crate::components::{
-    btn_icon, fit_strip, inspector_shell, kv_row, list_row, page_head, resize_handle_v,
-    row_line_icon, rule_box, section_head_icon, segment, state_badge, table_head, tag_chip,
-    BtnVariant, Fit,
+    btn_icon, btn_icon_spin, fit_strip, inspector_shell, kv_row, list_row, page_head,
+    resize_handle_v, row_line_icon, rule_box, section_head_icon, segment, state_badge, table_head,
+    tag_chip, BtnVariant, Fit,
 };
 use crate::icons::Icon;
 use crate::motion;
@@ -623,22 +623,23 @@ fn render_inspector(
                         dm,
                         mono,
                         cx.listener(|this, _, _, cx| {
-                            if let Some(folder) = rfd::FileDialog::new()
-                                .set_title("Choose copy destination folder")
-                                .pick_folder()
-                            {
-                                if this.state.library_ui.target_name.value.trim().is_empty() {
-                                    if let Some(name) = folder.file_name().and_then(|n| n.to_str())
-                                    {
-                                        this.state.library_ui.target_name.set_value(name);
+                            this.spawn_pick_folder(
+                                "Choose copy destination folder",
+                                cx,
+                                |app, folder, _cx| {
+                                    if app.state.library_ui.target_name.value.trim().is_empty() {
+                                        if let Some(name) =
+                                            folder.file_name().and_then(|n| n.to_str())
+                                        {
+                                            app.state.library_ui.target_name.set_value(name);
+                                        }
                                     }
-                                }
-                                this.state
-                                    .library_ui
-                                    .target_path
-                                    .set_value(folder.display().to_string());
-                                cx.notify();
-                            }
+                                    app.state
+                                        .library_ui
+                                        .target_path
+                                        .set_value(folder.display().to_string());
+                                },
+                            );
                         }),
                     ))
                     .child(btn_icon(
@@ -736,16 +737,13 @@ pub fn render(
             dm,
             &mono,
             cx.listener(|this, _, _, cx| {
-                if let Some(folder) = rfd::FileDialog::new()
-                    .set_title("Add cheat or pack folder")
-                    .pick_folder()
-                {
-                    if !this.state.settings.folders.contains(&folder) {
-                        this.state.settings.folders.push(folder);
-                        this.state.persist_settings();
+                this.spawn_pick_folder("Add cheat or pack folder", cx, |app, folder, cx| {
+                    if !app.state.settings.folders.contains(&folder) {
+                        app.state.settings.folders.push(folder);
+                        app.state.persist_settings();
                     }
-                    this.trigger_library_scan(cx);
-                }
+                    app.trigger_library_scan(cx);
+                });
             }),
         ))
         .child(btn_icon(
@@ -759,28 +757,25 @@ pub fn render(
             dm,
             &mono,
             cx.listener(|this, _, _, cx| {
-                if let Some(folder) = rfd::FileDialog::new()
-                    .set_title("Add game dump folder")
-                    .pick_folder()
-                {
-                    if !this.state.settings.dump_folders.contains(&folder) {
-                        this.state.settings.dump_folders.push(folder);
-                        this.state.persist_settings();
+                this.spawn_pick_folder("Add game dump folder", cx, |app, folder, cx| {
+                    if !app.state.settings.dump_folders.contains(&folder) {
+                        app.state.settings.dump_folders.push(folder);
+                        app.state.persist_settings();
                     }
-                    this.trigger_library_scan(cx);
-                }
+                    app.trigger_library_scan(cx);
+                });
             }),
         ))
-        .child(btn_icon(
+        .child(btn_icon_spin(
             "lib-rescan",
-            Some(Icon::Refresh),
+            Icon::Refresh,
+            scanning,
             if scanning { "Scanning..." } else { "Rescan" },
             BtnVariant::Primary,
-            None,
             scanning,
             p,
             dm,
-            &mono,
+            app.state.settings.motion,
             cx.listener(|this, _, _, cx| {
                 this.trigger_library_scan(cx);
             }),

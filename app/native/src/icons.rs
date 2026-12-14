@@ -4,7 +4,9 @@
 //! receives an explicit color, and the Mistel mark stacks leaves + berries as two vector layers.
 
 use gpui::{div, prelude::*, px, Div, Hsla, Svg};
+use mistel_runtime::settings::MotionMode;
 
+use crate::motion;
 use crate::theme::Palette;
 
 const MARK_LEAVES: &[u8] = include_bytes!("../assets/icons/mark-leaves.svg");
@@ -130,6 +132,17 @@ pub fn icon(kind: Icon, size_px: f32, color: Hsla) -> Svg {
         .flex_none()
         .data(kind.bytes())
         .text_color(color)
+}
+
+/// Renders a monochrome Mistel SVG icon that smoothly spins while `spinning` is true.
+pub fn icon_spin(
+    kind: Icon,
+    size_px: f32,
+    spinning: bool,
+    color: Hsla,
+    motion_mode: MotionMode,
+) -> Svg {
+    motion::spinning_svg(kind.bytes(), size_px, spinning, color, motion_mode)
 }
 
 /// Renders the two-tone Mistel brand mark (two leaves + three white berries).

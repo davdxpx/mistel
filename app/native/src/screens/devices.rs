@@ -11,8 +11,8 @@ use mistel_runtime::device::{
 
 use crate::app::MistelApp;
 use crate::components::{
-    btn_icon, inspector_shell, kv_row, list_row, page_head, resize_handle_v, row_line_icon,
-    rule_box, section_head_icon, state_badge, table_head, tag_chip, BtnVariant, Fit,
+    btn_icon, btn_icon_spin, inspector_shell, kv_row, list_row, page_head, resize_handle_v,
+    row_line_icon, rule_box, section_head_icon, state_badge, table_head, tag_chip, BtnVariant, Fit,
 };
 use crate::icons::{icon, Icon};
 use crate::motion;
@@ -146,7 +146,7 @@ fn require_adb(app: &mut MistelApp, cx: &mut Context<MistelApp>) -> Option<(Path
     }
 }
 
-fn run_discover(app: &mut MistelApp, cx: &mut Context<MistelApp>) {
+pub fn run_discover(app: &mut MistelApp, cx: &mut Context<MistelApp>) {
     let Some((adb_path, managed)) = require_adb(app, cx) else {
         return;
     };
@@ -1545,20 +1545,22 @@ fn render_inspector(
         dm,
         mono,
         cx.listener(|this, _, _, cx| {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Choose cheat file or pack")
-                .add_filter("Mistel cheats", &["mncf", "mncp"])
-                .pick_file()
-            {
-                run_inspect(
-                    this,
-                    SourceRef {
-                        path,
-                        in_pack: None,
-                    },
-                    cx,
-                );
-            }
+            this.spawn_pick_file(
+                "Choose cheat file or pack",
+                "Mistel cheats",
+                &["mncf", "mncp"],
+                cx,
+                |app, path, cx| {
+                    run_inspect(
+                        app,
+                        SourceRef {
+                            path,
+                            in_pack: None,
+                        },
+                        cx,
+                    );
+                },
+            );
         }),
     ));
 
@@ -1736,20 +1738,20 @@ pub fn render(
                 run_restart_server(this, cx);
             }),
         ))
-        .child(btn_icon(
+        .child(btn_icon_spin(
             "devices-refresh",
-            Some(Icon::Refresh),
+            Icon::Refresh,
+            busy,
             if busy {
                 "Working..."
             } else {
                 "Refresh Devices"
             },
             BtnVariant::Primary,
-            None,
             busy || !has_adb,
             p,
             dm,
-            &mono,
+            app.state.settings.motion,
             cx.listener(|this, _, _, cx| {
                 run_discover(this, cx);
             }),

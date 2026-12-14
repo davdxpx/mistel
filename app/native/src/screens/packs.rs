@@ -6,8 +6,8 @@ use mistel_runtime::library::{self, CopyItem, PackDetails, PackFileInfo};
 
 use crate::app::MistelApp;
 use crate::components::{
-    btn_icon, inspector_shell, kv_row, list_row, page_head, resize_handle_v, row_line_icon,
-    rule_box, section_head_icon, state_badge, table_head, tag_chip, BtnVariant, Fit,
+    btn_icon, btn_icon_spin, inspector_shell, kv_row, list_row, page_head, resize_handle_v,
+    row_line_icon, rule_box, section_head_icon, state_badge, table_head, tag_chip, BtnVariant, Fit,
 };
 use crate::icons::Icon;
 use crate::motion;
@@ -481,14 +481,16 @@ fn render_inspector(
         dm,
         mono,
         cx.listener(move |this, _, _, cx| {
-            if let Some(folder) = rfd::FileDialog::new()
-                .set_title("Choose destination folder for pack files")
-                .pick_folder()
-            {
-                let label = folder.display().to_string();
-                let items = copy_items_for_pack(&details_pick, folder);
-                start_copy_pack_items(this, items, label, cx);
-            }
+            let details_clone = details_pick.clone();
+            this.spawn_pick_folder(
+                "Choose destination folder for pack files",
+                cx,
+                move |app, folder, cx| {
+                    let label = folder.display().to_string();
+                    let items = copy_items_for_pack(&details_clone, folder);
+                    start_copy_pack_items(app, items, label, cx);
+                },
+            );
         }),
     ));
 
@@ -539,20 +541,21 @@ pub fn render(
         format!("{} signed or unsigned .mncp packs indexed", packs.len())
     };
 
+    let motion_mode = app.state.settings.motion;
     let right_actions = div()
         .flex()
         .items_center()
         .gap_2()
-        .child(btn_icon(
+        .child(btn_icon_spin(
             "packs-rescan",
-            Some(Icon::Refresh),
+            Icon::Refresh,
+            scanning,
             if scanning { "Scanning..." } else { "Rescan" },
             BtnVariant::Secondary,
-            None,
             scanning,
             p,
             dm,
-            &mono,
+            motion_mode,
             cx.listener(|this, _, _, cx| {
                 this.trigger_library_scan(cx);
             }),
@@ -568,13 +571,15 @@ pub fn render(
             dm,
             &mono,
             cx.listener(|this, _, _, cx| {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Open .mncp pack file")
-                    .add_filter("Mistel Pack", &["mncp"])
-                    .pick_file()
-                {
-                    start_read_pack(this, path, None, cx);
-                }
+                this.spawn_pick_file(
+                    "Open .mncp pack file",
+                    "Mistel Pack",
+                    &["mncp"],
+                    cx,
+                    |app, path, cx| {
+                        start_read_pack(app, path, None, cx);
+                    },
+                );
             }),
         ))
         .into_any_element();

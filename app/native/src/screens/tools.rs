@@ -1,6 +1,6 @@
 //! 4-tab Studio Tool Hub: Import & Convert, Port, Release & Sign, and Verify.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -1230,16 +1230,15 @@ fn render_convert_tab(
                     dm,
                     mono,
                     cx.listener(|this, _, _, cx| {
-                        if let Some(paths) = rfd::FileDialog::new()
-                            .set_title("Pick cheat files, ZIPs, or packs")
-                            .add_filter(
-                                "Cheat sources",
-                                &["txt", "ips", "ips32", "pchtxt", "mncf", "zip", "mncp"],
-                            )
-                            .pick_files()
-                        {
-                            spawn_convert_inspect(this, paths, cx);
-                        }
+                        this.spawn_pick_files(
+                            "Pick cheat files, ZIPs, or packs",
+                            "Cheat sources",
+                            &["txt", "ips", "ips32", "pchtxt", "mncf", "zip", "mncp"],
+                            cx,
+                            |app, paths, cx| {
+                                spawn_convert_inspect(app, paths, cx);
+                            },
+                        );
                     }),
                 ))
                 .child(btn_icon(
@@ -1253,12 +1252,13 @@ fn render_convert_tab(
                     dm,
                     mono,
                     cx.listener(|this, _, _, cx| {
-                        if let Some(folder) = rfd::FileDialog::new()
-                            .set_title("Pick folder with cheat files")
-                            .pick_folder()
-                        {
-                            spawn_convert_inspect(this, vec![folder], cx);
-                        }
+                        this.spawn_pick_folder(
+                            "Pick folder with cheat files",
+                            cx,
+                            |app, folder, cx| {
+                                spawn_convert_inspect(app, vec![folder], cx);
+                            },
+                        );
                     }),
                 ))
                 .child(btn_icon(
@@ -1482,12 +1482,9 @@ fn render_convert_tab(
                 dm,
                 mono,
                 cx.listener(|this, _, _, cx| {
-                    if let Some(folder) = rfd::FileDialog::new()
-                        .set_title("Choose folder to save .mncf")
-                        .pick_folder()
-                    {
-                        spawn_convert_save_mncf(this, folder, cx);
-                    }
+                    this.spawn_pick_folder("Choose folder to save .mncf", cx, |app, folder, cx| {
+                        spawn_convert_save_mncf(app, folder, cx);
+                    });
                 }),
             ))
             .child(btn_icon(
@@ -1501,12 +1498,13 @@ fn render_convert_tab(
                 dm,
                 mono,
                 cx.listener(|this, _, _, cx| {
-                    if let Some(folder) = rfd::FileDialog::new()
-                        .set_title("Choose Atmosphere cheats folder")
-                        .pick_folder()
-                    {
-                        spawn_convert_export_atm(this, folder, cx);
-                    }
+                    this.spawn_pick_folder(
+                        "Choose Atmosphere cheats folder",
+                        cx,
+                        |app, folder, cx| {
+                            spawn_convert_export_atm(app, folder, cx);
+                        },
+                    );
                 }),
             ));
 
@@ -1782,13 +1780,15 @@ fn render_port_tab(
                 dm,
                 mono,
                 cx.listener(|this, _, _, cx| {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Pick source .mncf file")
-                        .add_filter("Mistel cheat", &["mncf"])
-                        .pick_file()
-                    {
-                        spawn_port_pick_source(this, path, cx);
-                    }
+                    this.spawn_pick_file(
+                        "Pick source .mncf file",
+                        "Mistel cheat",
+                        &["mncf"],
+                        cx,
+                        |app, path, cx| {
+                            spawn_port_pick_source(app, path, cx);
+                        },
+                    );
                 }),
             )
             .into_any_element(),
@@ -1814,12 +1814,15 @@ fn render_port_tab(
                     dm,
                     mono,
                     cx.listener(|this, _, _, cx| {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_title("Pick old main NSO file")
-                            .pick_file()
-                        {
-                            spawn_port_pick_main(this, path, false, cx);
-                        }
+                        this.spawn_pick_file(
+                            "Pick old main NSO file",
+                            "Main NSO",
+                            &[],
+                            cx,
+                            |app, path, cx| {
+                                spawn_port_pick_main(app, path, false, cx);
+                            },
+                        );
                     }),
                 ))
                 .child(btn_icon(
@@ -1833,12 +1836,9 @@ fn render_port_tab(
                     dm,
                     mono,
                     cx.listener(|this, _, _, cx| {
-                        if let Some(folder) = rfd::FileDialog::new()
-                            .set_title("Pick old dump folder")
-                            .pick_folder()
-                        {
-                            spawn_port_pick_main(this, folder, false, cx);
-                        }
+                        this.spawn_pick_folder("Pick old dump folder", cx, |app, folder, cx| {
+                            spawn_port_pick_main(app, folder, false, cx);
+                        });
                     }),
                 ))
                 .into_any_element(),
@@ -1864,12 +1864,15 @@ fn render_port_tab(
                     dm,
                     mono,
                     cx.listener(|this, _, _, cx| {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_title("Pick new main NSO file")
-                            .pick_file()
-                        {
-                            spawn_port_pick_main(this, path, true, cx);
-                        }
+                        this.spawn_pick_file(
+                            "Pick new main NSO file",
+                            "Main NSO",
+                            &[],
+                            cx,
+                            |app, path, cx| {
+                                spawn_port_pick_main(app, path, true, cx);
+                            },
+                        );
                     }),
                 ))
                 .child(btn_icon(
@@ -1883,12 +1886,9 @@ fn render_port_tab(
                     dm,
                     mono,
                     cx.listener(|this, _, _, cx| {
-                        if let Some(folder) = rfd::FileDialog::new()
-                            .set_title("Pick new dump folder")
-                            .pick_folder()
-                        {
-                            spawn_port_pick_main(this, folder, true, cx);
-                        }
+                        this.spawn_pick_folder("Pick new dump folder", cx, |app, folder, cx| {
+                            spawn_port_pick_main(app, folder, true, cx);
+                        });
                     }),
                 ))
                 .into_any_element(),
@@ -2045,27 +2045,16 @@ fn render_port_tab(
                         dm,
                         mono,
                         cx.listener(move |this, _, _, cx| {
-                            let default_dir = this
-                                .state
-                                .port_state
-                                .target(PORT_RUN_KEY)
-                                .ok()
-                                .and_then(|t| {
-                                    t.path
-                                        .parent()
-                                        .filter(|p| !p.as_os_str().is_empty())
-                                        .map(Path::to_path_buf)
-                                });
-                            let mut dlg = rfd::FileDialog::new()
-                                .set_title("Write ported .mncf")
-                                .add_filter("Mistel cheat", &["mncf"])
-                                .set_file_name(suggested_name.clone());
-                            if let Some(dir) = default_dir {
-                                dlg = dlg.set_directory(dir);
-                            }
-                            if let Some(dest) = dlg.save_file() {
-                                spawn_port_write(this, dest, cx);
-                            }
+                            this.spawn_save_file(
+                                "Write ported .mncf",
+                                suggested_name.clone(),
+                                "Mistel cheat",
+                                &["mncf"],
+                                cx,
+                                |app, dest, cx| {
+                                    spawn_port_write(app, dest, cx);
+                                },
+                            );
                         }),
                     )),
             );
@@ -2252,13 +2241,15 @@ fn render_release_tab(
                 dm,
                 mono,
                 cx.listener(|this, _, _, cx| {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Open .mncf or .mncp for release")
-                        .add_filter("Mistel files", &["mncf", "mncp"])
-                        .pick_file()
-                    {
-                        spawn_release_open(this, path, cx);
-                    }
+                    this.spawn_pick_file(
+                        "Open .mncf or .mncp for release",
+                        "Mistel files",
+                        &["mncf", "mncp"],
+                        cx,
+                        |app, path, cx| {
+                            spawn_release_open(app, path, cx);
+                        },
+                    );
                 }),
             )
             .into_any_element(),
@@ -2304,13 +2295,13 @@ fn render_release_tab(
                     dm,
                     mono,
                     cx.listener(|this, _, _, cx| {
-                        if let Some(folder) = rfd::FileDialog::new()
-                            .set_title("Pick release output folder")
-                            .pick_folder()
-                        {
-                            this.state.tools_ui.release_out_dir = Some(folder);
-                            cx.notify();
-                        }
+                        this.spawn_pick_folder(
+                            "Pick release output folder",
+                            cx,
+                            |app, folder, _cx| {
+                                app.state.tools_ui.release_out_dir = Some(folder);
+                            },
+                        );
                     }),
                 ))
                 .into_any_element(),
@@ -2650,17 +2641,18 @@ fn render_verify_tab(
                         dm,
                         mono,
                         cx.listener(|this, _, _, cx| {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_title("Select .pnk, .mnmf, or .mncf artifact")
-                                .add_filter("Mistel artifacts", &["pnk", "mnmf", "mncf"])
-                                .pick_file()
-                            {
-                                this.state
-                                    .tools_ui
-                                    .verify_path
-                                    .set_value(path.display().to_string());
-                                cx.notify();
-                            }
+                            this.spawn_pick_file(
+                                "Select .pnk, .mnmf, or .mncf artifact",
+                                "Mistel artifacts",
+                                &["pnk", "mnmf", "mncf"],
+                                cx,
+                                |app, path, _cx| {
+                                    app.state
+                                        .tools_ui
+                                        .verify_path
+                                        .set_value(path.display().to_string());
+                                },
+                            );
                         }),
                     ))
                     .child(btn_icon(
@@ -2705,17 +2697,18 @@ fn render_verify_tab(
                         dm,
                         mono,
                         cx.listener(|this, _, _, cx| {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_title("Select new .pnk archive to diff")
-                                .add_filter("Peanuts Native Kit", &["pnk"])
-                                .pick_file()
-                            {
-                                this.state
-                                    .tools_ui
-                                    .diff_new_path
-                                    .set_value(path.display().to_string());
-                                cx.notify();
-                            }
+                            this.spawn_pick_file(
+                                "Select new .pnk archive to diff",
+                                "Peanuts Native Kit",
+                                &["pnk"],
+                                cx,
+                                |app, path, _cx| {
+                                    app.state
+                                        .tools_ui
+                                        .diff_new_path
+                                        .set_value(path.display().to_string());
+                                },
+                            );
                         }),
                     ))
                     .child(btn_icon(

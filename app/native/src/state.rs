@@ -789,6 +789,14 @@ pub struct MistelState {
     pub active_signing_key: Option<String>,
     pub status_popover: Option<StatusPopover>,
     pub active_dialog: Option<AppDialog>,
+    pub closing_dialog: Option<(AppDialog, Instant)>,
+    pub closing_popover: Option<(StatusPopover, Instant)>,
+    pub closing_palette: Option<Instant>,
+    pub closing_toast: Option<(ToastState, Instant)>,
+    pub closing_drawer: Option<Instant>,
+    pub copied_tag: Option<String>,
+    pub copy_seq: u64,
+    pub newly_added_key_id: Option<String>,
     pub dialog_seq: u64,
     pub popover_seq: u64,
     pub known_device_serials: HashSet<String>,
@@ -874,6 +882,14 @@ impl MistelState {
             active_signing_key: None,
             status_popover: None,
             active_dialog: None,
+            closing_dialog: None,
+            closing_popover: None,
+            closing_palette: None,
+            closing_toast: None,
+            closing_drawer: None,
+            copied_tag: None,
+            copy_seq: 0,
+            newly_added_key_id: None,
             dialog_seq: 0,
             popover_seq: 0,
             known_device_serials: HashSet::new(),
@@ -939,12 +955,21 @@ impl MistelState {
     }
 
     pub fn set_toast(&mut self, kind: Fit, message: impl Into<String>) {
+        self.closing_toast = None;
         self.toast_seq = self.toast_seq.wrapping_add(1);
         self.toast = Some(ToastState {
             kind,
             message: message.into(),
             gen: self.toast_seq,
         });
+    }
+
+    pub fn dismiss_toast(&mut self) {
+        if let Some(t) = self.toast.take() {
+            if self.settings.motion != MotionMode::Off {
+                self.closing_toast = Some((t, Instant::now()));
+            }
+        }
     }
 
     pub fn active_field_mut(&mut self) -> Option<&mut TextField> {
@@ -1213,26 +1238,67 @@ impl MistelState {
 
     pub fn open_dialog(&mut self, dlg: AppDialog) {
         self.dialog_seq = self.dialog_seq.wrapping_add(1);
-        self.status_popover = None;
+        self.closing_dialog = None;
+        self.close_popover();
         self.active_dialog = Some(dlg);
     }
 
     pub fn close_dialog(&mut self) {
-        self.active_dialog = None;
+        if let Some(dlg) = self.active_dialog.take() {
+            if self.settings.motion != MotionMode::Off {
+                self.closing_dialog = Some((dlg, Instant::now()));
+            }
+        }
         self.active_input = None;
     }
 
     pub fn toggle_popover(&mut self, pop: StatusPopover) {
-        self.popover_seq = self.popover_seq.wrapping_add(1);
         if self.status_popover == Some(pop) {
-            self.status_popover = None;
+            self.close_popover();
         } else {
+            self.closing_popover = None;
+            self.popover_seq = self.popover_seq.wrapping_add(1);
             self.status_popover = Some(pop);
         }
     }
 
     pub fn close_popover(&mut self) {
-        self.status_popover = None;
+        if let Some(pop) = self.status_popover.take() {
+            if self.settings.motion != MotionMode::Off {
+                self.closing_popover = Some((pop, Instant::now()));
+            }
+        }
+    }
+
+    pub fn open_palette(&mut self) {
+        self.closing_palette = None;
+        self.palette_open = true;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.active_input = None;
+        self.close_popover();
+    }
+
+    pub fn close_palette(&mut self) {
+        if self.palette_open {
+            self.palette_open = false;
+            self.palette_query.clear();
+            if self.settings.motion != MotionMode::Off {
+                self.closing_palette = Some(Instant::now());
+            }
+        }
+    }
+
+    pub fn toggle_drawer(&mut self) {
+        if self.drawer_open {
+            self.drawer_open = false;
+            if self.settings.motion != MotionMode::Off {
+                self.closing_drawer = Some(Instant::now());
+            }
+        } else {
+            self.closing_drawer = None;
+            self.drawer_open = true;
+        }
     }
 
     pub fn apply_project_snapshot(
