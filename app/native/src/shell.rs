@@ -8,19 +8,22 @@ use gpui::{
     WindowControlArea,
 };
 use mistel_core::keystore::Keys;
+use mistel_core::lab::SmokeOptions;
 use mistel_core::project::load_project;
 use mistel_core::recomp::{
     load_recomp_env, recomp_doctor, recomp_ingest, recomp_pack, recomp_survey, save_recomp_env,
     RecompIngestOptions, RecompPackOptions, RecompSurveyOptions, SystemRecompRunner,
 };
 use mistel_runtime::device::adb::Reach;
+use mistel_runtime::device::install as adb_install;
 use mistel_runtime::settings::AppMode;
 use mistel_runtime::studio;
 
 use crate::app::MistelApp;
 use crate::components::{
-    btn_icon, btn_icon_spin, copy_btn, modal_dialog, resize_handle_h, rule_box, segment,
-    state_badge, status_popover, tab_strip, tag_chip, BtnVariant, Fit, TabItemView,
+    btn_icon, btn_icon_spin, copy_btn, modal_dialog, resize_handle_h, row_line_icon, rule_box,
+    segment, state_badge, status_popover, tab_strip, tag_chip, toggle_switch, BtnVariant, Fit,
+    TabItemView,
 };
 use crate::icons::{icon, mistel_mark, Icon};
 use crate::motion;
@@ -28,7 +31,7 @@ use crate::screens;
 use crate::setup::SegmentExt;
 use crate::state::{
     filter_palette_actions, AppDialog, DrawerTab, InputId, LogLevelFilter, NewProjectSource,
-    ProjectDialogKind, ResizeDrag, ScreenId, SettingsSection, StatusPopover,
+    ProjectDialogKind, ResizeDrag, ScreenId, SettingsSection, StatusPopover, WorkspaceTab,
 };
 use crate::text_input::render_text_field;
 use crate::theme::{DensityMetrics, Palette};
@@ -2257,7 +2260,9 @@ impl MistelApp {
                                                 .work_dir
                                                 .set_value(wdir.display().to_string());
                                         }
-                                        app.state.select_engine(&info.engine);
+                                        if app.state.engines.iter().any(|e| e.id == info.engine) {
+                                            app.state.select_engine(&info.engine);
+                                        }
                                         app.state.push_activity(
                                             Fit::Ok,
                                             "project",
@@ -2271,6 +2276,7 @@ impl MistelApp {
                                         app.state.projects_ui.new_proj_inputs.clear();
                                         app.state.projects_ui.file_snapshot.clear();
                                         app.state.reload_project_tree_now();
+                                        crate::screens::projects::sync_after_project_loaded(app);
                                         app.state.close_dialog();
                                         app.state.set_mode(AppMode::Studio);
                                         app.state.go_screen(ScreenId::Projects);
@@ -2328,68 +2334,385 @@ impl MistelApp {
         let mono = self.state.fonts.mono.clone();
         let motion_mode = self.state.settings.motion;
         let busy = self.state.projects_ui.busy;
-        let proj_dir = self
-            .state
-            .projects_ui
-            .project
+        let proj_snap = self.state.projects_ui.project.clone();
+        let proj_dir = proj_snap
             .as_ref()
             .map(|pr| pr.project_dir.clone())
             .unwrap_or_default();
-        let active_key = self.state.active_signing_key.clone();
+        let linked_dump = proj_snap
+            .as_ref()
+            .and_then(|pr| pr.dump.path.clone())
+            .filter(|s| !s.trim().is_empty());
+        let proj_tid = proj_snap
+            .as_ref()
+            .map(|pr| pr.title_id.clone())
+            .unwrap_or_default();
+        let proj_slug = proj_snap
+            .as_ref()
+            .map(|pr| pr.id.replace('/', "-"))
+            .unwrap_or_else(|| "project".to_string());
+        let work_val = self.state.projects_ui.work_dir.value.trim().to_string();
+        let pack_inputs = self.state.projects_ui.new_proj_inputs.clone();
+        let code_only = self.state.projects_ui.pack_code_only;
+        let pack_dry = self.state.projects_ui.pack_dry_run;
+        let smoke_dry = self.state.projects_ui.smoke_dry_run;
 
         let (title, desc, btn_label) = match kind {
             ProjectDialogKind::SurveyIngest => (
-                "Survey & Ingest",
-                "Run environment doctor and analyze your project / container layout; live output streams into Console.",
+                "Survey & Doctor",
+                "Check engine tools and run NSO instruction/symbol survey against your ExeFS or work directory.",
                 "Run Survey",
             ),
             ProjectDialogKind::BuildPack => (
                 "Build & Pack",
-                "Run recompilation packing inside your configured work directory.",
+                "Run Peanuts Native packing into your local work directory (never into the shared project folder).",
                 "Run Pack",
             ),
             ProjectDialogKind::SmokeTest => (
                 "Device Smoke Run",
-                "Launch a controlled test run on the active device and check logs.",
+                "Launch a controlled timed smoke test on an active ADB or desktop lab target.",
                 "Start Smoke Run",
-            ),
-            ProjectDialogKind::ExportRelease => (
-                "Export Project Bundle",
-                "Export clean kit archive using active signing key (or unsigned if none active).",
-                "Export Bundle",
             ),
         };
 
-        let body = div()
+        let mut body = div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_xs().text_color(p.ink2).child(desc))
-            .child(
-                rule_box(p).p_3().gap_1().child(
-                    div()
-                        .font_family(mono.clone())
-                        .text_xs()
-                        .text_color(p.ink)
-                        .child(format!("Project: {proj_dir}")),
-                ),
-            )
-            .when(kind == ProjectDialogKind::ExportRelease, |d| {
-                d.child(state_badge(
-                    if active_key.is_some() {
-                        Fit::Ok
-                    } else {
-                        Fit::Warn
-                    },
-                    match &active_key {
-                        Some(k) => format!("Signing with key {k}"),
-                        None => {
-                            "Unsigned export (select a key in StatusBar if desired)".to_string()
+            .child(div().text_xs().text_color(p.ink2).child(desc));
+
+        match kind {
+            ProjectDialogKind::SurveyIngest => {
+                let resolved_src = if !work_val.is_empty() {
+                    work_val.clone()
+                } else {
+                    linked_dump
+                        .clone()
+                        .unwrap_or_else(|| "No workdir or linked dump yet".to_string())
+                };
+                let doc = load_recomp_env(&self.state.paths.config_dir)
+                    .ok()
+                    .map(|env| recomp_doctor(&env));
+                let ready = doc.as_ref().is_some_and(|d| d.ready_for_survey);
+
+                body = body
+                    .child(
+                        rule_box(p)
+                            .child(row_line_icon(
+                                Some(Icon::Tools),
+                                "Environment checks",
+                                if ready {
+                                    "Engine and survey tools ready."
+                                } else {
+                                    "Check Settings -> Engines & Toolchain if tools are missing."
+                                },
+                                state_badge(
+                                    if ready { Fit::Ok } else { Fit::Warn },
+                                    if ready { "Ready" } else { "Incomplete" },
+                                    p,
+                                )
+                                .into_any_element(),
+                                p,
+                                dm,
+                            ))
+                            .child(row_line_icon(
+                                Some(Icon::Folder),
+                                "Resolved ExeFS / Workdir",
+                                resolved_src,
+                                tag_chip(
+                                    if linked_dump.is_some() || !work_val.is_empty() {
+                                        "Set"
+                                    } else {
+                                        "Missing"
+                                    },
+                                    &mono,
+                                    p,
+                                )
+                                .into_any_element(),
+                                p,
+                                dm,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(render_text_field(
+                                "dlg-pa-workdir",
+                                &self.state.projects_ui.work_dir,
+                                self.state.active_input == Some(InputId::ProjectsWorkDir),
+                                Some(&mono),
+                                None,
+                                p,
+                                focus_input(cx, InputId::ProjectsWorkDir),
+                            ))
+                            .child(btn_icon(
+                                "dlg-pa-workdir-pick",
+                                Some(Icon::Folder),
+                                "Browse",
+                                BtnVariant::Secondary,
+                                None,
+                                false,
+                                p,
+                                dm,
+                                &mono,
+                                cx.listener(|this, _, _, cx| {
+                                    this.spawn_pick_folder(
+                                        "Choose workdir or decrypted dump folder",
+                                        cx,
+                                        |app, folder, _cx| {
+                                            app.state
+                                                .projects_ui
+                                                .work_dir
+                                                .set_value(folder.display().to_string());
+                                        },
+                                    );
+                                }),
+                            )),
+                    );
+            }
+            ProjectDialogKind::BuildPack => {
+                let source_summary = if !pack_inputs.is_empty() {
+                    format!("{} game file(s) selected", pack_inputs.len())
+                } else if !work_val.is_empty() {
+                    work_val.clone()
+                } else if let Some(ref d) = linked_dump {
+                    d.clone()
+                } else {
+                    "Pick .nsp/.xci/.nup files or a decrypted dump below".to_string()
+                };
+                let work_out = self.state.paths.data_dir.join("work").join(&proj_slug);
+
+                body = body.child(
+                    rule_box(p)
+                        .child(row_line_icon(
+                            Some(Icon::Folder),
+                            "Pack Input Source",
+                            source_summary,
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(btn_icon(
+                                    "dlg-pa-pick-files",
+                                    Some(Icon::Plus),
+                                    "Pick .nsp/.xci...",
+                                    BtnVariant::Secondary,
+                                    None,
+                                    false,
+                                    p,
+                                    dm,
+                                    &mono,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.spawn_pick_files(
+                                            "Pick .nsp, .xci, or .nup inputs",
+                                            "Switch Game Files",
+                                            &["nsp", "xci", "nup"],
+                                            cx,
+                                            |app, paths, _cx| {
+                                                app.state.projects_ui.new_proj_inputs = paths;
+                                            },
+                                        );
+                                    }),
+                                ))
+                                .child(btn_icon(
+                                    "dlg-pa-pick-dump",
+                                    Some(Icon::Folder),
+                                    "Dump...",
+                                    BtnVariant::Secondary,
+                                    None,
+                                    false,
+                                    p,
+                                    dm,
+                                    &mono,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.spawn_pick_folder(
+                                            "Choose dump or work folder",
+                                            cx,
+                                            |app, folder, _cx| {
+                                                app.state.projects_ui.new_proj_inputs.clear();
+                                                app.state
+                                                    .projects_ui
+                                                    .work_dir
+                                                    .set_value(folder.display().to_string());
+                                            },
+                                        );
+                                    }),
+                                ))
+                                .into_any_element(),
+                            p,
+                            dm,
+                        ))
+                        .child(row_line_icon(
+                            Some(Icon::Shield),
+                            "Work & Cache Directory",
+                            work_out.display().to_string(),
+                            tag_chip("Local only", &mono, p).into_any_element(),
+                            p,
+                            dm,
+                        ))
+                        .child(row_line_icon(
+                            Some(Icon::Tools),
+                            "Code-only rewrite (--code-only)",
+                            "Skip full shader translation during quick code iteration.",
+                            toggle_switch(
+                                "dlg-pa-code-only",
+                                code_only,
+                                p,
+                                motion_mode,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.projects_ui.pack_code_only =
+                                        !this.state.projects_ui.pack_code_only;
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element(),
+                            p,
+                            dm,
+                        ))
+                        .child(row_line_icon(
+                            Some(Icon::Eye),
+                            "Dry run (plan commands only)",
+                            "Validate toolchain invocation and print planned command in Console.",
+                            toggle_switch(
+                                "dlg-pa-pack-dry",
+                                pack_dry,
+                                p,
+                                motion_mode,
+                                cx.listener(|this, _, _, cx| {
+                                    this.state.projects_ui.pack_dry_run =
+                                        !this.state.projects_ui.pack_dry_run;
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element(),
+                            p,
+                            dm,
+                        )),
+                );
+            }
+            ProjectDialogKind::SmokeTest => {
+                let sel_id = self.state.projects_ui.selected_target_id.clone();
+                let targets = self.state.projects_ui.lab_targets.clone();
+                let tgt_label = sel_id
+                    .as_ref()
+                    .and_then(|id| targets.iter().find(|t| &t.id == id))
+                    .map(|t| format!("{} ({})", t.label, t.target))
+                    .unwrap_or_else(|| {
+                        if targets.is_empty() {
+                            "Auto-detect connected device or desktop target".to_string()
+                        } else {
+                            format!("{} target(s) discovered", targets.len())
                         }
-                    },
-                    p,
-                ))
-            });
+                    });
+
+                body = body
+                    .child(
+                        rule_box(p)
+                            .child(row_line_icon(
+                                Some(Icon::Devices),
+                                "Lab Target",
+                                tgt_label,
+                                btn_icon(
+                                    "dlg-pa-refresh-targets",
+                                    Some(Icon::Refresh),
+                                    "Refresh",
+                                    BtnVariant::Secondary,
+                                    None,
+                                    false,
+                                    p,
+                                    dm,
+                                    &mono,
+                                    cx.listener(|this, _, _, cx| {
+                                        let managed =
+                                            adb_install::managed_dir(&this.state.paths.data_dir);
+                                        let adb = this.state.settings.adb_path.as_deref();
+                                        let disc =
+                                            studio::discover_lab_with_adb(adb, Some(&managed));
+                                        if this.state.projects_ui.selected_target_id.is_none() {
+                                            this.state.projects_ui.selected_target_id = disc
+                                                .targets
+                                                .iter()
+                                                .find(|t| t.usable)
+                                                .or_else(|| disc.targets.first())
+                                                .map(|t| t.id.clone());
+                                        }
+                                        this.state.projects_ui.lab_targets = disc.targets;
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element(),
+                                p,
+                                dm,
+                            ))
+                            .child(row_line_icon(
+                                Some(Icon::Eye),
+                                "Dry run",
+                                "Check allowlist and launch command without running on hardware.",
+                                toggle_switch(
+                                    "dlg-pa-smoke-dry",
+                                    smoke_dry,
+                                    p,
+                                    motion_mode,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.state.projects_ui.smoke_dry_run =
+                                            !this.state.projects_ui.smoke_dry_run;
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element(),
+                                p,
+                                dm,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.ink3)
+                                            .child("Duration (seconds)"),
+                                    )
+                                    .child(render_text_field(
+                                        "dlg-pa-smoke-secs",
+                                        &self.state.projects_ui.smoke_args,
+                                        self.state.active_input == Some(InputId::ProjectsSmokeArgs),
+                                        Some(&mono),
+                                        None,
+                                        p,
+                                        focus_input(cx, InputId::ProjectsSmokeArgs),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().text_xs().text_color(p.ink3).child("Aspect"))
+                                    .child(render_text_field(
+                                        "dlg-pa-smoke-aspect",
+                                        &self.state.projects_ui.display_aspect,
+                                        self.state.active_input
+                                            == Some(InputId::ProjectsDisplayAspect),
+                                        Some(&mono),
+                                        None,
+                                        p,
+                                        focus_input(cx, InputId::ProjectsDisplayAspect),
+                                    )),
+                            ),
+                    );
+            }
+        }
 
         let footer = div()
             .flex()
@@ -2421,120 +2744,218 @@ impl MistelApp {
                 dm,
                 &mono,
                 cx.listener(move |this, _, _, cx| {
-                    let pdir = PathBuf::from(&proj_dir);
                     let cfg_dir = this.state.paths.config_dir.clone();
+                    let data_dir = this.state.paths.data_dir.clone();
                     let wdir = this.state.projects_ui.work_dir.value.trim().to_string();
                     let dump = this.state.projects_ui.dump_dir.value.trim().to_string();
-                    let key_id = this.state.active_signing_key.clone();
-                    this.state.projects_ui.busy = true;
+                    let linked = linked_dump.clone();
+                    let picked_inputs = this.state.projects_ui.new_proj_inputs.clone();
+                    let code_only = this.state.projects_ui.pack_code_only;
+                    let pack_dry_run = this.state.projects_ui.pack_dry_run;
+                    let smoke_dry_run = this.state.projects_ui.smoke_dry_run;
+                    let smoke_secs = this
+                        .state
+                        .projects_ui
+                        .smoke_args
+                        .value
+                        .trim()
+                        .parse::<u32>()
+                        .unwrap_or(20)
+                        .clamp(5, 300);
+                    let aspect = {
+                        let a = this.state.projects_ui.display_aspect.value.trim();
+                        if a.is_empty() {
+                            "16:9".to_string()
+                        } else {
+                            a.to_string()
+                        }
+                    };
+                    let sel_target_id = this.state.projects_ui.selected_target_id.clone();
+                    let chosen_adb = this.state.settings.adb_path.clone();
+                    let slug = proj_slug.clone();
+                    let tid = proj_tid.clone();
+
+                    // Auto-close modal immediately with smooth exit motion and open Console drawer.
+                    this.state.close_dialog();
+                    this.state.closing_drawer = None;
                     this.state.drawer_open = true;
+                    this.state.drawer_tab = DrawerTab::Output;
+                    this.state.projects_ui.busy = true;
                     this.state
                         .push_activity(Fit::Ok, "project", format!("Started {title}..."));
                     cx.notify();
 
                     cx.spawn(async move |entity, cx| {
-                        let out = cx
+                        enum ActionResult {
+                            Survey(mistel_core::recomp::RecompSurveyReport, Vec<String>),
+                            Pack {
+                                msg: String,
+                                cmds: Vec<String>,
+                                tail: Vec<String>,
+                            },
+                            Smoke {
+                                targets: Vec<mistel_core::lab::LabTarget>,
+                                report: mistel_core::lab::SmokeReport,
+                                msg: String,
+                            },
+                        }
+
+                        let out: Result<ActionResult, String> = cx
                             .background_executor()
                             .spawn(async move {
                                 match kind {
                                     ProjectDialogKind::SurveyIngest => {
                                         let env =
                                             load_recomp_env(&cfg_dir).map_err(|e| e.to_string())?;
-                                        let _doc = recomp_doctor(&env);
-                                        if !wdir.is_empty() && !dump.is_empty() {
-                                            let _ = recomp_ingest(
-                                                &env,
-                                                &RecompIngestOptions {
-                                                    inputs: vec![PathBuf::from(&dump)],
-                                                    out_dir: PathBuf::from(&wdir),
-                                                    base_title_id: None,
-                                                    extract_firmware_fonts: false,
-                                                    dry_run: false,
-                                                },
-                                                &SystemRecompRunner,
-                                            )
-                                            .map_err(|e| e.to_string())?;
-                                            let rep = recomp_survey(
-                                                &env,
-                                                &RecompSurveyOptions {
-                                                    work_or_exefs_dir: PathBuf::from(&wdir),
-                                                    reference_exefs_dir: None,
-                                                    dry_run: false,
-                                                },
-                                                &SystemRecompRunner,
-                                            )
-                                            .map_err(|e| e.to_string())?;
-                                            return Ok(format!(
-                                                "Survey done for {} (work dir checked).",
-                                                rep.exefs_dir
+                                        let doc = recomp_doctor(&env);
+                                        let mut notes = Vec::new();
+                                        for item in &doc.items {
+                                            notes.push(format!(
+                                                "[doctor] {}: {} ({})",
+                                                item.id,
+                                                if item.ok { "ok" } else { "missing" },
+                                                item.detail
                                             ));
                                         }
-                                        Ok("Doctor & survey checks finished.".to_string())
-                                    }
-                                    ProjectDialogKind::BuildPack => {
-                                        let env =
-                                            load_recomp_env(&cfg_dir).map_err(|e| e.to_string())?;
-                                        let work = if wdir.is_empty() {
-                                            pdir.clone()
-                                        } else {
-                                            PathBuf::from(&wdir)
-                                        };
-                                        let rep = recomp_pack(
+                                        if !doc.ready_for_survey {
+                                            let missing: Vec<String> = doc
+                                                .items
+                                                .iter()
+                                                .filter(|i| !i.ok)
+                                                .map(|i| i.id.clone())
+                                                .collect();
+                                            return Err(format!(
+                                                "Survey prerequisites missing ({}). Configure them in Settings -> Engines & Toolchain.",
+                                                missing.join(", ")
+                                            ));
+                                        }
+                                        let src = [
+                                            (!wdir.is_empty()).then(|| PathBuf::from(&wdir)),
+                                            linked.map(PathBuf::from),
+                                            (!dump.is_empty()).then(|| PathBuf::from(&dump)),
+                                        ]
+                                        .into_iter()
+                                        .flatten()
+                                        .find(|p| p.exists())
+                                        .ok_or_else(|| {
+                                            "No dump or work directory linked yet. Link a dump folder or enter a workdir with exefs/main.".to_string()
+                                        })?;
+
+                                        let rep = recomp_survey(
                                             &env,
-                                            &RecompPackOptions {
-                                                inputs: vec![work],
-                                                nup_out: Some(pdir.join("out.nup")),
-                                                update_version: None,
-                                                any_version: false,
-                                                code_only: false,
+                                            &RecompSurveyOptions {
+                                                work_or_exefs_dir: src,
+                                                reference_exefs_dir: None,
                                                 dry_run: false,
                                             },
                                             &SystemRecompRunner,
                                         )
                                         .map_err(|e| e.to_string())?;
-                                        Ok(format!(
-                                            "Packed {} -> {}",
-                                            pdir.display(),
-                                            rep.pack_path.as_deref().unwrap_or("-")
-                                        ))
+                                        Ok(ActionResult::Survey(rep, notes))
+                                    }
+                                    ProjectDialogKind::BuildPack => {
+                                        let env =
+                                            load_recomp_env(&cfg_dir).map_err(|e| e.to_string())?;
+                                        let pack_in: Vec<PathBuf> = if !picked_inputs.is_empty() {
+                                            picked_inputs
+                                        } else {
+                                            let candidate = [
+                                                (!wdir.is_empty()).then(|| PathBuf::from(&wdir)),
+                                                linked.map(PathBuf::from),
+                                                (!dump.is_empty()).then(|| PathBuf::from(&dump)),
+                                            ]
+                                            .into_iter()
+                                            .flatten()
+                                            .find(|p| p.exists())
+                                            .ok_or_else(|| {
+                                                "No .nsp/.xci/.nup files or dump folder selected. Open Build and pick game inputs first.".to_string()
+                                            })?;
+                                            vec![candidate]
+                                        };
+                                        let work_out = data_dir.join("work").join(&slug);
+                                        std::fs::create_dir_all(&work_out)
+                                            .map_err(|e| e.to_string())?;
+                                        let rep = recomp_pack(
+                                            &env,
+                                            &RecompPackOptions {
+                                                inputs: pack_in,
+                                                nup_out: Some(work_out.join("pack.nup")),
+                                                update_version: None,
+                                                any_version: false,
+                                                code_only,
+                                                dry_run: pack_dry_run,
+                                            },
+                                            &SystemRecompRunner,
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                        if !rep.ok {
+                                            let detail = rep
+                                                .red_lines
+                                                .first()
+                                                .or_else(|| rep.log_tail.last())
+                                                .cloned()
+                                                .unwrap_or_else(|| {
+                                                    format!("exit code {}", rep.exit_code)
+                                                });
+                                            return Err(format!("Pack failed: {detail}"));
+                                        }
+                                        let msg = if rep.dry_run {
+                                            format!(
+                                                "Pack dry run planned {} command(s).",
+                                                rep.planned_commands.len()
+                                            )
+                                        } else {
+                                            format!(
+                                                "Pack ready: {}",
+                                                rep.pack_path.as_deref().unwrap_or("completed")
+                                            )
+                                        };
+                                        Ok(ActionResult::Pack {
+                                            msg,
+                                            cmds: rep.planned_commands,
+                                            tail: rep.log_tail,
+                                        })
                                     }
                                     ProjectDialogKind::SmokeTest => {
-                                        let adb =
-                                            mistel_runtime::studio::resolve_studio_adb_status(
-                                                None, None,
-                                            )
-                                            .0;
-                                        let targets =
-                                            studio::discover_lab_with_adb(adb.as_deref(), None)
-                                                .targets;
-                                        if targets.is_empty() {
-                                            return Err("No lab targets connected.".to_string());
-                                        }
-                                        Ok(format!("Lab ready with {} target(s).", targets.len()))
-                                    }
-                                    ProjectDialogKind::ExportRelease => {
-                                        let out_file = pdir.join("dist").join("project-bundle.pnk");
-                                        if let Some(parent) = out_file.parent() {
-                                            let _ = std::fs::create_dir_all(parent);
-                                        }
-                                        if let Some(kid) = key_id {
-                                            let keys = Keys::new(
-                                                &cfg_dir,
-                                                Box::new(mistel_core::keystore::Keychain::new()),
-                                            );
-                                            let rep = studio::export_signed_project(
-                                                "peanuts", &pdir, &out_file, false, &keys, &kid,
-                                                None,
-                                            )
-                                            .map_err(|e| e.to_string())?;
-                                            Ok(format!("Signed export: {}", rep.output_path))
-                                        } else {
-                                            let rep = studio::export_project(
-                                                "peanuts", &pdir, &out_file, false,
-                                            )
-                                            .map_err(|e| e.to_string())?;
-                                            Ok(format!("Unsigned export: {}", rep.output_path))
-                                        }
+                                        let managed_dir = adb_install::managed_dir(&data_dir);
+                                        let disc = studio::discover_lab_with_adb(
+                                            chosen_adb.as_deref(),
+                                            Some(&managed_dir),
+                                        );
+                                        let target = sel_target_id
+                                            .as_ref()
+                                            .and_then(|id| {
+                                                disc.targets.iter().find(|t| &t.id == id && t.usable)
+                                            })
+                                            .or_else(|| disc.targets.iter().find(|t| t.usable))
+                                            .cloned()
+                                            .ok_or_else(|| {
+                                                "No usable lab target connected (connect Android test app via ADB or check Devices).".to_string()
+                                            })?;
+                                        let out_dir = data_dir.join("smoke").join(&slug);
+                                        let rep = studio::run_lab_smoke_with_adb(
+                                            chosen_adb.as_deref(),
+                                            Some(&managed_dir),
+                                            &target.id,
+                                            &SmokeOptions {
+                                                title_id: tid,
+                                                aspects: vec![aspect],
+                                                seconds: smoke_secs,
+                                                out_dir: Some(out_dir),
+                                                dry_run: smoke_dry_run,
+                                            },
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                        let msg = format!(
+                                            "Smoke test {}: {} run(s)",
+                                            if rep.ok { "passed" } else { "finished" },
+                                            rep.runs.len()
+                                        );
+                                        Ok(ActionResult::Smoke {
+                                            targets: disc.targets,
+                                            report: rep,
+                                            msg,
+                                        })
                                     }
                                 }
                             })
@@ -2543,11 +2964,52 @@ impl MistelApp {
                         let _ = entity.update(cx, |app, cx| {
                             app.state.projects_ui.busy = false;
                             match out {
-                                Ok(msg) => {
-                                    app.state.push_activity(Fit::Ok, "project", msg.clone());
+                                Ok(ActionResult::Survey(rep, notes)) => {
+                                    for line in notes {
+                                        app.state.push_activity(Fit::Ok, "survey", line);
+                                    }
+                                    let msg = format!(
+                                        "Survey done: {} ({} command(s), summary: {})",
+                                        rep.exefs_dir,
+                                        rep.planned_commands.len(),
+                                        rep.summary_json_path.as_deref().unwrap_or("ready")
+                                    );
+                                    app.state.projects_ui.survey_report = Some(rep);
+                                    app.state.push_activity(Fit::Ok, "survey", msg.clone());
                                     app.state.set_toast(Fit::Ok, msg);
-                                    app.state.close_dialog();
                                     app.state.reload_project_tree_now();
+                                }
+                                Ok(ActionResult::Pack { msg, cmds, tail }) => {
+                                    for c in cmds {
+                                        app.state.push_activity(Fit::Ok, "pack", c);
+                                    }
+                                    for line in tail.into_iter().take(20) {
+                                        app.state.push_activity(Fit::Ok, "pack", line);
+                                    }
+                                    app.state.push_activity(Fit::Ok, "pack", msg.clone());
+                                    app.state.set_toast(Fit::Ok, msg);
+                                    app.state.reload_project_tree_now();
+                                }
+                                Ok(ActionResult::Smoke {
+                                    targets,
+                                    report,
+                                    msg,
+                                }) => {
+                                    for r in &report.runs {
+                                        app.state.push_activity(
+                                            if r.started { Fit::Ok } else { Fit::Warn },
+                                            "smoke",
+                                            format!(
+                                                "{}: {}s, fps_avg={:?}",
+                                                r.aspect, r.duration_secs, r.fps_avg
+                                            ),
+                                        );
+                                    }
+                                    app.state.projects_ui.lab_targets = targets;
+                                    app.state.projects_ui.smoke_report = Some(report);
+                                    app.state.projects_ui.workspace_tab = WorkspaceTab::Lab;
+                                    app.state.push_activity(Fit::Ok, "smoke", msg.clone());
+                                    app.state.set_toast(Fit::Ok, msg);
                                 }
                                 Err(e) => {
                                     app.state.push_activity(Fit::Bad, "project", e.clone());
@@ -2565,8 +3027,8 @@ impl MistelApp {
             "dlg-project-action",
             gen,
             title,
-            Some("Runs off the UI thread and streams diagnostics to Console".into()),
-            480.0,
+            Some("Closes automatically on run and streams output to Console".into()),
+            560.0,
             body.into_any_element(),
             Some(footer.into_any_element()),
             closing_t,

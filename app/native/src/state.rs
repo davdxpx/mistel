@@ -17,7 +17,7 @@ use mistel_core::recomp::{
     load_recomp_env, recomp_connect_engine, ConnectEngineOptions, RecompDiagnoseReport,
     RecompIngestReport, RecompProbeReport, RecompSurveyReport, SystemRecompRunner,
 };
-use mistel_core::targets::UniversalVerifyReport;
+use mistel_core::targets::{UniversalExportReport, UniversalVerifyReport};
 use mistel_runtime::convert::{ConvertState, DumpInfo, Found, JobResult};
 use mistel_runtime::device::{self, Discovery, TestState};
 use mistel_runtime::editor::{self, Check, EditorState, Parsed};
@@ -221,6 +221,7 @@ pub enum InputId {
     ProjectsRecipePath,
     ProjectsDisplayAspect,
     ProjectsSmokeArgs,
+    ProjectsExportPath,
 }
 
 #[derive(Debug, Clone)]
@@ -475,7 +476,6 @@ pub enum ProjectDialogKind {
     SurveyIngest,
     BuildPack,
     SmokeTest,
-    ExportRelease,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -539,6 +539,17 @@ pub enum WorkspaceTab {
     Display,
     Content,
     Lab,
+    Release,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct ExportPreflight {
+    pub tree_ok: bool,
+    pub tree_error: Option<String>,
+    pub file_count: usize,
+    pub unpacked_bytes: usize,
+    pub out_outside_ok: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,6 +572,16 @@ pub struct ProjectsUiState {
     pub new_proj_step: usize,
     pub new_proj_source: NewProjectSource,
     pub new_proj_inputs: Vec<PathBuf>,
+    pub pack_code_only: bool,
+    pub pack_dry_run: bool,
+    pub smoke_dry_run: bool,
+    pub export_target: String,
+    pub export_out_path: TextField,
+    pub export_cert_path: Option<PathBuf>,
+    pub export_preflight: Option<ExportPreflight>,
+    pub export_preview: Option<UniversalExportReport>,
+    pub export_verify: Option<UniversalVerifyReport>,
+    pub export_busy: bool,
     pub file_snapshot: BTreeMap<String, (u64, u64)>,
     pub selected_target_id: Option<String>,
     pub dump_report: Option<DumpReport>,
@@ -602,6 +623,16 @@ impl Default for ProjectsUiState {
             new_proj_step: 0,
             new_proj_source: NewProjectSource::GameFiles,
             new_proj_inputs: Vec::new(),
+            pack_code_only: false,
+            pack_dry_run: false,
+            smoke_dry_run: false,
+            export_target: "peanuts".to_string(),
+            export_out_path: TextField::new("Output archive path (.pnk or .mnmf)"),
+            export_cert_path: None,
+            export_preflight: None,
+            export_preview: None,
+            export_verify: None,
+            export_busy: false,
             file_snapshot: BTreeMap::new(),
             selected_target_id: None,
             dump_report: None,
@@ -1016,6 +1047,7 @@ impl MistelState {
             InputId::ProjectsRecipePath => &mut self.projects_ui.recipe_path,
             InputId::ProjectsDisplayAspect => &mut self.projects_ui.display_aspect,
             InputId::ProjectsSmokeArgs => &mut self.projects_ui.smoke_args,
+            InputId::ProjectsExportPath => &mut self.projects_ui.export_out_path,
         })
     }
 
