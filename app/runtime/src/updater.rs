@@ -309,7 +309,7 @@ pub async fn check_for_updates(
 
     let resp = client
         .get(endpoint)
-        .header("User-Agent", "mistel-native")
+        .header("User-Agent", "Mistel")
         .send()
         .await
         .map_err(|e| format!("Update check failed: {e}"))?;
@@ -372,7 +372,7 @@ pub async fn download_and_verify(
 
     let mut resp = client
         .get(url)
-        .header("User-Agent", "mistel-native")
+        .header("User-Agent", "Mistel")
         .send()
         .await
         .map_err(|e| format!("Update download failed: {e}"))?;

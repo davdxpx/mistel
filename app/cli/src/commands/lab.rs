@@ -144,7 +144,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::Offline,
             args: DUMP_INSPECT_ARGS,
             flags: &[],
-            examples: &["mistel-cli dump inspect ./0100000000ABC000"],
+            examples: &["mistel dump inspect ./0100000000ABC000"],
         },
         CommandSpec {
             path: &["lab", "targets"],
@@ -155,7 +155,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::DeviceLab,
             args: &[],
             flags: &[],
-            examples: &["mistel-cli lab targets", "mistel-cli lab targets --json"],
+            examples: &["mistel lab targets", "mistel lab targets --json"],
         },
         CommandSpec {
             path: &["lab", "push"],
@@ -166,7 +166,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::DeviceLab,
             args: LAB_PUSH_ARGS,
             flags: LAB_PUSH_FLAGS,
-            examples: &["mistel-cli lab push ./out.pnk --target desktop-local:pc-test --dry-run"],
+            examples: &["mistel lab push ./out.pnk --target desktop-local:pc-test --dry-run"],
         },
         CommandSpec {
             path: &["lab", "pull-seeds"],
@@ -178,7 +178,7 @@ pub fn specs() -> Vec<CommandSpec> {
             args: &[],
             flags: LAB_PULL_FLAGS,
             examples: &[
-                "mistel-cli lab pull-seeds --target desktop-local:pc-test --title 0100000000ABC000 --out ./seeds",
+                "mistel lab pull-seeds --target desktop-local:pc-test --title 0100000000ABC000 --out ./seeds",
             ],
         },
         CommandSpec {
@@ -191,7 +191,7 @@ pub fn specs() -> Vec<CommandSpec> {
             args: &[],
             flags: LAB_PULL_LOGS_FLAGS,
             examples: &[
-                "mistel-cli lab pull-logs --target desktop-local:pc-test --out ./logs --diagnose",
+                "mistel lab pull-logs --target desktop-local:pc-test --out ./logs --diagnose",
             ],
         },
         CommandSpec {
@@ -204,7 +204,7 @@ pub fn specs() -> Vec<CommandSpec> {
             args: &[],
             flags: LAB_SMOKE_FLAGS,
             examples: &[
-                "mistel-cli lab smoke --target desktop-local:pc-test --title 0100000000ABC000 --aspect 16:9,20:9 --dry-run",
+                "mistel lab smoke --target desktop-local:pc-test --title 0100000000ABC000 --aspect 16:9,20:9 --dry-run",
             ],
         },
         CommandSpec {
@@ -216,7 +216,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::Offline,
             args: &[],
             flags: ADB_OVERRIDE_FLAGS,
-            examples: &["mistel-cli devices adb-status", "mistel-cli devices adb-status --json"],
+            examples: &["mistel devices adb-status", "mistel devices adb-status --json"],
         },
         CommandSpec {
             path: &["devices", "list"],
@@ -227,7 +227,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::DeviceLab,
             args: &[],
             flags: ADB_OVERRIDE_FLAGS,
-            examples: &["mistel-cli devices list", "mistel-cli devices list --json"],
+            examples: &["mistel devices list", "mistel devices list --json"],
         },
         CommandSpec {
             path: &["devices", "pair"],
@@ -238,7 +238,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::DeviceLab,
             args: PAIR_ARGS,
             flags: ADB_OVERRIDE_FLAGS,
-            examples: &["mistel-cli devices pair <device-ip>:37123 123456"],
+            examples: &["mistel devices pair <device-ip>:37123 123456"],
         },
         CommandSpec {
             path: &["devices", "connect"],
@@ -249,7 +249,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::DeviceLab,
             args: CONNECT_ARGS,
             flags: ADB_OVERRIDE_FLAGS,
-            examples: &["mistel-cli devices connect <device-ip>:<port>"],
+            examples: &["mistel devices connect <device-ip>:<port>"],
         },
     ]
 }

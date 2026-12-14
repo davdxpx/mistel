@@ -1,7 +1,7 @@
 //! Pluggable lab execution backends for Android ADB test builds and local PC-native test targets.
 //!
 //! Keeps device/runtime discovery and push-target validation decoupled from Tauri so both `mistel-core` consumers
-//! (desktop UI, `mistel-cli`, MCP server) enforce the same safety contracts:
+//! (desktop UI, `mistel`, MCP server) enforce the same safety contracts:
 //! - Android ADB: strict allowlist for debuggable `dev.nxnative.android.test.peanuts` and
 //!   `dev.nxnative.android.peanutsdev`; unconditional refusal of release `dev.nxnative.android.peanuts`.
 //! - Desktop local: configurable local test targets with isolated `DM_SAVE` sandbox directories.

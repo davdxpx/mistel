@@ -9,7 +9,7 @@ repository = "https://github.com/davdxpx/mistel"
 publish = false
 
 [[bin]]
-name = "mistel-cli"
+name = "mistel"
 path = "src/main.rs"
 
 [dependencies]

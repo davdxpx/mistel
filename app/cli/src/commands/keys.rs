@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::Offline,
             args: &[],
             flags: &[],
-            examples: &["mistel-cli keys list", "mistel-cli keys list --json"],
+            examples: &["mistel keys list", "mistel keys list --json"],
         },
         CommandSpec {
             path: &["keys", "create"],
@@ -69,8 +69,8 @@ pub fn specs() -> Vec<CommandSpec> {
             args: &[],
             flags: KEYS_CREATE_FLAGS,
             examples: &[
-                "mistel-cli keys create --name \"My Signing Key\"",
-                "mistel-cli keys create --name \"Release CI\" --json",
+                "mistel keys create --name \"My Signing Key\"",
+                "mistel keys create --name \"Release CI\" --json",
             ],
         },
         CommandSpec {
@@ -82,7 +82,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::Offline,
             args: &[],
             flags: &[],
-            examples: &["mistel-cli trust list", "mistel-cli trust list --json"],
+            examples: &["mistel trust list", "mistel trust list --json"],
         },
         CommandSpec {
             path: &["trust", "add"],
@@ -94,8 +94,8 @@ pub fn specs() -> Vec<CommandSpec> {
             args: TRUST_ADD_ARGS,
             flags: TRUST_ADD_FLAGS,
             examples: &[
-                "mistel-cli trust add ./author.pub",
-                "mistel-cli trust add 11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo= --label \"Alice\"",
+                "mistel trust add ./author.pub",
+                "mistel trust add 11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo= --label \"Alice\"",
             ],
         },
         CommandSpec {
@@ -108,8 +108,8 @@ pub fn specs() -> Vec<CommandSpec> {
             args: TRUST_REVOKE_ARGS,
             flags: TRUST_REVOKE_FLAGS,
             examples: &[
-                "mistel-cli trust revoke 0123456789abcdef",
-                "mistel-cli trust revoke 0123456789abcdef --block",
+                "mistel trust revoke 0123456789abcdef",
+                "mistel trust revoke 0123456789abcdef --block",
             ],
         },
     ]
@@ -222,7 +222,7 @@ fn render_keys_list(keys: &[KeyInfo], out: &OutputContext) {
             ],
             rows,
             empty_message: Some(
-                "No signing keys found. Create one with `mistel-cli keys create --name <label>`."
+                "No signing keys found. Create one with `mistel keys create --name <label>`."
                     .to_string(),
             ),
         },

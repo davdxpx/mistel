@@ -24,7 +24,7 @@ fn run_mcp_stdio() -> ExitCode {
     match mcp::serve_stdio(&ctx, stdin.lock(), stdout.lock()) {
         Ok(()) => exit_code(EXIT_OK),
         Err(e) => {
-            eprintln!("mistel-cli mcp: {e}");
+            eprintln!("mistel mcp: {e}");
             exit_code(EXIT_FAIL)
         }
     }
@@ -49,7 +49,7 @@ fn run(args: &[String]) -> ExitCode {
             print_error(
                 "",
                 &err,
-                Some("Run `mistel-cli --help` for global flags."),
+                Some("Run `mistel --help` for global flags."),
                 &err_ctx,
             );
             return exit_code(EXIT_USAGE);
@@ -125,7 +125,7 @@ fn run(args: &[String]) -> ExitCode {
     let hint = if !suggestions.is_empty() {
         format!("Did you mean: {}?", suggestions.join(", "))
     } else {
-        "Run `mistel-cli --help` or `mistel-cli commands` to see available commands.".to_string()
+        "Run `mistel --help` or `mistel commands` to see available commands.".to_string()
     };
     let msg = if cmd_text.is_empty() {
         "unknown command".to_string()
@@ -156,7 +156,7 @@ mod tests {
     fn temp_dir(tag: &str) -> PathBuf {
         static N: AtomicUsize = AtomicUsize::new(0);
         let d = std::env::temp_dir().join(format!(
-            "mistel-cli-unit-{tag}-{}-{}",
+            "mistel-unit-{tag}-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
@@ -184,7 +184,7 @@ mod tests {
             assert!(seen.insert(key.clone()), "duplicate command path: {key}");
 
             let help = render_command_help(spec, &plain);
-            assert!(help.contains(&format!("mistel-cli {key}")));
+            assert!(help.contains(&format!("mistel {key}")));
             assert!(help.contains("USAGE"));
 
             let tokens: Vec<&str> = spec.path.to_vec();
@@ -306,7 +306,7 @@ mod tests {
         let specs = commands::all_commands();
         for shell in ["bash", "zsh", "fish", "powershell"] {
             let script = generate_completion(shell, &specs).unwrap();
-            assert!(script.contains("mistel-cli"));
+            assert!(script.contains("mistel"));
             assert_eq!(run_args(&["completion", shell]), exit_code(EXIT_OK));
         }
         assert_eq!(run_args(&["completion", "tcsh"]), exit_code(EXIT_USAGE));

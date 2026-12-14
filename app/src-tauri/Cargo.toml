@@ -1,6 +1,6 @@
 [package]
-name = "mistel-app"
-description = "Mistel: manage, make and port .mncf cheats"
+name = "mistel-tauri-legacy"
+description = "Legacy Tauri shell for Mistel: manage, make and port .mncf cheats"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,11 +9,11 @@ repository.workspace = true
 publish.workspace = true
 
 [lib]
-name = "mistel_app"
+name = "mistel_tauri_legacy"
 crate-type = ["rlib"]
 
 [[bin]]
-name = "mistel"
+name = "mistel-tauri"
 path = "src/main.rs"
 
 [build-dependencies]

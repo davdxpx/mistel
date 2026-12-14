@@ -322,7 +322,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::Offline,
             args: &[],
             flags: ENGINES_FLAGS,
-            examples: &["mistel-cli recomp engines", "mistel-cli engines list --json"],
+            examples: &["mistel recomp engines", "mistel engines list --json"],
         },
         CommandSpec {
             path: &["recomp", "connect-engine"],
@@ -334,8 +334,8 @@ pub fn specs() -> Vec<CommandSpec> {
             args: ENGINE_ARGS,
             flags: CONNECT_ENGINE_FLAGS,
             examples: &[
-                "mistel-cli recomp connect-engine peanuts --dry-run",
-                "mistel-cli recomp connect-engine peanuts --local /path/to/peanuts-native",
+                "mistel recomp connect-engine peanuts --dry-run",
+                "mistel recomp connect-engine peanuts --local /path/to/peanuts-native",
             ],
         },
         CommandSpec {
@@ -347,7 +347,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::LocalTool,
             args: &[],
             flags: ENV_FLAGS,
-            examples: &["mistel-cli recomp doctor", "mistel-cli recomp doctor --json"],
+            examples: &["mistel recomp doctor", "mistel recomp doctor --json"],
         },
         CommandSpec {
             path: &["recomp", "build-importer"],
@@ -358,7 +358,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::LocalTool,
             args: &[],
             flags: BUILD_IMPORTER_FLAGS,
-            examples: &["mistel-cli recomp build-importer --dry-run"],
+            examples: &["mistel recomp build-importer --dry-run"],
         },
         CommandSpec {
             path: &["recomp", "probe"],
@@ -369,7 +369,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::LocalTool,
             args: PROBE_ARGS,
             flags: ENV_FLAGS,
-            examples: &["mistel-cli recomp probe ./base.nsp ./upd.nsp"],
+            examples: &["mistel recomp probe ./base.nsp ./upd.nsp"],
         },
         CommandSpec {
             path: &["recomp", "ingest"],
@@ -380,7 +380,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::LocalTool,
             args: INGEST_ARGS,
             flags: INGEST_FLAGS,
-            examples: &["mistel-cli recomp ingest ./game.nsp -o ./work --dry-run"],
+            examples: &["mistel recomp ingest ./game.nsp -o ./work --dry-run"],
         },
         CommandSpec {
             path: &["recomp", "survey"],
@@ -391,7 +391,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::LocalTool,
             args: SURVEY_ARGS,
             flags: SURVEY_FLAGS,
-            examples: &["mistel-cli recomp survey ./work --dry-run"],
+            examples: &["mistel recomp survey ./work --dry-run"],
         },
         CommandSpec {
             path: &["recomp", "pack"],
@@ -402,7 +402,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::LocalTool,
             args: PACK_ARGS,
             flags: PACK_FLAGS,
-            examples: &["mistel-cli recomp pack ./game.nsp --dry-run"],
+            examples: &["mistel recomp pack ./game.nsp --dry-run"],
         },
         CommandSpec {
             path: &["recomp", "port-update"],
@@ -414,7 +414,7 @@ pub fn specs() -> Vec<CommandSpec> {
             args: &[],
             flags: PORT_UPDATE_FLAGS,
             examples: &[
-                "mistel-cli recomp port-update --old ./old/exefs --new ./new/exefs --project ./kit --version 1.0.4 --dry-run",
+                "mistel recomp port-update --old ./old/exefs --new ./new/exefs --project ./kit --version 1.0.4 --dry-run",
             ],
         },
         CommandSpec {
@@ -426,7 +426,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::LocalTool,
             args: DIAGNOSE_ARGS,
             flags: DIAGNOSE_FLAGS,
-            examples: &["mistel-cli recomp diagnose ./run.log --tail 40"],
+            examples: &["mistel recomp diagnose ./run.log --tail 40"],
         },
         CommandSpec {
             path: &["recomp", "next"],
@@ -437,7 +437,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::Offline,
             args: NEXT_ARGS,
             flags: NEXT_FLAGS,
-            examples: &["mistel-cli recomp next ./kit --work ./work"],
+            examples: &["mistel recomp next ./kit --work ./work"],
         },
         CommandSpec {
             path: &["toolchain", "status"],
@@ -448,7 +448,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::Offline,
             args: &[],
             flags: &[],
-            examples: &["mistel-cli toolchain status", "mistel-cli toolchain status --json"],
+            examples: &["mistel toolchain status", "mistel toolchain status --json"],
         },
         CommandSpec {
             path: &["toolchain", "install"],
@@ -459,7 +459,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::Network,
             args: &[],
             flags: TOOLCHAIN_INSTALL_FLAGS,
-            examples: &["mistel-cli toolchain install --dry-run", "mistel-cli toolchain install"],
+            examples: &["mistel toolchain install --dry-run", "mistel toolchain install"],
         },
     ]
 }
@@ -611,7 +611,7 @@ fn cmd_engines(args: &[&str], ctx: &AgentContext, out: &OutputContext) -> ExitCo
                 ];
                 if connected_count == 0 {
                     blocks.push(Block::hint(
-                        "Run `mistel-cli recomp connect-engine peanuts` to clone or link an engine.",
+                        "Run `mistel recomp connect-engine peanuts` to clone or link an engine.",
                     ));
                 }
                 print_blocks(&blocks, &eff);
@@ -2215,7 +2215,7 @@ fn cmd_toolchain_status(args: &[&str], out: &OutputContext) -> ExitCode {
 
     if !status.ready {
         blocks.push(Block::hint(
-            "Run `mistel-cli recomp doctor` for detailed checks or install the managed toolchain in Mistel Studio.",
+            "Run `mistel recomp doctor` for detailed checks or install the managed toolchain in Mistel Studio.",
         ));
     }
     print_blocks(&blocks, &eff);

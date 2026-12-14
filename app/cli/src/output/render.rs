@@ -362,7 +362,7 @@ pub fn render_error(cmd: &str, msg: &str, hint: Option<&str>, ctx: &OutputContex
     let prefix = if cmd.is_empty() {
         format!("{tag}:")
     } else {
-        format!("mistel-cli {cmd}: {tag}:")
+        format!("mistel {cmd}: {tag}:")
     };
     let mut out = format!("{prefix} {msg}");
     if let Some(h) = hint {

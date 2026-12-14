@@ -1,4 +1,4 @@
-//! Structured terminal and JSON output engine for `mistel-cli`.
+//! Structured terminal and JSON output engine for `mistel`.
 
 pub mod model;
 pub mod render;

@@ -1767,7 +1767,7 @@ mod tests {
 
     #[test]
     fn morph_state_respects_motion_off_and_clamps_steps_on_mode_switch() {
-        let root = std::env::temp_dir().join(format!("mistel-native-state-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("mistel-app-state-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let paths = AppPaths::from_root(&root);
         let mut st = MistelState::load(paths, test_fonts());

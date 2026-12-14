@@ -4100,21 +4100,11 @@ dependencies = [
 name = "mistel-app"
 version = "0.2.0"
 dependencies = [
- "miniz_oxide 0.8.9",
+ "gpui",
+ "gpui_platform",
  "mistel-core",
- "mncf",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-single-instance",
- "tauri-plugin-updater",
- "yaxpeax-arch",
- "yaxpeax-arm",
- "zeroize",
+ "mistel-runtime",
+ "rfd",
 ]
 
 [[package]]
@@ -4146,17 +4136,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mistel-native"
-version = "0.2.0"
-dependencies = [
- "gpui",
- "gpui_platform",
- "mistel-core",
- "mistel-runtime",
- "rfd",
-]
-
-[[package]]
 name = "mistel-runtime"
 version = "0.2.0"
 dependencies = [
@@ -4170,6 +4149,27 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "yaxpeax-arch",
+ "yaxpeax-arm",
+ "zeroize",
+]
+
+[[package]]
+name = "mistel-tauri-legacy"
+version = "0.2.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+ "mistel-core",
+ "mncf",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-single-instance",
+ "tauri-plugin-updater",
  "yaxpeax-arch",
  "yaxpeax-arm",
  "zeroize",

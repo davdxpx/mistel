@@ -123,8 +123,8 @@ pub fn specs() -> Vec<CommandSpec> {
             args: CHECK_ARGS,
             flags: &[],
             examples: &[
-                "mistel-cli check ./cheats/0100000000ABC000.mncf",
-                "mistel-cli cheats check ./cheats/0100000000ABC000.mncf --json",
+                "mistel check ./cheats/0100000000ABC000.mncf",
+                "mistel cheats check ./cheats/0100000000ABC000.mncf --json",
             ],
         },
         CommandSpec {
@@ -137,8 +137,8 @@ pub fn specs() -> Vec<CommandSpec> {
             args: LIBRARY_SCAN_ARGS,
             flags: LIBRARY_SCAN_FLAGS,
             examples: &[
-                "mistel-cli library scan",
-                "mistel-cli library scan ./cheats --dump ./dumps --json",
+                "mistel library scan",
+                "mistel library scan ./cheats --dump ./dumps --json",
             ],
         },
         CommandSpec {
@@ -151,8 +151,8 @@ pub fn specs() -> Vec<CommandSpec> {
             args: CHEATS_CONVERT_ARGS,
             flags: CHEATS_CONVERT_FLAGS,
             examples: &[
-                "mistel-cli cheats convert ./0123456789ABCDEF.txt -o ./out.mncf --title-id 0100000000ABC000",
-                "mistel-cli cheats convert ./out.mncf -o ./0123456789ABCDEF.txt --to atmosphere",
+                "mistel cheats convert ./0123456789ABCDEF.txt -o ./out.mncf --title-id 0100000000ABC000",
+                "mistel cheats convert ./out.mncf -o ./0123456789ABCDEF.txt --to atmosphere",
             ],
         },
         CommandSpec {
@@ -165,7 +165,7 @@ pub fn specs() -> Vec<CommandSpec> {
             args: CHEATS_PORT_ARGS,
             flags: CHEATS_PORT_FLAGS,
             examples: &[
-                "mistel-cli cheats port ./game.mncf --old ./dumps/1.0.0/exefs --new ./dumps/1.1.0/exefs -o ./game-1.1.0.mncf",
+                "mistel cheats port ./game.mncf --old ./dumps/1.0.0/exefs --new ./dumps/1.1.0/exefs -o ./game-1.1.0.mncf",
             ],
         },
     ]

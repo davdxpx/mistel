@@ -71,8 +71,8 @@ fn generate_bash(specs: &[CommandSpec]) -> String {
     }
 
     format!(
-        "# bash completion for mistel-cli\n\
-_mistel_cli_completions() {{\n\
+        "# bash completion for mistel\n\
+_mistel_completions() {{\n\
     local cur prev first\n\
     cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
     prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"\n\
@@ -91,7 +91,7 @@ _mistel_cli_completions() {{\n\
     fi\n\
     COMPREPLY=($(compgen -f -- \"$cur\"))\n\
 }}\n\
-complete -F _mistel_cli_completions mistel-cli\n",
+complete -F _mistel_completions mistel\n",
         root_list.join(" "),
         "--help --version --json --format",
         flags.join(" ")
@@ -117,8 +117,8 @@ fn generate_zsh(specs: &[CommandSpec]) -> String {
     }
 
     format!(
-        "#compdef mistel-cli\n\
-_mistel_cli() {{\n\
+        "#compdef mistel\n\
+_mistel() {{\n\
     if (( CURRENT == 2 )); then\n\
         compadd -- {root_items}\n\
         return\n\
@@ -127,12 +127,12 @@ _mistel_cli() {{\n\
 {sub_cases}        *) _files ;;\n\
     esac\n\
 }}\n\
-_mistel_cli \"$@\"\n"
+_mistel \"$@\"\n"
     )
 }
 
 fn generate_fish(specs: &[CommandSpec]) -> String {
-    let mut out = String::from("# fish completion for mistel-cli\ncomplete -c mistel-cli -e\n");
+    let mut out = String::from("# fish completion for mistel\ncomplete -c mistel -e\n");
     for (flag, desc) in [
         ("format", "Output format (table, json, ndjson)"),
         ("json", "Output JSON"),
@@ -142,7 +142,7 @@ fn generate_fish(specs: &[CommandSpec]) -> String {
         ("verbose", "Extra diagnostics"),
         ("help", "Show help"),
     ] {
-        let _ = writeln!(out, "complete -c mistel-cli -l {flag} -d '{desc}'");
+        let _ = writeln!(out, "complete -c mistel -l {flag} -d '{desc}'");
     }
 
     for spec in specs {
@@ -151,7 +151,7 @@ fn generate_fish(specs: &[CommandSpec]) -> String {
             let desc = spec.summary.replace('\'', "");
             let _ = writeln!(
                 out,
-                "complete -c mistel-cli -n '__fish_use_subcommand' -a '{cmd}' -d '{desc}'"
+                "complete -c mistel -n '__fish_use_subcommand' -a '{cmd}' -d '{desc}'"
             );
         } else if spec.path.len() >= 2 {
             let parent = spec.path[0];
@@ -159,7 +159,7 @@ fn generate_fish(specs: &[CommandSpec]) -> String {
             let desc = spec.summary.replace('\'', "");
             let _ = writeln!(
                 out,
-                "complete -c mistel-cli -n '__fish_seen_subcommand_from {parent}' -a '{sub}' -d '{desc}'"
+                "complete -c mistel -n '__fish_seen_subcommand_from {parent}' -a '{sub}' -d '{desc}'"
             );
         }
     }
@@ -182,8 +182,8 @@ fn generate_powershell(specs: &[CommandSpec]) -> String {
     child_map.push_str("    }\n");
 
     format!(
-        "# PowerShell completion for mistel-cli\n\
-Register-ArgumentCompleter -Native -CommandName mistel-cli, mistel-cli.exe -ScriptBlock {{\n\
+        "# PowerShell completion for mistel\n\
+Register-ArgumentCompleter -Native -CommandName mistel, mistel.exe -ScriptBlock {{\n\
     param($wordToComplete, $commandAst, $cursorPosition)\n\
     $roots = @({})\n\
     $flags = @({})\n\

@@ -100,7 +100,7 @@ pub fn dispatch_matched(
     }
 
     eprintln!(
-        "mistel-cli: internal error: command `{}` is registered but has no handler",
+        "mistel: internal error: command `{}` is registered but has no handler",
         matched_path.join(" ")
     );
     exit_code(EXIT_FAIL)

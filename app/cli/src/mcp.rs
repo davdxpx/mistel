@@ -105,7 +105,7 @@ pub fn handle_line(ctx: &AgentContext, line: &str) -> Option<Value> {
                         }
                     },
                     "serverInfo": {
-                        "name": "mistel-cli",
+                        "name": "mistel",
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }),

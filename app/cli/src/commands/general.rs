@@ -33,14 +33,14 @@ pub fn specs() -> Vec<CommandSpec> {
             aliases: &[],
             group: Group::System,
             summary: "List all available CLI commands, groups, and flags",
-            description: "Prints a structured table or machine-readable JSON catalog of all commands registered in mistel-cli.",
+            description: "Prints a structured table or machine-readable JSON catalog of all commands registered in mistel.",
             locality: Locality::Offline,
             args: &[],
             flags: COMMANDS_FLAGS,
             examples: &[
-                "mistel-cli commands",
-                "mistel-cli commands --group kit",
-                "mistel-cli commands --json",
+                "mistel commands",
+                "mistel commands --group kit",
+                "mistel commands --json",
             ],
         },
         CommandSpec {
@@ -53,20 +53,20 @@ pub fn specs() -> Vec<CommandSpec> {
             args: COMPLETION_ARGS,
             flags: &[],
             examples: &[
-                "mistel-cli completion bash",
-                "mistel-cli completion powershell",
+                "mistel completion bash",
+                "mistel completion powershell",
             ],
         },
         CommandSpec {
             path: &["version"],
             aliases: &[],
             group: Group::System,
-            summary: "Show mistel-cli version and target platform metadata",
+            summary: "Show mistel version and target platform metadata",
             description: "Prints the crate version, operating system, and CPU architecture.",
             locality: Locality::Offline,
             args: &[],
             flags: &[],
-            examples: &["mistel-cli version", "mistel-cli version --json"],
+            examples: &["mistel version", "mistel version --json"],
         },
         CommandSpec {
             path: &["mcp"],
@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             locality: Locality::Offline,
             args: &[],
             flags: &[],
-            examples: &["mistel-cli mcp"],
+            examples: &["mistel mcp"],
         },
     ]
 }
@@ -187,7 +187,7 @@ pub fn dispatch_commands(specs: &[CommandSpec], args: &[&str], out: &OutputConte
                 rows,
                 empty_message: Some("No matching commands.".to_string()),
             },
-            Block::hint("Run `mistel-cli <command> --help` for full arguments and examples."),
+            Block::hint("Run `mistel <command> --help` for full arguments and examples."),
         ];
         print_blocks(&blocks, out);
     }
@@ -272,7 +272,7 @@ fn dispatch_version(args: &[&str], out: &OutputContext) -> ExitCode {
 }
 
 pub fn run_version(out: &OutputContext) -> ExitCode {
-    let name = env!("CARGO_PKG_NAME");
+    let name = option_env!("CARGO_BIN_NAME").unwrap_or("mistel");
     let version = env!("CARGO_PKG_VERSION");
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;

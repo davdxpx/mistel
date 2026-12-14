@@ -1,4 +1,4 @@
-//! Deterministic semantic exit codes for `mistel-cli`.
+//! Deterministic semantic exit codes for `mistel`.
 
 use std::process::ExitCode;
 

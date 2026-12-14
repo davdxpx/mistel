@@ -1,4 +1,4 @@
-//! Integration tests for `mistel-cli` subcommands and piped stdio MCP JSON-RPC 2.0 round-trips.
+//! Integration tests for `mistel` subcommands and piped stdio MCP JSON-RPC 2.0 round-trips.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -13,11 +13,11 @@ use mncf::zip::write_stored;
 use serde_json::{json, Value};
 
 fn cli_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_mistel-cli")
+    env!("CARGO_BIN_EXE_mistel")
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("mistel-cli-it-{tag}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mistel-it-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -427,7 +427,7 @@ fn mcp_stdio_roundtrip_and_guardrails() {
         stdin.flush().unwrap();
         let mut resp = String::new();
         let n = reader.read_line(&mut resp).unwrap();
-        assert!(n > 0, "unexpected EOF from mistel-cli mcp");
+        assert!(n > 0, "unexpected EOF from mistel mcp");
         serde_json::from_str(&resp).unwrap()
     }
 
@@ -448,7 +448,7 @@ fn mcp_stdio_roundtrip_and_guardrails() {
     );
     assert_eq!(init_resp["id"], 1);
     assert_eq!(init_resp["result"]["protocolVersion"], "2024-11-05");
-    assert_eq!(init_resp["result"]["serverInfo"]["name"], "mistel-cli");
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "mistel");
 
     // 2. notifications/initialized (must not emit any reply line)
     writeln!(
@@ -1062,7 +1062,7 @@ fn mcp_stdio_roundtrip_and_guardrails() {
     // Clean EOF shutdown
     drop(stdin);
     let status = child.wait().unwrap();
-    assert!(status.success(), "mistel-cli mcp exited with {status}");
+    assert!(status.success(), "mistel mcp exited with {status}");
 
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -1716,7 +1716,7 @@ fn cli_subcommands_emit_expected_json() {
         b"BOOT_SEED_V1"
     );
 
-    // mistel-cli init + export to both peanuts and mnmf + refuse overwrite without --force
+    // mistel init + export to both peanuts and mnmf + refuse overwrite without --force
     let cli_init_proj = root.join("cli-init-proj");
     let out = Command::new(cli_bin())
         .args([
@@ -1767,7 +1767,7 @@ fn cli_subcommands_emit_expected_json() {
         .unwrap();
     assert!(out.status.success());
 
-    // mistel-cli lab smoke --dry-run + release refusal
+    // mistel lab smoke --dry-run + release refusal
     let out = Command::new(cli_bin())
         .args([
             "lab",
@@ -1813,7 +1813,7 @@ fn cli_subcommands_emit_expected_json() {
     assert_eq!(smoke_json["saveIsolated"], true);
     assert_eq!(smoke_json["runs"].as_array().unwrap().len(), 2);
 
-    // mistel-cli recomp build-importer --dry-run & recomp port-update --dry-run
+    // mistel recomp build-importer --dry-run & recomp port-update --dry-run
     let fake_repo = root.join("fake-peanuts");
     write_file(
         &fake_repo.join("dm/peanuts/import/CMakeLists.txt"),
@@ -1952,6 +1952,97 @@ fn mcp_lab_run_smoke_dry_run_over_stdio() {
             .len(),
         2
     );
+
+    // lab.pull_logs over MCP refuses release build & pulls sandbox log
+    let bad_logs_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "lab.pull_logs",
+            "arguments": {
+                "target_id": "dev.nxnative.android.peanuts",
+                "out_dir": root.join("refused-logs").to_string_lossy()
+            }
+        }
+    });
+    writeln!(stdin, "{}", serde_json::to_string(&bad_logs_req).unwrap()).unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    assert!(reader.read_line(&mut line).unwrap() > 0);
+    let bad_logs: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(bad_logs["result"]["isError"], true);
+
+    let desk_logs = sandbox.join("logs");
+    std::fs::create_dir_all(&desk_logs).unwrap();
+    write_file(&desk_logs.join("run.log"), b"[stage] ok\n");
+    let pulled_logs_dir = root.join("pulled-logs");
+    let ok_logs_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "lab.pull_logs",
+            "arguments": {
+                "target_id": "desktop-local:pc-test",
+                "out_dir": pulled_logs_dir.to_string_lossy()
+            }
+        }
+    });
+    writeln!(stdin, "{}", serde_json::to_string(&ok_logs_req).unwrap()).unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    assert!(reader.read_line(&mut line).unwrap() > 0);
+    let ok_logs: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(ok_logs["result"]["isError"], false);
+    assert_eq!(ok_logs["result"]["structuredContent"]["ok"], true);
+    assert!(pulled_logs_dir.join("run.log").is_file());
+
+    // project.init (blank) + project.info + profile.set + patches.add_op over MCP
+    let mcp_proj = root.join("mcp-blank-proj");
+    for (id, tool, arguments) in [
+        (
+            4,
+            "project.init",
+            json!({ "blank": true, "output_dir": mcp_proj.to_string_lossy(), "title_id": "0100000000ABC000", "name": "MCP Proj" }),
+        ),
+        (
+            5,
+            "project.info",
+            json!({ "project_dir": mcp_proj.to_string_lossy() }),
+        ),
+        (
+            6,
+            "profile.set",
+            json!({ "project_dir": mcp_proj.to_string_lossy(), "key": "memory.mem_mode", "value": "large_pool" }),
+        ),
+        (
+            7,
+            "patches.add_op",
+            json!({ "project_dir": mcp_proj.to_string_lossy(), "name": "nop", "offset": "0x1000", "bytes": "1F2003D5" }),
+        ),
+        (
+            8,
+            "project.validate",
+            json!({ "project_dir": mcp_proj.to_string_lossy() }),
+        ),
+    ] {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        });
+        writeln!(stdin, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        let resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "tool {tool} failed: {resp}"
+        );
+    }
 
     drop(stdin);
     let status = child.wait().unwrap();

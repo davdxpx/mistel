@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    mistel_app::run();
+    mistel_tauri_legacy::run();
 }

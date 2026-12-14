@@ -77,8 +77,8 @@ const SPECS: &[CommandSpec] = &[
                 FlagSpec::flag("json", "Emit JSON output"),
             ],
             examples: &[
-                "mistel-cli init ./dumps/0100000000ABC000 -o ./my-kit --targets peanuts,mnmf",
-                "mistel-cli project init --blank -o ./my-kit --title-id 0100000000ABC000 --engine ue4",
+                "mistel init ./dumps/0100000000ABC000 -o ./my-kit --targets peanuts,mnmf",
+                "mistel project init --blank -o ./my-kit --title-id 0100000000ABC000 --engine ue4",
             ],
         },
         CommandSpec {
@@ -90,7 +90,7 @@ const SPECS: &[CommandSpec] = &[
             locality: Locality::Offline,
             args: &[ArgSpec::required("project-dir", "Path to the Mistel project directory")],
             flags: &[FlagSpec::flag("json", "Emit JSON output")],
-            examples: &["mistel-cli project info ./my-kit"],
+            examples: &["mistel project info ./my-kit"],
         },
         CommandSpec {
             path: &["project", "validate"],
@@ -101,7 +101,7 @@ const SPECS: &[CommandSpec] = &[
             locality: Locality::Offline,
             args: &[ArgSpec::required("project-dir", "Path to the Mistel project directory")],
             flags: &[FlagSpec::flag("json", "Emit JSON output")],
-            examples: &["mistel-cli project validate ./my-kit"],
+            examples: &["mistel project validate ./my-kit"],
         },
         CommandSpec {
             path: &["project", "compat", "add-report"],
@@ -122,7 +122,7 @@ const SPECS: &[CommandSpec] = &[
                 FlagSpec::flag("json", "Emit JSON output"),
             ],
             examples: &[
-                "mistel-cli project compat add-report ./my-kit --status working --device \"AYN Odin 2\" --confidence device-verified --notes \"60fps\"",
+                "mistel project compat add-report ./my-kit --status working --device \"AYN Odin 2\" --confidence device-verified --notes \"60fps\"",
             ],
         },
         CommandSpec {
@@ -138,8 +138,8 @@ const SPECS: &[CommandSpec] = &[
                 FlagSpec::flag("json", "Emit JSON output"),
             ],
             examples: &[
-                "mistel-cli check-patches ./my-kit --dump ./dumps/0100000000ABC000",
-                "mistel-cli patches check ./my-kit",
+                "mistel check-patches ./my-kit --dump ./dumps/0100000000ABC000",
+                "mistel patches check ./my-kit",
             ],
         },
         CommandSpec {
@@ -161,7 +161,7 @@ const SPECS: &[CommandSpec] = &[
                 FlagSpec::flag("json", "Emit JSON output"),
             ],
             examples: &[
-                "mistel-cli patches add-op ./my-kit --name nop --offset 0x1040 --bytes 1F2003D5 --expect 00000000 --id fix-wait",
+                "mistel patches add-op ./my-kit --name nop --offset 0x1040 --bytes 1F2003D5 --expect 00000000 --id fix-wait",
             ],
         },
         CommandSpec {
@@ -173,7 +173,7 @@ const SPECS: &[CommandSpec] = &[
             locality: Locality::Offline,
             args: &[ArgSpec::required("project-dir", "Path to the Mistel project directory")],
             flags: &[FlagSpec::flag("json", "Emit JSON output")],
-            examples: &["mistel-cli profile show ./my-kit"],
+            examples: &["mistel profile show ./my-kit"],
         },
         CommandSpec {
             path: &["profile", "set"],
@@ -189,8 +189,8 @@ const SPECS: &[CommandSpec] = &[
             ],
             flags: &[FlagSpec::flag("json", "Emit JSON output")],
             examples: &[
-                "mistel-cli profile set ./my-kit memory.mem_mode large_pool",
-                "mistel-cli profile set ./my-kit policies.host.spin_budget_us 500",
+                "mistel profile set ./my-kit memory.mem_mode large_pool",
+                "mistel profile set ./my-kit policies.host.spin_budget_us 500",
             ],
         },
         CommandSpec {
@@ -206,7 +206,7 @@ const SPECS: &[CommandSpec] = &[
                 FlagSpec::flag("json", "Emit JSON output"),
             ],
             examples: &[
-                "mistel-cli profile compile ./my-kit -o ./out/profile.bin",
+                "mistel profile compile ./my-kit -o ./out/profile.bin",
             ],
         },
     ];

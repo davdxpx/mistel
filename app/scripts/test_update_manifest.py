@@ -45,8 +45,8 @@ class ManifestTest(unittest.TestCase):
         self.assertIn('Mistel_0.2.0_amd64.deb', str(e.exception))
 
     def test_ignores_cli_archives(self):
-        (self.folder / 'mistel-cli-0.2.0-windows-x86_64.zip').write_bytes(b'zip')
-        (self.folder / 'mistel-cli-0.2.0-linux-x86_64.tar.gz').write_bytes(b'tar.gz')
+        (self.folder / 'mistel-0.2.0-windows-x86_64.zip').write_bytes(b'zip')
+        (self.folder / 'mistel-0.2.0-linux-x86_64.tar.gz').write_bytes(b'tar.gz')
         self.sign(NAMES)
         m = manifest(self.folder, 'app-v0.2.0', 'someone/mistel', '2026-12-06T12:00:00Z')
         self.assertEqual(sorted(m['platforms']), [

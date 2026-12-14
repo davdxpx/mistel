@@ -14,7 +14,7 @@ pub fn render_root_help(specs: &[CommandSpec], ctx: &OutputContext) -> String {
     let _ = writeln!(
         out,
         "{} {}",
-        paint("mistel-cli", Tone::Accent, ctx.color),
+        paint("mistel", Tone::Accent, ctx.color),
         paint(
             &format!("v{ver} - Command-line workbench & local MCP server for Mistel"),
             Tone::Muted,
@@ -28,9 +28,9 @@ pub fn render_root_help(specs: &[CommandSpec], ctx: &OutputContext) -> String {
     );
 
     let _ = writeln!(out, "\n{}", paint("USAGE", Tone::Info, ctx.color));
-    let _ = writeln!(out, "  mistel-cli [global flags] <command> [args]");
-    let _ = writeln!(out, "  mistel-cli <group> --help");
-    let _ = writeln!(out, "  mistel-cli <command> --help");
+    let _ = writeln!(out, "  mistel [global flags] <command> [args]");
+    let _ = writeln!(out, "  mistel <group> --help");
+    let _ = writeln!(out, "  mistel <command> --help");
 
     let max_cmd_w = specs
         .iter()
@@ -100,11 +100,11 @@ pub fn render_root_help(specs: &[CommandSpec], ctx: &OutputContext) -> String {
 
     let _ = writeln!(out, "\n{}", paint("EXAMPLES", Tone::Info, ctx.color));
     for ex in [
-        "mistel-cli project init --blank -o ./my-kit --title-id 0100000000ABC000 --name \"My Kit\"",
-        "mistel-cli project validate ./my-kit",
-        "mistel-cli toolchain status",
-        "mistel-cli export --target peanuts ./my-kit -o ./out.pnk",
-        "mistel-cli commands --json",
+        "mistel project init --blank -o ./my-kit --title-id 0100000000ABC000 --name \"My Kit\"",
+        "mistel project validate ./my-kit",
+        "mistel toolchain status",
+        "mistel export --target peanuts ./my-kit -o ./out.pnk",
+        "mistel commands --json",
     ] {
         let _ = writeln!(out, "  $ {ex}");
     }
@@ -118,11 +118,7 @@ pub fn render_group_help(group: Group, specs: &[CommandSpec], ctx: &OutputContex
     let _ = writeln!(
         out,
         "{} {}",
-        paint(
-            &format!("mistel-cli {}", group.slug()),
-            Tone::Accent,
-            ctx.color
-        ),
+        paint(&format!("mistel {}", group.slug()), Tone::Accent, ctx.color),
         paint(&format!("- {}", group.title()), Tone::Muted, ctx.color)
     );
     let _ = writeln!(out, "{}", group.description());
@@ -147,7 +143,7 @@ pub fn render_group_help(group: Group, specs: &[CommandSpec], ctx: &OutputContex
     }
     let _ = writeln!(
         out,
-        "\nRun `mistel-cli <command> --help` for full arguments and examples."
+        "\nRun `mistel <command> --help` for full arguments and examples."
     );
     out
 }
@@ -160,7 +156,7 @@ pub fn render_command_help(spec: &CommandSpec, ctx: &OutputContext) -> String {
     let _ = writeln!(
         out,
         "{}  {}",
-        paint(&format!("mistel-cli {primary}"), Tone::Accent, ctx.color),
+        paint(&format!("mistel {primary}"), Tone::Accent, ctx.color),
         paint(
             &format!("[{} | {}]", spec.group.slug(), spec.locality.label()),
             Tone::Muted,
@@ -172,7 +168,7 @@ pub fn render_command_help(spec: &CommandSpec, ctx: &OutputContext) -> String {
         let _ = writeln!(out, "\n{}", spec.description);
     }
 
-    let mut usage = format!("  mistel-cli {primary}");
+    let mut usage = format!("  mistel {primary}");
     for arg in spec.args {
         if arg.variadic {
             if arg.required {

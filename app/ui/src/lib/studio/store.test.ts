@@ -705,7 +705,7 @@ function makeBackend(over: Partial<StudioBackend> = {}): StudioBackend {
     })),
     recompNext: vi.fn(async () => ({
       currentStage: '02_ingest',
-      nextCommand: 'mistel-cli recomp ingest ...',
+      nextCommand: 'mistel recomp ingest ...',
       nextMcpTool: 'recomp.ingest',
       stages: [],
     })),

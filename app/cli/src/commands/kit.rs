@@ -44,7 +44,7 @@ const SPECS: &[CommandSpec] = &[
             locality: Locality::Offline,
             args: &[],
             flags: &[FlagSpec::flag("json", "Emit JSON output")],
-            examples: &["mistel-cli targets list"],
+            examples: &["mistel targets list"],
         },
         CommandSpec {
             path: &["export"],
@@ -66,9 +66,9 @@ const SPECS: &[CommandSpec] = &[
                 FlagSpec::flag("json", "Emit JSON output"),
             ],
             examples: &[
-                "mistel-cli export --target peanuts ./my-kit -o ./out.pnk",
-                "mistel-cli export --target mnmf ./my-kit -o ./out.mnmf",
-                "mistel-cli export peanuts ./my-kit -o ./out.pnk --dry-run",
+                "mistel export --target peanuts ./my-kit -o ./out.pnk",
+                "mistel export --target mnmf ./my-kit -o ./out.mnmf",
+                "mistel export peanuts ./my-kit -o ./out.pnk --dry-run",
             ],
         },
         CommandSpec {
@@ -87,7 +87,7 @@ const SPECS: &[CommandSpec] = &[
                 FlagSpec::option("date", None, "YYYY-MM-DD", "Evaluation date for certificate validity"),
                 FlagSpec::flag("json", "Emit JSON output"),
             ],
-            examples: &["mistel-cli verify ./out.pnk --dump ./dumps/0100000000ABC000"],
+            examples: &["mistel verify ./out.pnk --dump ./dumps/0100000000ABC000"],
         },
         CommandSpec {
             path: &["verify-kit"],
@@ -105,7 +105,7 @@ const SPECS: &[CommandSpec] = &[
                 FlagSpec::option("date", None, "YYYY-MM-DD", "Evaluation date for certificate validity"),
                 FlagSpec::flag("json", "Emit JSON output"),
             ],
-            examples: &["mistel-cli verify-kit ./out.pnk --trust ./trusted.toml"],
+            examples: &["mistel verify-kit ./out.pnk --trust ./trusted.toml"],
         },
         CommandSpec {
             path: &["diff-kit"],
@@ -119,7 +119,7 @@ const SPECS: &[CommandSpec] = &[
                 ArgSpec::required("new.pnk", "Newer .pnk archive path"),
             ],
             flags: &[FlagSpec::flag("json", "Emit JSON output")],
-            examples: &["mistel-cli diff-kit ./v1.pnk ./v2.pnk"],
+            examples: &["mistel diff-kit ./v1.pnk ./v2.pnk"],
         },
         CommandSpec {
             path: &["kit", "cert", "inspect"],
@@ -135,7 +135,7 @@ const SPECS: &[CommandSpec] = &[
                 FlagSpec::option("date", None, "YYYY-MM-DD", "Evaluation date for validity window"),
                 FlagSpec::flag("json", "Emit JSON output"),
             ],
-            examples: &["mistel-cli kit cert inspect ./kit.cert --root-key ./root.pub"],
+            examples: &["mistel kit cert inspect ./kit.cert --root-key ./root.pub"],
         },
         CommandSpec {
             path: &["kit", "cert", "issue"],
@@ -156,7 +156,7 @@ const SPECS: &[CommandSpec] = &[
                 FlagSpec::flag("json", "Emit JSON output"),
             ],
             examples: &[
-                "mistel-cli kit cert issue --root-key-file ./root.key --subject-pubkey ./ci.pub --role trusted_ci -o ./kit.cert",
+                "mistel kit cert issue --root-key-file ./root.key --subject-pubkey ./ci.pub --role trusted_ci -o ./kit.cert",
             ],
         },
         CommandSpec {
@@ -171,7 +171,7 @@ const SPECS: &[CommandSpec] = &[
                 FlagSpec::option("output", Some('o'), "profile.bin", "Optional output file path for profile.bin"),
                 FlagSpec::flag("json", "Emit JSON output"),
             ],
-            examples: &["mistel-cli kit compile-profile ./my-kit -o ./out/profile.bin"],
+            examples: &["mistel kit compile-profile ./my-kit -o ./out/profile.bin"],
         },
     ];
 

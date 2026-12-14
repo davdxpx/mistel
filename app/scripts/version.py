@@ -16,7 +16,7 @@ from pathlib import Path
 APP = Path(__file__).resolve().parent.parent
 SEMVER = re.compile(r'\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?')
 CARGO = re.compile(r'(\[workspace\.package\][^\[]*?\nversion = ")([^"]*)(")')
-LOCK_PACKAGES = ('mistel-app', 'mistel-core', 'mistel-cli')
+LOCK_PACKAGES = ('mistel-app', 'mistel-core', 'mistel-runtime', 'mistel-cli', 'mistel-tauri-legacy')
 
 
 def lock_rx(pkg):

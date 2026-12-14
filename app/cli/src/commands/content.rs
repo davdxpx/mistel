@@ -142,8 +142,8 @@ pub fn specs() -> Vec<CommandSpec> {
             args: DISPLAY_PLAN_ARGS,
             flags: DISPLAY_PLAN_FLAGS,
             examples: &[
-                "mistel-cli display plan ./display/screen.toml --aspect 20:9",
-                "mistel-cli display plan ./display/screen.toml --aspect 20:9 --insets 0.03,0.02,0.03,0.00 --panes ./panes.json --json",
+                "mistel display plan ./display/screen.toml --aspect 20:9",
+                "mistel display plan ./display/screen.toml --aspect 20:9 --insets 0.03,0.02,0.03,0.00 --panes ./panes.json --json",
             ],
         },
         CommandSpec {
@@ -156,8 +156,8 @@ pub fn specs() -> Vec<CommandSpec> {
             args: CONTENT_LIST_ARGS,
             flags: CONTENT_LIST_FLAGS,
             examples: &[
-                "mistel-cli content list ./romfs/UI/Common.szs",
-                "mistel-cli content list ./romfs/UI/Common.szs --inner Common.msbt --json",
+                "mistel content list ./romfs/UI/Common.szs",
+                "mistel content list ./romfs/UI/Common.szs --inner Common.msbt --json",
             ],
         },
         CommandSpec {
@@ -170,7 +170,7 @@ pub fn specs() -> Vec<CommandSpec> {
             args: &[],
             flags: CONTENT_PREVIEW_FLAGS,
             examples: &[
-                "mistel-cli content preview --target ./Common.szs --recipe ./r1.toml --recipe ./r2.toml --feature peanuts_online",
+                "mistel content preview --target ./Common.szs --recipe ./r1.toml --recipe ./r2.toml --feature peanuts_online",
             ],
         },
         CommandSpec {
@@ -183,7 +183,7 @@ pub fn specs() -> Vec<CommandSpec> {
             args: &[],
             flags: CONTENT_APPLY_FLAGS,
             examples: &[
-                "mistel-cli content apply --input ./Common.szs --output ./overlay/Common.szs --recipe ./r1.toml --locale en",
+                "mistel content apply --input ./Common.szs --output ./overlay/Common.szs --recipe ./r1.toml --locale en",
             ],
         },
     ]

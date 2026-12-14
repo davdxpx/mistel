@@ -2776,9 +2776,9 @@ pub fn recomp_next(cfg: &RecompEnvConfig, project_dir: Option<&Path>, work_dir: 
             if env_ready {
                 "Target engine repo, prod.keys, nximport_cli, and Python tools ready.".into()
             } else {
-                "Connect engine and set prod.keys in Settings -> Engines and keys (or run `mistel-cli recomp connect-engine peanuts`).".into()
+                "Connect engine and set prod.keys in Settings -> Engines and keys (or run `mistel recomp connect-engine peanuts`).".into()
             },
-            "mistel-cli recomp doctor --json".into(),
+            "mistel recomp doctor --json".into(),
             "recomp.doctor",
         ),
         (
@@ -2790,7 +2790,7 @@ pub fn recomp_next(cfg: &RecompEnvConfig, project_dir: Option<&Path>, work_dir: 
             } else {
                 "Probe base + update .nsp files and ingest into <work-dir>.".into()
             },
-            format!("mistel-cli recomp ingest <base.nsp> [update.nsp] --out {}", quote_arg(&work_arg)),
+            format!("mistel recomp ingest <base.nsp> [update.nsp] --out {}", quote_arg(&work_arg)),
             "recomp.ingest",
         ),
         (
@@ -2802,7 +2802,7 @@ pub fn recomp_next(cfg: &RecompEnvConfig, project_dir: Option<&Path>, work_dir: 
             } else {
                 "Run insn_census, nso_syms, and loader_census on extracted ExeFS.".into()
             },
-            format!("mistel-cli recomp survey {}", quote_arg(&work_arg)),
+            format!("mistel recomp survey {}", quote_arg(&work_arg)),
             "recomp.survey",
         ),
         (
@@ -2814,7 +2814,7 @@ pub fn recomp_next(cfg: &RecompEnvConfig, project_dir: Option<&Path>, work_dir: 
             } else {
                 "Pack base/update inputs via peanuts_build.py to produce android-pack.".into()
             },
-            "mistel-cli recomp pack <inputs...> --dry-run".to_string(),
+            "mistel recomp pack <inputs...> --dry-run".to_string(),
             "recomp.pack",
         ),
         (
@@ -2826,7 +2826,8 @@ pub fn recomp_next(cfg: &RecompEnvConfig, project_dir: Option<&Path>, work_dir: 
             } else {
                 "Run smoke on test build to capture FPS, thermals, RAM drift, and run log.".into()
             },
-            "mistel-cli lab smoke --target android-adb:<serial>:dev.nxnative.android.test.peanuts --title <tid> --dry-run".into(),
+            "mistel lab smoke --target android-adb:<serial>:dev.nxnative.android.test.peanuts --title <tid> --dry-run"
+                .into(),
             "lab.run_smoke",
         ),
         (
@@ -2838,7 +2839,7 @@ pub fn recomp_next(cfg: &RecompEnvConfig, project_dir: Option<&Path>, work_dir: 
             } else {
                 "Run log_digest via `recomp diagnose` and author runtime.toml / patches.toml.".into()
             },
-            "mistel-cli recomp diagnose <run.log> --json".to_string(),
+            "mistel recomp diagnose <run.log> --json".to_string(),
             "recomp.diagnose",
         ),
         (
@@ -2848,9 +2849,9 @@ pub fn recomp_next(cfg: &RecompEnvConfig, project_dir: Option<&Path>, work_dir: 
             if proj_ok {
                 "Export and verify shareable .pnk (and sign in Mistel Studio when ready).".into()
             } else {
-                "Initialize kit project (`mistel-cli init`) from extracted ExeFS/dump and export .pnk.".into()
+                "Initialize kit project (`mistel init`) from extracted ExeFS/dump and export .pnk.".into()
             },
-            format!("mistel-cli export peanuts {} -o kit.pnk", quote_arg(&proj_arg)),
+            format!("mistel export peanuts {} -o kit.pnk", quote_arg(&proj_arg)),
             "kit.export",
         ),
     ];
@@ -2858,7 +2859,7 @@ pub fn recomp_next(cfg: &RecompEnvConfig, project_dir: Option<&Path>, work_dir: 
     let mut stages = Vec::with_capacity(stages_spec.len());
     let mut picked_current = false;
     let mut current_stage = "07_export_pnk".to_string();
-    let mut next_command = format!("mistel-cli export peanuts {} -o kit.pnk", quote_arg(&proj_arg));
+    let mut next_command = format!("mistel export peanuts {} -o kit.pnk", quote_arg(&proj_arg));
     let mut next_mcp_tool = "kit.export".to_string();
 
     for (id, title, done, detail, cmd, mcp) in stages_spec {

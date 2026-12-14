@@ -1,4 +1,4 @@
-//! Unified JSON tool registry and dispatcher shared by `mistel-cli` and the local MCP server.
+//! Unified JSON tool registry and dispatcher shared by `mistel` and the local MCP server.
 //!
 //! Security guardrails enforced unconditionally:
 //! - Safe local inspection, verification, diffing, display planning, content preview, unsigned project/kit export,

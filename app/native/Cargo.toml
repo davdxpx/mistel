@@ -1,5 +1,5 @@
 [package]
-name = "mistel-native"
+name = "mistel-app"
 description = "Native GPUI desktop workbench for Mistel"
 version.workspace = true
 edition.workspace = true
