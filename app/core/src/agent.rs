@@ -20,11 +20,12 @@ use crate::check;
 use crate::content_patch::{self, MergeOptions};
 use crate::display_plan::{self, OperationMode, SafeInsets};
 use crate::dump;
+use crate::error::read as core_read;
 use crate::kit_export::{self, ExportOptions};
 use crate::kit_verify;
 use crate::lab::{LabRegistry, SmokeOptions};
 use crate::profile_edit;
-use crate::project::{self, ProjectInitOptions};
+use crate::project::{self, DeviceReportDraft, ProjectInitOptions};
 use crate::recomp::{
     self, ConnectEngineOptions, RecompBuildImporterOptions, RecompDiagnoseOptions, RecompEnvConfig,
     RecompIngestOptions, RecompPackOptions, RecompPortUpdateOptions, RecompSurveyOptions, SystemRecompRunner,
@@ -302,17 +303,25 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "project.init".to_string(),
-            description: "Scaffold a zero-game-data mistel-project/1 tree from a local Switch dump folder in read-only mode.".to_string(),
+            description: "Scaffold a zero-game-data mistel-project/1 tree from a local Switch dump folder or with blank=true.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "dump_dir": {
                         "type": "string",
-                        "description": "Path to the local Switch dump directory (read-only)."
+                        "description": "Path to the local Switch dump directory (omit when blank=true)."
                     },
                     "output_dir": {
                         "type": "string",
                         "description": "Destination directory for the initialized Mistel project."
+                    },
+                    "blank": {
+                        "type": "boolean",
+                        "description": "When true, initialize a starter project without a dump directory."
+                    },
+                    "title_id": {
+                        "type": "string",
+                        "description": "Optional 16-hex Switch Title ID."
                     },
                     "name": {
                         "type": "string",
@@ -325,14 +334,14 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "version": {
                         "type": "string",
-                        "description": "Game version label of the dump, for example \"1.0.2\" (defaults to \"1.0.0\"; the Build ID is always read from the dump)."
+                        "description": "Game version label of the dump, for example \"1.0.2\" (defaults to \"1.0.0\")."
                     },
                     "force": {
                         "type": "boolean",
                         "description": "When true, overwrite an existing mistel.toml."
                     }
                 },
-                "required": ["dump_dir", "output_dir"],
+                "required": ["output_dir"],
                 "additionalProperties": false
             }),
         },
@@ -631,6 +640,111 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 vec![],
             ),
         },
+        ToolDefinition {
+            name: "lab.pull_logs".to_string(),
+            description: "Pull logcat and Peanuts runtime logs from an allowlisted test-lab device or sandbox into a local directory (strictly refuses release builds), optionally running recomp.diagnose.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target_id": { "type": "string", "description": "Lab target id from lab.targets." },
+                    "out_dir": { "type": "string", "description": "Destination directory for pulled logs." },
+                    "title_id": { "type": "string", "description": "Optional 16-hex Switch Title ID to prioritize matching game logs." },
+                    "lines": { "type": "integer", "description": "Maximum logcat lines to pull (default 2000)." },
+                    "dry_run": { "type": "boolean", "description": "When true, plan commands without writing local log files." },
+                    "diagnose": { "type": "boolean", "description": "When true, run recomp.diagnose on pulled logs if an engine repo is configured." }
+                },
+                "required": ["target_id", "out_dir"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "project.info".to_string(),
+            description: "Inspect manifest metadata, builds, capabilities, and file tree of a Mistel project.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Path to Mistel or kit project directory." }
+                },
+                "required": ["project_dir"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "project.validate".to_string(),
+            description: "Validate Mistel project tree, zero-game-data contract, patches, runtime profile, and optional display config.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Path to Mistel or kit project directory." }
+                },
+                "required": ["project_dir"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "project.compat_add_report".to_string(),
+            description: "Append a device compatibility report to compat.toml (pnk-compat/1).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Path to Mistel project directory." },
+                    "status": { "type": "string", "description": "Compatibility status (perfect, playable, ingame, menus, boots, broken, working, issues)." },
+                    "device": { "type": "string", "description": "Tested device name." },
+                    "confidence": { "type": "string", "description": "Optional overall confidence (device-verified, community-tested, experimental)." },
+                    "notes": { "type": "string", "description": "Optional device test notes." },
+                    "game_version": { "type": "string", "description": "Optional tested game version label." },
+                    "fps": { "type": "number", "description": "Optional observed average FPS." },
+                    "driver": { "type": "string", "description": "Optional GPU driver name." }
+                },
+                "required": ["project_dir", "status", "device"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "profile.show".to_string(),
+            description: "Read profile/runtime.toml and profile/game.tsv configuration from a Mistel project.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Path to Mistel project directory." }
+                },
+                "required": ["project_dir"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "profile.set".to_string(),
+            description: "Update a key in profile/runtime.toml atomically (for example memory.mem_mode, engine.family, policies.host.spin_budget_us).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Path to Mistel project directory." },
+                    "key": { "type": "string", "description": "Dotted configuration key to update." },
+                    "value": { "type": "string", "description": "New scalar value (pass 'none' or empty string to clear optional fields)." }
+                },
+                "required": ["project_dir", "key", "value"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "patches.add_op".to_string(),
+            description: "Append a typed [[op]] block to profile/patches.toml, validate patch-ops/1 syntax, and check against optional dump.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Path to Mistel project directory." },
+                    "name": { "type": "string", "description": "Typed op name (nop, ret_const, mov_imm, fmov_const, branch_skip, fps_interval, fps_step, aspect_float, drs_bound, obs_anchor, engine_rule)." },
+                    "offset": { "type": "string", "description": "Hex offset site (for example 0x1040)." },
+                    "bytes": { "type": "string", "description": "Hex patch bytes (for example 1F2003D5)." },
+                    "module": { "type": "string", "description": "Target ExeFS module name (default main)." },
+                    "expect": { "type": "string", "description": "Optional expected original hex bytes at offset." },
+                    "id": { "type": "string", "description": "Optional operation id." },
+                    "dump_dir": { "type": "string", "description": "Optional local Switch dump directory to verify against." }
+                },
+                "required": ["project_dir", "name", "offset", "bytes"],
+                "additionalProperties": false
+            }),
+        },
     ];
     debug_assert!(tools.iter().all(|t| !is_forbidden_tool_name(&t.name)));
     tools
@@ -922,17 +1036,20 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
             Ok(json!({ "targets": targets }))
         }
         "project.init" => {
-            let dump_dir = required_string(&args, "dump_dir")?;
             let output_dir = required_string(&args, "output_dir")?;
+            let blank = optional_bool(&args, "blank", false)?;
             let name = optional_string(&args, "name")?.map(str::to_string);
+            let title_id = optional_string(&args, "title_id")?.map(str::to_string);
             let targets = optional_string_list(&args, "targets")?;
             let version = optional_string(&args, "version")?.map(str::to_string);
             let force = optional_bool(&args, "force", false)?;
-            let report = project::init_from_dump(
-                Path::new(dump_dir),
-                Path::new(output_dir),
-                &ProjectInitOptions { name, title_id: None, targets, version, force },
-            )
+            let opts = ProjectInitOptions { name, title_id, targets, version, force };
+            let report = if blank {
+                project::init_blank(Path::new(output_dir), &opts)
+            } else {
+                let dump_dir = required_string(&args, "dump_dir")?;
+                project::init_from_dump(Path::new(dump_dir), Path::new(output_dir), &opts)
+            }
             .map_err(|e| ToolError::Execution(e.to_string()))?;
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
         }
@@ -1153,6 +1270,189 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
             let report = recomp::recomp_next(&cfg, project_dir.as_deref(), work_dir.as_deref());
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
         }
+        "lab.pull_logs" => {
+            let target = required_string(&args, "target_id")?;
+            let out_dir = PathBuf::from(required_string(&args, "out_dir")?);
+            let title_id = optional_string(&args, "title_id")?;
+            let lines = optional_u32(&args, "lines", 2000)?;
+            let dry_run = optional_bool(&args, "dry_run", false)?;
+            let diagnose = optional_bool(&args, "diagnose", false)?;
+            let report = ctx
+                .lab
+                .pull_logs(target, title_id, &out_dir, lines, dry_run)
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            let mut val = serde_json::to_value(&report).map_err(|e| ToolError::Execution(e.to_string()))?;
+            if diagnose && !dry_run {
+                if let Some(log_path) = report.game_log_path.as_deref().or(report.logcat_path.as_deref()) {
+                    let cfg = RecompEnvConfig::default();
+                    let diag = recomp::recomp_diagnose(
+                        &cfg,
+                        &RecompDiagnoseOptions {
+                            log_path: PathBuf::from(log_path),
+                            logcat_path: report.logcat_path.as_deref().map(PathBuf::from),
+                            exit_info_path: None,
+                            tail_lines: 40,
+                        },
+                        &SystemRecompRunner,
+                    );
+                    if let Ok(d) = diag {
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("diagnosis".to_string(), serde_json::to_value(d).unwrap_or(Value::Null));
+                        }
+                    }
+                }
+            }
+            Ok(val)
+        }
+        "project.info" => {
+            let proj_dir = PathBuf::from(required_string(&args, "project_dir")?);
+            let tree = project::validate_project_tree(&proj_dir).map_err(|e| ToolError::Execution(e.to_string()))?;
+            let total_bytes: usize = tree.files.values().map(Vec::len).sum();
+            let file_list: Vec<&String> = tree.files.keys().collect();
+            let mut targets = Vec::new();
+            if tree.project.peanuts.is_some() {
+                targets.push("peanuts");
+            }
+            if tree.project.mnmf.is_some() {
+                targets.push("mnmf");
+            }
+            Ok(json!({
+                "ok": true,
+                "projectDir": proj_dir.display().to_string(),
+                "format": tree.project.source_format.as_str(),
+                "id": tree.project.id,
+                "titleId": tree.project.title_id,
+                "name": tree.project.name,
+                "version": tree.project.version,
+                "game": tree.project.game,
+                "targets": targets,
+                "builds": tree.project.builds,
+                "capabilities": tree.project.capabilities,
+                "files": file_list,
+                "fileCount": tree.files.len(),
+                "totalBytes": total_bytes,
+            }))
+        }
+        "project.validate" => {
+            let proj_dir = PathBuf::from(required_string(&args, "project_dir")?);
+            let tree = project::validate_project_tree(&proj_dir).map_err(|e| ToolError::Execution(e.to_string()))?;
+            let total_bytes: usize = tree.files.values().map(Vec::len).sum();
+            let mut issues = Vec::<String>::new();
+            if let Ok(p) = profile_edit::load_and_check_patches(&proj_dir, None) {
+                if let Some(err) = p.parse_error {
+                    issues.push(format!("profile/patches.toml: {err}"));
+                }
+            }
+            if let Err(e) = profile_edit::load_runtime_profile(&proj_dir) {
+                issues.push(format!("profile/runtime.toml: {e}"));
+            }
+            let screen = proj_dir.join("display").join("screen.toml");
+            if screen.is_file() {
+                if let Err(e) = display_plan::plan_display_from_files(
+                    &screen,
+                    "16:9",
+                    OperationMode::Docked,
+                    SafeInsets::default(),
+                    None,
+                    None,
+                ) {
+                    issues.push(format!("display/screen.toml: {e}"));
+                }
+            }
+            let ok = issues.is_empty();
+            Ok(json!({
+                "ok": ok,
+                "projectDir": proj_dir.display().to_string(),
+                "titleId": tree.project.title_id,
+                "fileCount": tree.files.len(),
+                "totalBytes": total_bytes,
+                "issues": issues,
+            }))
+        }
+        "project.compat_add_report" => {
+            let proj_dir = PathBuf::from(required_string(&args, "project_dir")?);
+            let raw_status = required_string(&args, "status")?;
+            let device = required_string(&args, "device")?;
+            let mapped_status = match raw_status.trim().to_ascii_lowercase().as_str() {
+                "working" => "playable",
+                "issues" => "ingame",
+                _ => raw_status.trim(),
+            };
+            let game_version = optional_string(&args, "game_version")?.unwrap_or("1.0.0").to_string();
+            let driver = optional_string(&args, "driver")?.map(str::to_string);
+            let notes = optional_string(&args, "notes")?.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let fps_avg = args.as_object().and_then(|o| o.get("fps")).and_then(Value::as_f64);
+            let _confidence = optional_string(&args, "confidence")?;
+            let msg = project::append_device_report(
+                &proj_dir,
+                &DeviceReportDraft {
+                    device: device.to_string(),
+                    driver,
+                    game_version,
+                    status: mapped_status.to_string(),
+                    fps_avg,
+                    notes,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+            Ok(json!({
+                "ok": true,
+                "status": mapped_status,
+                "device": device,
+                "message": msg,
+                "compatPath": proj_dir.join("compat.toml").display().to_string(),
+            }))
+        }
+        "profile.show" => {
+            let proj_dir = PathBuf::from(required_string(&args, "project_dir")?);
+            let doc = profile_edit::load_runtime_profile(&proj_dir).map_err(|e| ToolError::Execution(e.to_string()))?;
+            let game_tsv_path = proj_dir.join("profile").join("game.tsv");
+            let game_tsv = if game_tsv_path.is_file() {
+                core_read(&game_tsv_path).ok().and_then(|b| mncf::decode(&b).ok())
+            } else {
+                None
+            };
+            Ok(json!({
+                "ok": true,
+                "runtime": doc,
+                "gameTsv": game_tsv,
+            }))
+        }
+        "profile.set" => {
+            let proj_dir = PathBuf::from(required_string(&args, "project_dir")?);
+            let key = required_string(&args, "key")?;
+            let value = required_string(&args, "value")?;
+            let mut doc =
+                profile_edit::load_runtime_profile(&proj_dir).map_err(|e| ToolError::Execution(e.to_string()))?;
+            profile_edit::set_runtime_doc_key(&mut doc, key, value)
+                .map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
+            let report =
+                profile_edit::save_runtime_profile(&proj_dir, &doc).map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "patches.add_op" => {
+            let proj_dir = PathBuf::from(required_string(&args, "project_dir")?);
+            let op_name = required_string(&args, "name")?;
+            let offset = required_string(&args, "offset")?;
+            let bytes = required_string(&args, "bytes")?;
+            let module = optional_string(&args, "module")?.unwrap_or("main");
+            let expect = optional_string(&args, "expect")?;
+            let id = optional_string(&args, "id")?;
+            let dump_dir = optional_string(&args, "dump_dir")?.map(PathBuf::from);
+            let report = profile_edit::append_patch_op(
+                &proj_dir,
+                op_name,
+                offset,
+                bytes,
+                module,
+                expect,
+                id,
+                dump_dir.as_deref(),
+            )
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
+        }
         _ => Err(ToolError::UnknownTool(format!("unknown tool {name:?}"))),
     }
 }
@@ -1196,6 +1496,13 @@ mod tests {
                 "recomp.port_update",
                 "recomp.diagnose",
                 "recomp.next",
+                "lab.pull_logs",
+                "project.info",
+                "project.validate",
+                "project.compat_add_report",
+                "profile.show",
+                "profile.set",
+                "patches.add_op",
             ]
         );
         for name in &names {
@@ -1389,6 +1696,79 @@ mod tests {
         assert_eq!(smoke_res["dryRun"], true);
         assert_eq!(smoke_res["saveIsolated"], true);
         assert_eq!(smoke_res["runs"].as_array().unwrap().len(), 2);
+
+        let logs_out = dir.join("pulled-logs");
+        let desk_logs_dir = sandbox.join("logs");
+        std::fs::create_dir_all(&desk_logs_dir).unwrap();
+        std::fs::write(desk_logs_dir.join("game.log"), b"synthetic run log\n").unwrap();
+        let pull_logs = call_tool(
+            &ctx,
+            "lab.pull_logs",
+            json!({
+                "target_id": "desktop-local:pc",
+                "out_dir": logs_out.to_string_lossy()
+            }),
+        )
+        .unwrap();
+        assert_eq!(pull_logs["ok"], true);
+        assert!(logs_out.join("game.log").is_file());
+
+        let blank_proj = dir.join("agent-proj");
+        let init_res = call_tool(
+            &ctx,
+            "project.init",
+            json!({
+                "blank": true,
+                "output_dir": blank_proj.to_string_lossy(),
+                "title_id": "0100000000ABC000",
+                "name": "Agent Blank Project"
+            }),
+        )
+        .unwrap();
+        assert_eq!(init_res["ok"], true);
+
+        let pinfo = call_tool(&ctx, "project.info", json!({ "project_dir": blank_proj.to_string_lossy() })).unwrap();
+        assert_eq!(pinfo["titleId"], "0100000000ABC000");
+
+        let pval = call_tool(&ctx, "project.validate", json!({ "project_dir": blank_proj.to_string_lossy() })).unwrap();
+        assert_eq!(pval["ok"], true);
+
+        let pset = call_tool(
+            &ctx,
+            "profile.set",
+            json!({ "project_dir": blank_proj.to_string_lossy(), "key": "memory.mem_mode", "value": "large_pool" }),
+        )
+        .unwrap();
+        assert_eq!(pset["ok"], true);
+
+        let pshow = call_tool(&ctx, "profile.show", json!({ "project_dir": blank_proj.to_string_lossy() })).unwrap();
+        assert_eq!(pshow["runtime"]["memMode"], "large_pool");
+
+        let add_op = call_tool(
+            &ctx,
+            "patches.add_op",
+            json!({
+                "project_dir": blank_proj.to_string_lossy(),
+                "name": "nop",
+                "id": "skip-wait",
+                "offset": "0x1000",
+                "bytes": "1F2003D5"
+            }),
+        )
+        .unwrap();
+        assert_eq!(add_op["valid"], true);
+
+        let compat = call_tool(
+            &ctx,
+            "project.compat_add_report",
+            json!({
+                "project_dir": blank_proj.to_string_lossy(),
+                "status": "working",
+                "device": "Test Handheld"
+            }),
+        )
+        .unwrap();
+        assert_eq!(compat["ok"], true);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

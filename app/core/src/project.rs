@@ -650,7 +650,7 @@ impl MistelProject {
 }
 
 /// One device test result the creator confirmed, appended to `compat.toml` as a `[[device_reports]]` entry.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceReportDraft {
     pub device: String,

@@ -503,7 +503,14 @@ fn mcp_stdio_roundtrip_and_guardrails() {
             "recomp.pack",
             "recomp.port_update",
             "recomp.diagnose",
-            "recomp.next"
+            "recomp.next",
+            "lab.pull_logs",
+            "project.info",
+            "project.validate",
+            "project.compat_add_report",
+            "profile.show",
+            "profile.set",
+            "patches.add_op"
         ]
     );
     for name in &names {

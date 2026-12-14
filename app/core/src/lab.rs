@@ -166,6 +166,35 @@ pub struct LabPullReport {
     pub note: String,
 }
 
+/// One log file pulled from a test-lab device or sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PulledLogFile {
+    pub name: String,
+    pub source: String,
+    pub local_path: String,
+    pub sha256: String,
+    pub bytes: usize,
+    pub status: String,
+}
+
+/// Structured report returned by [`LabRegistry::pull_logs`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabLogsReport {
+    pub ok: bool,
+    pub target_id: String,
+    pub kind: TargetKind,
+    pub title_id: Option<String>,
+    pub out_dir: String,
+    pub dry_run: bool,
+    pub logcat_path: Option<String>,
+    pub game_log_path: Option<String>,
+    pub files: Vec<PulledLogFile>,
+    pub planned_commands: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 /// Options controlling a safe [`LabRegistry::run_smoke`] session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -210,6 +239,8 @@ pub struct SmokeAspectRun {
     pub missing_shaders: Vec<String>,
     pub error_lines: Vec<String>,
     pub screenshot_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<PathBuf>,
     pub log_excerpt: Vec<String>,
 }
 
@@ -249,6 +280,14 @@ pub trait LabBackend: Send + Sync {
         out_dir: &Path,
         dry_run: bool,
     ) -> Option<Result<LabPullReport>>;
+    fn pull_logs(
+        &self,
+        target_id: &str,
+        title_id: Option<&str>,
+        out_dir: &Path,
+        lines: u32,
+        dry_run: bool,
+    ) -> Option<Result<LabLogsReport>>;
     fn run_smoke(&self, target_id: &str, opts: &SmokeOptions) -> Option<Result<SmokeReport>>;
 }
 
@@ -888,6 +927,7 @@ fn planned_smoke_runs(
                 missing_shaders: Vec::new(),
                 error_lines: Vec::new(),
                 screenshot_path,
+                log_path: None,
                 log_excerpt: Vec::new(),
             }
         })
@@ -1464,6 +1504,175 @@ impl LabBackend for AndroidAdbBackend {
         }))
     }
 
+    fn pull_logs(
+        &self,
+        target_id: &str,
+        title_id: Option<&str>,
+        out_dir: &Path,
+        lines: u32,
+        dry_run: bool,
+    ) -> Option<Result<LabLogsReport>> {
+        let (serial, package, _) = match self.resolve_usable_target(target_id)? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let Some(adb) = &self.adb_path else {
+            return Some(Err(Error::coded("lab.adb_missing", "adb executable not found")));
+        };
+        let canonical_target = format!("android-adb:{serial}:{package}");
+        let clamped_lines = if lines == 0 { 2000 } else { lines.clamp(1, 50_000) };
+        let line_str = clamped_lines.to_string();
+
+        let logcat_cmd = format!(
+            "{} -s {} logcat -d -v time -t {} -s nxnative:I peanuts-ctl:I AndroidRuntime:E DEBUG:I",
+            adb.display(),
+            serial,
+            line_str
+        );
+        let probe_script = "for p in files/peanuts.log files/logs/*.log; do [ -f \"$p\" ] && echo \"$p\"; done";
+        let probe_cmd = format!("run-as {package} sh -c {}", shell_quote(probe_script));
+
+        let mut planned_commands = vec![logcat_cmd, format!("{} -s {} exec-out {}", adb.display(), serial, probe_cmd)];
+        let mut files = Vec::new();
+        let mut warnings = Vec::new();
+        let mut logcat_path: Option<String> = None;
+        let mut game_log_path: Option<String> = None;
+
+        if dry_run {
+            let planned_logcat = out_dir.join("logcat.txt");
+            logcat_path = Some(planned_logcat.display().to_string());
+            files.push(PulledLogFile {
+                name: "logcat.txt".to_string(),
+                source: "adb logcat".to_string(),
+                local_path: planned_logcat.display().to_string(),
+                sha256: String::new(),
+                bytes: 0,
+                status: "planned".to_string(),
+            });
+            return Some(Ok(LabLogsReport {
+                ok: true,
+                target_id: canonical_target,
+                kind: TargetKind::AndroidAdb,
+                title_id: title_id.map(str::to_string),
+                out_dir: out_dir.display().to_string(),
+                dry_run: true,
+                logcat_path,
+                game_log_path,
+                files,
+                planned_commands,
+                warnings,
+            }));
+        }
+
+        if let Err(e) = std::fs::create_dir_all(out_dir).map_err(|e| io_error(out_dir, &e)) {
+            return Some(Err(e));
+        }
+
+        match self.runner.run(
+            adb,
+            &[
+                "-s",
+                &serial,
+                "logcat",
+                "-d",
+                "-v",
+                "time",
+                "-t",
+                &line_str,
+                "-s",
+                "nxnative:I",
+                "peanuts-ctl:I",
+                "AndroidRuntime:E",
+                "DEBUG:I",
+            ],
+            None,
+            ADB_TRANSFER_TIMEOUT,
+        ) {
+            Ok(o) if o.ok => {
+                let local_logcat = out_dir.join("logcat.txt");
+                if let Err(e) = write_atomic(&local_logcat, &o.stdout) {
+                    return Some(Err(e));
+                }
+                let path_str = local_logcat.display().to_string();
+                logcat_path = Some(path_str.clone());
+                files.push(PulledLogFile {
+                    name: "logcat.txt".to_string(),
+                    source: "adb logcat".to_string(),
+                    local_path: path_str,
+                    sha256: sha256_hex(&o.stdout),
+                    bytes: o.stdout.len(),
+                    status: "pulled".to_string(),
+                });
+            }
+            Ok(o) => warnings.push(format!("logcat read failed: {}", o.stderr.trim())),
+            Err(e) => warnings.push(format!("logcat error: {e}")),
+        }
+
+        if let Ok(probe_out) = self.runner.run(adb, &["-s", &serial, "exec-out", &probe_cmd], None, ADB_TIMEOUT) {
+            if probe_out.ok && !probe_out.text().contains("run-as:") {
+                let mut candidates: Vec<String> = probe_out
+                    .text()
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && (l.starts_with("files/peanuts.log") || l.starts_with("files/logs/")))
+                    .map(str::to_string)
+                    .collect();
+                if let Some(tid) = title_id {
+                    let lower_tid = tid.to_ascii_lowercase();
+                    candidates.sort_by_key(|p| usize::from(!p.to_ascii_lowercase().contains(&lower_tid)));
+                }
+                for remote_rel in candidates {
+                    if remote_rel.contains("..") {
+                        continue;
+                    }
+                    let file_name = Path::new(&remote_rel)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("peanuts.log")
+                        .to_string();
+                    let read_app = format!("run-as {package} cat {}", shell_quote(&remote_rel));
+                    planned_commands.push(format!("{} -s {} exec-out {}", adb.display(), serial, read_app));
+                    match self.runner.run(adb, &["-s", &serial, "exec-out", &read_app], None, ADB_TRANSFER_TIMEOUT) {
+                        Ok(o) if o.ok && !o.stdout.is_empty() => {
+                            let local = out_dir.join(&file_name);
+                            if let Err(e) = write_atomic(&local, &o.stdout) {
+                                return Some(Err(e));
+                            }
+                            let path_str = local.display().to_string();
+                            if game_log_path.is_none() {
+                                game_log_path = Some(path_str.clone());
+                            }
+                            files.push(PulledLogFile {
+                                name: file_name,
+                                source: format!("{package}:{remote_rel}"),
+                                local_path: path_str,
+                                sha256: sha256_hex(&o.stdout),
+                                bytes: o.stdout.len(),
+                                status: "pulled".to_string(),
+                            });
+                        }
+                        Ok(o) => warnings.push(format!("failed to pull {remote_rel}: {}", o.stderr.trim())),
+                        Err(e) => warnings.push(format!("error pulling {remote_rel}: {e}")),
+                    }
+                }
+            }
+        }
+
+        Some(Ok(LabLogsReport {
+            ok: !files.is_empty(),
+            target_id: canonical_target,
+            kind: TargetKind::AndroidAdb,
+            title_id: title_id.map(str::to_string),
+            out_dir: out_dir.display().to_string(),
+            dry_run: false,
+            logcat_path,
+            game_log_path,
+            files,
+            planned_commands,
+            warnings,
+        }))
+    }
+
     fn run_smoke(&self, target_id: &str, opts: &SmokeOptions) -> Option<Result<SmokeReport>> {
         let (norm_title, aspects, duration_secs, mut warnings) = match normalize_smoke_inputs(opts) {
             Ok(v) => v,
@@ -1633,7 +1842,18 @@ impl LabBackend for AndroidAdbBackend {
             let log_excerpt = smoke_log_excerpt(&log_out);
 
             let mut screenshot_path = None;
+            let mut log_path = None;
             if let Some(out_dir) = &opts.out_dir {
+                if !log_out.trim().is_empty() {
+                    if let Err(e) = std::fs::create_dir_all(out_dir).map_err(|e| io_error(out_dir, &e)) {
+                        return Some(Err(e));
+                    }
+                    let log_file = out_dir.join(format!("smoke-{norm_title}-{}.log", aspect_filename_slug(&aspect)));
+                    if let Err(e) = write_atomic(&log_file, log_out.as_bytes()) {
+                        return Some(Err(e));
+                    }
+                    log_path = Some(log_file);
+                }
                 match self.runner.run(adb, &["-s", &serial, "exec-out", "screencap", "-p"], None, ADB_TRANSFER_TIMEOUT)
                 {
                     Ok(o) if o.ok && !o.stdout.is_empty() => {
@@ -1691,6 +1911,7 @@ impl LabBackend for AndroidAdbBackend {
                 missing_shaders,
                 error_lines,
                 screenshot_path,
+                log_path,
                 log_excerpt,
             });
         }
@@ -2246,6 +2467,118 @@ impl LabBackend for DesktopLocalBackend {
         }))
     }
 
+    fn pull_logs(
+        &self,
+        target_id: &str,
+        title_id: Option<&str>,
+        out_dir: &Path,
+        _lines: u32,
+        dry_run: bool,
+    ) -> Option<Result<LabLogsReport>> {
+        let matched = self.specs.iter().find(|s| Self::target_id_for(s) == target_id || s.id == target_id);
+        let spec = match matched {
+            Some(s) => s,
+            None => {
+                if target_id.starts_with("desktop-local:") {
+                    return Some(Err(Error::Value(format!("desktop target {target_id:?} is not configured"))));
+                }
+                return None;
+            }
+        };
+        if let Err(msg) = self.validate_spec(spec) {
+            return Some(Err(Error::Value(msg)));
+        }
+        let canonical_target = Self::target_id_for(spec);
+
+        let mut sources = Vec::new();
+        for dir in [spec.save_sandbox_dir.join("logs"), spec.save_sandbox_dir.clone()] {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        if name.ends_with(".log") || name.ends_with(".txt") {
+                            if let Some(tid) = title_id {
+                                let is_generic =
+                                    name.eq_ignore_ascii_case("peanuts.log") || name.eq_ignore_ascii_case("logcat.txt");
+                                if !is_generic && !name.to_ascii_lowercase().contains(&tid.to_ascii_lowercase()) {
+                                    continue;
+                                }
+                            }
+                            sources.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        sources.sort();
+        sources.dedup();
+
+        let mut files = Vec::new();
+        let mut game_log_path = None;
+        let mut logcat_path = None;
+        let warnings = Vec::new();
+
+        for src in sources {
+            let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("run.log").to_string();
+            let bytes = match read(&src) {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
+            };
+            let sha = sha256_hex(&bytes);
+            let local_path = out_dir.join(&name);
+            let local_str = local_path.display().to_string();
+
+            if dry_run {
+                files.push(PulledLogFile {
+                    name,
+                    source: src.display().to_string(),
+                    local_path: local_str,
+                    sha256: sha,
+                    bytes: bytes.len(),
+                    status: "planned".to_string(),
+                });
+                continue;
+            }
+
+            if let Err(e) = std::fs::create_dir_all(out_dir).map_err(|e| io_error(out_dir, &e)) {
+                return Some(Err(e));
+            }
+            if let Err(e) = write_atomic(&local_path, &bytes) {
+                return Some(Err(e));
+            }
+            if name.eq_ignore_ascii_case("logcat.txt") {
+                if logcat_path.is_none() {
+                    logcat_path = Some(local_str.clone());
+                }
+            } else if game_log_path.is_none() {
+                game_log_path = Some(local_str.clone());
+            }
+            files.push(PulledLogFile {
+                name,
+                source: src.display().to_string(),
+                local_path: local_str,
+                sha256: sha,
+                bytes: bytes.len(),
+                status: "pulled".to_string(),
+            });
+        }
+
+        Some(Ok(LabLogsReport {
+            ok: true,
+            target_id: canonical_target,
+            kind: TargetKind::DesktopLocal,
+            title_id: title_id.map(str::to_string),
+            out_dir: out_dir.display().to_string(),
+            dry_run,
+            logcat_path,
+            game_log_path,
+            files,
+            planned_commands: Vec::new(),
+            warnings,
+        }))
+    }
+
     fn run_smoke(&self, target_id: &str, opts: &SmokeOptions) -> Option<Result<SmokeReport>> {
         let (norm_title, aspects, duration_secs, mut warnings) = match normalize_smoke_inputs(opts) {
             Ok(v) => v,
@@ -2366,6 +2699,22 @@ impl LabBackend for DesktopLocalBackend {
             let telemetry = parse_telemetry_from_logs(&combined_log);
             let (missing_shaders, error_lines) = collect_error_and_shader_lines(&combined_log);
             let log_excerpt = smoke_log_excerpt(&combined_log);
+            let log_path = if let Some(out_dir) = &opts.out_dir {
+                if !combined_log.trim().is_empty() {
+                    if let Err(e) = std::fs::create_dir_all(out_dir).map_err(|e| io_error(out_dir, &e)) {
+                        return Some(Err(e));
+                    }
+                    let log_file = out_dir.join(format!("smoke-{norm_title}-{}.log", aspect_filename_slug(&aspect)));
+                    if let Err(e) = write_atomic(&log_file, combined_log.as_bytes()) {
+                        return Some(Err(e));
+                    }
+                    Some(log_file)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let screenshot_path = out_png.filter(|p| p.is_file());
             if opts.out_dir.is_some() && screenshot_path.is_none() {
                 warnings.push(format!("desktop target did not write screenshot for aspect {aspect}"));
@@ -2390,6 +2739,7 @@ impl LabBackend for DesktopLocalBackend {
                 missing_shaders,
                 error_lines,
                 screenshot_path,
+                log_path,
                 log_excerpt,
             });
         }
@@ -2492,6 +2842,26 @@ impl LabRegistry {
 
         for backend in &self.backends {
             if let Some(res) = backend.pull_seeds(target_id, &norm_title, out_dir, dry_run) {
+                return res;
+            }
+        }
+        Err(Error::Value(format!("unknown or unsupported lab target {target_id:?}")))
+    }
+
+    /// Pulls device logcat and Peanuts runtime logs from an allowlisted test-lab target.
+    pub fn pull_logs(
+        &self,
+        target_id: &str,
+        title_id: Option<&str>,
+        out_dir: &Path,
+        lines: u32,
+        dry_run: bool,
+    ) -> Result<LabLogsReport> {
+        let norm_title = title_id.map(check_title_id).transpose()?;
+        let _validation = self.validate_push_target(target_id)?;
+
+        for backend in &self.backends {
+            if let Some(res) = backend.pull_logs(target_id, norm_title.as_deref(), out_dir, lines, dry_run) {
                 return res;
             }
         }
@@ -3297,5 +3667,117 @@ version = \"1.0.0\"\n\
         let reg = LabRegistry::with_adb_path(Some(PathBuf::from("/custom/platform-tools/adb")));
         let err = reg.validate_push_target("android-adb:ABC123:dev.nxnative.android.peanuts").unwrap_err();
         assert!(err.to_string().contains(ANDROID_RELEASE_BUILD));
+    }
+
+    #[test]
+    fn android_and_desktop_pull_logs_enforce_guards_and_write_files() {
+        let dir = std::env::temp_dir().join(format!("mistel-lab-pull-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_dir = dir.join("pulled");
+        let runner = Arc::new(FakeRunner::new(vec![
+            (
+                vec!["devices", "-l"],
+                CommandOutput {
+                    ok: true,
+                    stdout: b"List of devices attached\nTESTSER device model:Test\n".to_vec(),
+                    stderr: String::new(),
+                },
+            ),
+            (
+                vec!["getprop"],
+                CommandOutput {
+                    ok: true,
+                    stdout: b"pkg=dev.nxnative.android.peanuts\npkgFlags=[ HAS_CODE ]\n\
+                              pkg=dev.nxnative.android.test.peanuts\npkgFlags=[ DEBUGGABLE ]\n"
+                        .to_vec(),
+                    stderr: String::new(),
+                },
+            ),
+            (
+                vec!["logcat", "-d"],
+                CommandOutput { ok: true, stdout: b"I/nxnative: hello logcat\n".to_vec(), stderr: String::new() },
+            ),
+            (
+                vec!["exec-out", "run-as"],
+                CommandOutput {
+                    ok: true,
+                    stdout: b"files/peanuts.log\nfiles/logs/0100000000ABC000.log\n".to_vec(),
+                    stderr: String::new(),
+                },
+            ),
+            (
+                vec!["run-as", "files/logs/0100000000ABC000.log"],
+                CommandOutput { ok: true, stdout: b"[boot] stage 1 ok\n".to_vec(), stderr: String::new() },
+            ),
+            (
+                vec!["run-as", "files/peanuts.log"],
+                CommandOutput { ok: true, stdout: b"[peanuts] ready\n".to_vec(), stderr: String::new() },
+            ),
+        ]));
+        let mut reg = LabRegistry::new();
+        reg.register(Box::new(AndroidAdbBackend::with_runner(
+            Some(PathBuf::from("adb")),
+            Arc::clone(&runner) as Arc<dyn CommandRunner>,
+        )));
+
+        let err =
+            reg.pull_logs("android-adb:TESTSER:dev.nxnative.android.peanuts", None, &out_dir, 500, false).unwrap_err();
+        assert!(err.to_string().contains(ANDROID_RELEASE_BUILD));
+
+        let dry = reg
+            .pull_logs(
+                "android-adb:TESTSER:dev.nxnative.android.test.peanuts",
+                Some("0100000000abc000"),
+                &out_dir,
+                500,
+                true,
+            )
+            .unwrap();
+        assert!(dry.ok && dry.dry_run && dry.planned_commands.len() >= 2);
+        assert!(!out_dir.exists());
+
+        let live = reg
+            .pull_logs(
+                "android-adb:TESTSER:dev.nxnative.android.test.peanuts",
+                Some("0100000000abc000"),
+                &out_dir,
+                500,
+                false,
+            )
+            .unwrap();
+        assert!(live.ok);
+        assert!(live.logcat_path.is_some());
+        assert!(live.game_log_path.is_some());
+        assert_eq!(live.files.len(), 3);
+        assert!(out_dir.join("logcat.txt").is_file());
+        assert!(out_dir.join("peanuts.log").is_file());
+        assert!(out_dir.join("0100000000ABC000.log").is_file());
+
+        let sandbox = dir.join("sandbox");
+        let logs = sandbox.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("run.log"), b"sandbox run\n").unwrap();
+        let exe = dir.join("pc.bin");
+        std::fs::write(&exe, b"bin").unwrap();
+        let mut dreg = LabRegistry::new();
+        dreg.register(Box::new(DesktopLocalBackend::with_runner(
+            vec![DesktopTargetSpec {
+                id: "pc-test".to_string(),
+                label: "PC".to_string(),
+                executable: exe,
+                save_sandbox_dir: sandbox,
+                arch: "x86_64".to_string(),
+                test_only: true,
+            }],
+            Arc::clone(&runner) as Arc<dyn CommandRunner>,
+        )));
+        let desk_out = dir.join("desk-out");
+        let desk_rep = dreg.pull_logs("desktop-local:pc-test", None, &desk_out, 100, false).unwrap();
+        assert!(desk_rep.ok);
+        assert_eq!(desk_rep.files.len(), 1);
+        assert!(desk_out.join("run.log").is_file());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

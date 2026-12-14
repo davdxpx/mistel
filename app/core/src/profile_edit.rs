@@ -759,6 +759,244 @@ pub fn save_patches_toml(project_dir: &Path, toml_text: &str, dump_dir: Option<&
     load_and_check_patches(project_dir, dump_dir)
 }
 
+/// Applies a dotted key update (for example `memory.mem_mode` or `policies.host.spin_budget_us`)
+/// to a loaded [`RuntimeConfigDoc`].
+pub fn set_runtime_doc_key(doc: &mut RuntimeConfigDoc, key_path: &str, value: &str) -> Result<()> {
+    let clear_opt = value.is_empty() || value.eq_ignore_ascii_case("none");
+    let set_map = |map: &mut BTreeMap<String, String>, k: &str, v: &str| -> Result<()> {
+        let trimmed = k.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Value("key name cannot be empty".into()));
+        }
+        if v.is_empty() || v.eq_ignore_ascii_case("none") {
+            map.remove(trimmed);
+        } else {
+            map.insert(trimmed.to_string(), v.to_string());
+        }
+        Ok(())
+    };
+    match key_path {
+        "engine.family" | "engine_family" => {
+            if !ENGINE_FAMILIES.contains(&value) {
+                return Err(Error::Value(format!(
+                    "invalid engine family {value:?} (expected one of: {})",
+                    ENGINE_FAMILIES.join(", ")
+                )));
+            }
+            doc.engine_family = value.to_string();
+        }
+        "engine.preset" | "engine_preset" => {
+            doc.engine_preset = if clear_opt { None } else { Some(value.to_string()) };
+        }
+        "memory.mem_mode" | "mem_mode" => {
+            if !clear_opt && !MEM_MODES.contains(&value) {
+                return Err(Error::Value(format!(
+                    "invalid mem_mode {value:?} (expected one of: {})",
+                    MEM_MODES.join(", ")
+                )));
+            }
+            doc.mem_mode = if clear_opt { None } else { Some(value.to_string()) };
+        }
+        "memory.app_pool_bytes" | "app_pool_bytes" => {
+            doc.app_pool_bytes = if clear_opt {
+                None
+            } else {
+                Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| Error::Value(format!("invalid integer {value:?} for app_pool_bytes")))?,
+                )
+            };
+        }
+        "memory.heap_size_bytes" | "heap_size_bytes" => {
+            doc.heap_size_bytes = if clear_opt {
+                None
+            } else {
+                Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| Error::Value(format!("invalid integer {value:?} for heap_size_bytes")))?,
+                )
+            };
+        }
+        "memory.stack_size_kb" | "stack_size_kb" => {
+            doc.stack_size_kb = if clear_opt {
+                None
+            } else {
+                Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| Error::Value(format!("invalid integer {value:?} for stack_size_kb")))?,
+                )
+            };
+        }
+        "policies.host.spin_budget_us" | "spin_budget_us" => {
+            doc.spin_budget_us = if clear_opt {
+                None
+            } else {
+                Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| Error::Value(format!("invalid integer {value:?} for spin_budget_us")))?,
+                )
+            };
+        }
+        "abi.engine_baseline" | "targets.peanuts.engine_baseline" | "engine_baseline" => {
+            doc.engine_baseline = if clear_opt {
+                None
+            } else {
+                let n = value
+                    .parse::<u32>()
+                    .map_err(|_| Error::Value(format!("invalid integer {value:?} for engine_baseline")))?;
+                if n == 0 {
+                    return Err(Error::Value("engine_baseline must be >= 1".into()));
+                }
+                Some(n)
+            };
+        }
+        _ => {
+            if let Some(k) = key_path.strip_prefix("policies.gpu.") {
+                set_map(&mut doc.policies_gpu, k, value)?;
+            } else if let Some(k) = key_path.strip_prefix("policies.nvn.") {
+                set_map(&mut doc.policies_nvn, k, value)?;
+            } else if let Some(k) = key_path.strip_prefix("policies.host.") {
+                set_map(&mut doc.policies_host, k, value)?;
+            } else if let Some(k) = key_path.strip_prefix("policies.power.") {
+                set_map(&mut doc.policies_power, k, value)?;
+            } else if let Some(k) = key_path.strip_prefix("legacy_env.") {
+                set_map(&mut doc.legacy_env, k, value)?;
+            } else if let Some(rest) = key_path.strip_prefix("driver_overrides.") {
+                let Some((backend, k)) = rest.split_once('.') else {
+                    return Err(Error::Value(format!(
+                        "driver_overrides key must have form driver_overrides.<backend>.<key>, got {key_path:?}"
+                    )));
+                };
+                if backend.trim().is_empty() || k.trim().is_empty() {
+                    return Err(Error::Value(format!("invalid key {key_path:?}")));
+                }
+                let map = doc.driver_overrides.entry(backend.trim().to_string()).or_default();
+                set_map(map, k, value)?;
+            } else {
+                return Err(Error::Value(format!(
+                    "unknown profile key {key_path:?} (expected engine.*, memory.*, policies.<gpu|nvn|host|power>.*, driver_overrides.<backend>.*, legacy_env.*, or engine_baseline)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Appends one typed `[[op]]` block to `profile/patches.toml`, validates it, and checks optional `dump_dir`.
+#[allow(clippy::too_many_arguments)]
+pub fn append_patch_op(
+    project_dir: &Path,
+    op_name: &str,
+    offset_raw: &str,
+    bytes_raw: &str,
+    module_name: &str,
+    expect_raw: Option<&str>,
+    op_id: Option<&str>,
+    dump_dir: Option<&Path>,
+) -> Result<PatchesCheckReport> {
+    const VALID_OPS: [&str; 11] = [
+        "nop",
+        "ret_const",
+        "mov_imm",
+        "fmov_const",
+        "branch_skip",
+        "fps_interval",
+        "fps_step",
+        "aspect_float",
+        "drs_bound",
+        "obs_anchor",
+        "engine_rule",
+    ];
+    if !VALID_OPS.contains(&op_name) {
+        return Err(Error::Value(format!(
+            "unknown patch-ops/1 operation {op_name:?} (expected one of: {})",
+            VALID_OPS.join(", ")
+        )));
+    }
+    let trimmed_off = offset_raw.trim();
+    let off_hex = trimmed_off.strip_prefix("0x").or_else(|| trimmed_off.strip_prefix("0X")).unwrap_or(trimmed_off);
+    let offset =
+        u64::from_str_radix(off_hex, 16).map_err(|_| Error::Value(format!("invalid hex offset {offset_raw:?}")))?;
+    let parse_hex_bytes = |raw: &str, field: &str| -> Result<Vec<u8>> {
+        let cleaned: String = raw.chars().filter(|c| !c.is_ascii_whitespace() && *c != '_').collect();
+        if cleaned.is_empty() || cleaned.len() % 2 != 0 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Value(format!("invalid hex byte string {raw:?} for {field}")));
+        }
+        (0..cleaned.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&cleaned[i..i + 2], 16).map_err(|_| Error::Value("invalid hex".into())))
+            .collect()
+    };
+    let patch_bytes = parse_hex_bytes(bytes_raw, "bytes")?;
+    let expect_bytes = match expect_raw {
+        Some(raw) => parse_hex_bytes(raw, "expect")?,
+        None => vec![0u8; if patch_bytes.len() % 4 == 0 { patch_bytes.len() } else { 4 }],
+    };
+    let fmt_hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
+
+    let _project = load_project(project_dir)?;
+    let profile_dir = project_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).map_err(|e| io_error(&profile_dir, &e))?;
+    let patches_path = profile_dir.join("patches.toml");
+    let mut doc = if patches_path.is_file() {
+        mncf::decode(&read(&patches_path)?)?
+    } else {
+        "format = \"patch-ops/1\"\n".to_string()
+    };
+    while doc.ends_with("\n\n") {
+        doc.pop();
+    }
+    if !doc.ends_with('\n') {
+        doc.push('\n');
+    }
+    doc.push('\n');
+
+    let mut block = String::from("[[op]]\n");
+    if let Some(id) = op_id.map(str::trim).filter(|s| !s.is_empty()) {
+        block.push_str(&format!("id = {}\n", toml_string(id)));
+    }
+    block.push_str(&format!("op = {}\n", toml_string(op_name)));
+    block.push_str(&format!("module = {}\n", toml_string(module_name.trim())));
+    block.push_str(&format!("site = 0x{offset:X}\n"));
+    block.push_str(&format!("expect = {}\n", toml_string(&fmt_hex(&expect_bytes))));
+    block.push_str(&format!("bytes = {}\n", toml_string(&fmt_hex(&patch_bytes))));
+    match op_name {
+        "nop" => block.push_str(&format!("count = {}\n", (expect_bytes.len() / 4).clamp(1, 8))),
+        "ret_const" => block.push_str("value = 1\n"),
+        "mov_imm" => {
+            block.push_str("reg = \"w0\"\n");
+            block.push_str("value = 1\n");
+        }
+        "fmov_const" => {
+            block.push_str("reg = \"s0\"\n");
+            block.push_str("value = 1.0\n");
+        }
+        "branch_skip" => block.push_str("delta_insns = 1\n"),
+        "fps_interval" => block.push_str("mode = \"from_target_fps\"\n"),
+        "fps_step" => {
+            block.push_str("step_kind = \"dt_clamp\"\n");
+            block.push_str("target_fps = 60\n");
+        }
+        "aspect_float" => block.push_str("formula = \"ratio\"\n"),
+        "drs_bound" => {
+            block.push_str("min_scale = 0.5\n");
+            block.push_str("max_scale = 1.0\n");
+        }
+        "obs_anchor" => block.push_str("name = \"game.frame.present\"\n"),
+        "engine_rule" => {
+            block.push_str("rule_name = \"default\"\n");
+            block.push_str("expected_count = 1\n");
+        }
+        _ => {}
+    }
+    doc.push_str(&block);
+    save_patches_toml(project_dir, &doc, dump_dir)
+}
+
 /// Compiles `profile/runtime.toml` (`pnk-runtime/1`) into a CRC-verified `profile.bin` blob and optionally
 /// writes it atomically to `output_path`.
 pub fn compile_runtime_profile(project_dir: &Path, output_path: Option<&Path>) -> Result<CompileProfileReport> {

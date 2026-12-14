@@ -5,7 +5,9 @@ use std::process::ExitCode;
 
 use mistel_core::agent::{call_tool, AgentContext, ToolError};
 use mistel_core::dump::DumpReport;
-use mistel_core::lab::{LabDiscoveryReport, LabPullReport, LabPushReport, SmokeReport, TargetKind};
+use mistel_core::lab::{
+    LabDiscoveryReport, LabLogsReport, LabPullReport, LabPushReport, SmokeReport, TargetKind,
+};
 use mistel_runtime::device::adb::{Link, Program, Reach};
 use mistel_runtime::device::{self, Seen};
 use mistel_runtime::studio::resolve_studio_adb_status;
@@ -79,7 +81,39 @@ const LAB_SMOKE_FLAGS: &[FlagSpec] = &[
         "dir",
         "Directory for logs and screenshots",
     ),
+    FlagSpec::flag(
+        "diagnose",
+        "Run recomp.diagnose on saved smoke logs (requires --out)",
+    ),
     FlagSpec::flag("dry-run", "Preview smoke plan without launching target"),
+];
+
+const LAB_PULL_LOGS_FLAGS: &[FlagSpec] = &[
+    FlagSpec::option("target", Some('t'), "id", "Target lab ID (required)"),
+    FlagSpec::option(
+        "out",
+        Some('o'),
+        "dir",
+        "Local destination directory (required)",
+    ),
+    FlagSpec::option(
+        "title",
+        None,
+        "title_id",
+        "Optional 16-hex Switch Title ID filter",
+    ),
+    FlagSpec::option_default(
+        "lines",
+        None,
+        "n",
+        "2000",
+        "Maximum logcat tail lines to pull",
+    ),
+    FlagSpec::flag(
+        "diagnose",
+        "Automatically run recomp diagnose on pulled logs",
+    ),
+    FlagSpec::flag("dry-run", "Preview planned commands without pulling files"),
 ];
 
 const ADB_OVERRIDE_FLAGS: &[FlagSpec] = &[FlagSpec::option(
@@ -145,6 +179,19 @@ pub fn specs() -> Vec<CommandSpec> {
             flags: LAB_PULL_FLAGS,
             examples: &[
                 "mistel-cli lab pull-seeds --target desktop-local:pc-test --title 0100000000ABC000 --out ./seeds",
+            ],
+        },
+        CommandSpec {
+            path: &["lab", "pull-logs"],
+            aliases: &[],
+            group: Group::Lab,
+            summary: "Pull logcat and Peanuts runtime logs from a test-lab target.",
+            description: "Pulls ADB logcat and sandbox/app logs from an allowlisted test target and optionally runs recomp.diagnose.",
+            locality: Locality::DeviceLab,
+            args: &[],
+            flags: LAB_PULL_LOGS_FLAGS,
+            examples: &[
+                "mistel-cli lab pull-logs --target desktop-local:pc-test --out ./logs --diagnose",
             ],
         },
         CommandSpec {
@@ -218,6 +265,7 @@ pub fn dispatch(
         ["lab", "targets"] => Some(cmd_lab_targets(args, ctx, out)),
         ["lab", "push"] => Some(cmd_lab_push(args, ctx, out)),
         ["lab", "pull-seeds"] => Some(cmd_lab_pull_seeds(args, ctx, out)),
+        ["lab", "pull-logs"] => Some(cmd_lab_pull_logs(args, ctx, out)),
         ["lab", "smoke"] => Some(cmd_lab_smoke(args, ctx, out)),
         ["devices", "adb-status"] => Some(cmd_devices_adb_status(args, out)),
         ["devices", "list"] => Some(cmd_devices_list(args, out)),
@@ -813,12 +861,12 @@ fn cmd_lab_pull_seeds(args: &[&str], ctx: &AgentContext, out: &OutputContext) ->
     }
 }
 
-fn cmd_lab_smoke(args: &[&str], ctx: &AgentContext, out: &OutputContext) -> ExitCode {
+fn cmd_lab_pull_logs(args: &[&str], ctx: &AgentContext, out: &OutputContext) -> ExitCode {
     let mut target: Option<&str> = None;
-    let mut title_id: Option<&str> = None;
-    let mut aspects: Vec<String> = Vec::new();
-    let mut seconds: Option<u32> = None;
     let mut out_dir: Option<&str> = None;
+    let mut title_id: Option<&str> = None;
+    let mut lines: Option<u32> = None;
+    let mut diagnose = false;
     let mut dry_run = false;
     let mut local_json = false;
     let mut i = 0;
@@ -830,6 +878,203 @@ fn cmd_lab_smoke(args: &[&str], ctx: &AgentContext, out: &OutputContext) -> Exit
             i += 1;
         } else if arg == "--dry-run" {
             dry_run = true;
+            i += 1;
+        } else if arg == "--diagnose" {
+            diagnose = true;
+            i += 1;
+        } else if arg == "--target" || arg == "-t" {
+            let Some(&val) = args.get(i + 1) else {
+                print_error(
+                    "lab pull-logs",
+                    &format!("{arg} requires <id>"),
+                    None,
+                    &effective_out(out, local_json),
+                );
+                return exit_code(EXIT_USAGE);
+            };
+            target = Some(val);
+            i += 2;
+        } else if arg == "--out" || arg == "-o" {
+            let Some(&val) = args.get(i + 1) else {
+                print_error(
+                    "lab pull-logs",
+                    &format!("{arg} requires <dir>"),
+                    None,
+                    &effective_out(out, local_json),
+                );
+                return exit_code(EXIT_USAGE);
+            };
+            out_dir = Some(val);
+            i += 2;
+        } else if arg == "--title" {
+            let Some(&val) = args.get(i + 1) else {
+                print_error(
+                    "lab pull-logs",
+                    "--title requires <title_id>",
+                    None,
+                    &effective_out(out, local_json),
+                );
+                return exit_code(EXIT_USAGE);
+            };
+            title_id = Some(val);
+            i += 2;
+        } else if arg == "--lines" {
+            let Some(&val) = args.get(i + 1) else {
+                print_error(
+                    "lab pull-logs",
+                    "--lines requires <n>",
+                    None,
+                    &effective_out(out, local_json),
+                );
+                return exit_code(EXIT_USAGE);
+            };
+            match val.parse::<u32>() {
+                Ok(n) if n > 0 => lines = Some(n),
+                _ => {
+                    print_error(
+                        "lab pull-logs",
+                        "--lines must be a positive integer",
+                        None,
+                        &effective_out(out, local_json),
+                    );
+                    return exit_code(EXIT_USAGE);
+                }
+            }
+            i += 2;
+        } else {
+            print_error(
+                "lab pull-logs",
+                &format!("unexpected argument {arg:?}"),
+                None,
+                &effective_out(out, local_json),
+            );
+            return exit_code(EXIT_USAGE);
+        }
+    }
+
+    let eff = effective_out(out, local_json);
+    let Some(target) = target else {
+        print_error("lab pull-logs", "missing --target <id>", None, &eff);
+        return exit_code(EXIT_USAGE);
+    };
+    let Some(out_dir) = out_dir else {
+        print_error("lab pull-logs", "missing --out <dir>", None, &eff);
+        return exit_code(EXIT_USAGE);
+    };
+
+    let mut params = serde_json::Map::new();
+    params.insert("target_id".to_string(), json!(target));
+    params.insert("out_dir".to_string(), json!(out_dir));
+    if let Some(tid) = title_id {
+        params.insert("title_id".to_string(), json!(tid));
+    }
+    if let Some(l) = lines {
+        params.insert("lines".to_string(), json!(l));
+    }
+    params.insert("dry_run".to_string(), json!(dry_run));
+    params.insert("diagnose".to_string(), json!(diagnose));
+
+    match call_tool(ctx, "lab.pull_logs", Value::Object(params)) {
+        Ok(val) => {
+            if eff.is_machine() {
+                print_json_value(&val, &eff);
+            } else if let Ok(rep) = serde_json::from_value::<LabLogsReport>(val.clone()) {
+                let (badge, tone) = if rep.dry_run {
+                    ("DRY RUN", Tone::Info)
+                } else if rep.ok {
+                    ("OK", Tone::Ok)
+                } else {
+                    ("EMPTY", Tone::Warn)
+                };
+                let rows: Vec<Vec<Cell>> = rep
+                    .files
+                    .iter()
+                    .map(|f| {
+                        vec![
+                            Cell::accent(&f.name),
+                            Cell::info(&f.status),
+                            Cell::plain(f.bytes.to_string()),
+                            Cell::plain(&f.local_path),
+                        ]
+                    })
+                    .collect();
+                let mut blocks = vec![
+                    Block::header_with_badge(
+                        "Lab Pull Logs",
+                        Some(rep.target_id.clone()),
+                        badge,
+                        tone,
+                    ),
+                    Block::Fields(vec![
+                        ("Target".to_string(), Cell::accent(&rep.target_id)),
+                        ("Out Dir".to_string(), Cell::plain(&rep.out_dir)),
+                        ("Logcat".to_string(), opt_cell(rep.logcat_path.as_deref())),
+                        (
+                            "Game Log".to_string(),
+                            opt_cell(rep.game_log_path.as_deref()),
+                        ),
+                    ]),
+                    Block::Table {
+                        columns: vec![
+                            Column::new("File").min_width(10).priority(0),
+                            Column::new("Status").min_width(8).priority(0),
+                            Column::new("Bytes").right().min_width(5).priority(1),
+                            Column::new("Local Path").min_width(14).priority(2),
+                        ],
+                        rows,
+                        empty_message: Some("No log files found.".to_string()),
+                    },
+                ];
+                if let Some(verdict) = val
+                    .get("diagnosis")
+                    .and_then(|d| d.get("verdictLabel"))
+                    .and_then(Value::as_str)
+                {
+                    blocks.push(Block::Section {
+                        title: "Diagnosis".to_string(),
+                    });
+                    blocks.push(Block::Fields(vec![(
+                        "Verdict".to_string(),
+                        Cell::warn(verdict),
+                    )]));
+                }
+                print_blocks(&blocks, &eff);
+            }
+            exit_code(EXIT_OK)
+        }
+        Err(e) => {
+            let code = if is_policy_refusal(&e) {
+                EXIT_POLICY
+            } else {
+                EXIT_FAIL
+            };
+            print_error("lab pull-logs", &e.to_string(), None, &eff);
+            exit_code(code)
+        }
+    }
+}
+
+fn cmd_lab_smoke(args: &[&str], ctx: &AgentContext, out: &OutputContext) -> ExitCode {
+    let mut target: Option<&str> = None;
+    let mut title_id: Option<&str> = None;
+    let mut aspects: Vec<String> = Vec::new();
+    let mut seconds: Option<u32> = None;
+    let mut out_dir: Option<&str> = None;
+    let mut diagnose = false;
+    let mut dry_run = false;
+    let mut local_json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--json" {
+            local_json = true;
+            i += 1;
+        } else if arg == "--dry-run" {
+            dry_run = true;
+            i += 1;
+        } else if arg == "--diagnose" {
+            diagnose = true;
             i += 1;
         } else if arg == "--target" || arg == "-t" {
             if i + 1 >= args.len() {
@@ -943,7 +1188,23 @@ fn cmd_lab_smoke(args: &[&str], ctx: &AgentContext, out: &OutputContext) -> Exit
     params.insert("dry_run".to_string(), json!(dry_run));
 
     match call_tool(ctx, "lab.run_smoke", Value::Object(params)) {
-        Ok(val) => {
+        Ok(mut val) => {
+            let mut diag_val: Option<Value> = None;
+            if diagnose && !dry_run {
+                if let Some(first_log) = val.get("runs").and_then(Value::as_array).and_then(|arr| {
+                    arr.iter()
+                        .find_map(|r| r.get("logPath").and_then(Value::as_str))
+                }) {
+                    if let Ok(d) =
+                        call_tool(ctx, "recomp.diagnose", json!({ "log_path": first_log }))
+                    {
+                        diag_val = Some(d.clone());
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("diagnosis".to_string(), d);
+                        }
+                    }
+                }
+            }
             if eff.is_machine() {
                 print_json_value(&val, &eff);
             } else if let Ok(rep) = serde_json::from_value::<SmokeReport>(val) {
@@ -1028,6 +1289,17 @@ fn cmd_lab_smoke(args: &[&str], ctx: &AgentContext, out: &OutputContext) -> Exit
                         empty_message: Some("No smoke aspect runs recorded.".to_string()),
                     },
                 ];
+                if let Some(ref d) = diag_val {
+                    if let Some(verdict) = d.get("verdictLabel").and_then(Value::as_str) {
+                        blocks.push(Block::Section {
+                            title: "Diagnosis".to_string(),
+                        });
+                        blocks.push(Block::Fields(vec![(
+                            "Verdict".to_string(),
+                            Cell::warn(verdict),
+                        )]));
+                    }
+                }
                 if !rep.warnings.is_empty() {
                     blocks.push(Block::List {
                         title: Some("Warnings".to_string()),
@@ -1525,8 +1797,9 @@ mod tests {
     #[test]
     fn specs_cover_all_dump_lab_and_device_commands() {
         let all = specs();
-        assert_eq!(all.len(), 9);
+        assert_eq!(all.len(), 10);
         assert!(all.iter().all(|s| s.group == Group::Lab));
+        assert!(all.iter().any(|s| s.path == ["lab", "pull-logs"]));
         assert!(all.iter().any(|s| s.path == ["dump", "inspect"]));
         assert!(all.iter().any(|s| s.path == ["devices", "adb-status"]));
         assert!(all.iter().any(|s| s.path == ["devices", "list"]));

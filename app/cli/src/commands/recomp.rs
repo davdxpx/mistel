@@ -298,6 +298,19 @@ const NEXT_FLAGS: &[FlagSpec] = &[
 const ALIAS_ENGINES_LIST: &[&str] = &["engines", "list"];
 const ALIAS_ENGINES_CONNECT: &[&str] = &["engines", "connect"];
 
+const TOOLCHAIN_INSTALL_FLAGS: &[FlagSpec] = &[
+    FlagSpec::option(
+        "engine",
+        None,
+        "id",
+        "Target recompilation engine id (defaults to active or peanuts)",
+    ),
+    FlagSpec::flag(
+        "dry-run",
+        "Inspect toolchain state and planned install stages without downloading",
+    ),
+];
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec {
@@ -437,6 +450,17 @@ pub fn specs() -> Vec<CommandSpec> {
             flags: &[],
             examples: &["mistel-cli toolchain status", "mistel-cli toolchain status --json"],
         },
+        CommandSpec {
+            path: &["toolchain", "install"],
+            aliases: &[],
+            group: Group::Recomp,
+            summary: "Install or repair the managed zero-install toolchain and engine checkout.",
+            description: "Downloads micromamba, creates the isolated conda-forge env, builds static zlib + nximport_cli, and connects the active engine.",
+            locality: Locality::Network,
+            args: &[],
+            flags: TOOLCHAIN_INSTALL_FLAGS,
+            examples: &["mistel-cli toolchain install --dry-run", "mistel-cli toolchain install"],
+        },
     ]
 }
 
@@ -461,6 +485,7 @@ pub fn dispatch(
         ["recomp", "diagnose"] => Some(cmd_diagnose(args, ctx, out)),
         ["recomp", "next"] => Some(cmd_next(args, ctx, out)),
         ["toolchain", "status"] => Some(cmd_toolchain_status(args, out)),
+        ["toolchain", "install"] => Some(cmd_toolchain_install(args, out)),
         _ => None,
     }
 }
@@ -2197,6 +2222,179 @@ fn cmd_toolchain_status(args: &[&str], out: &OutputContext) -> ExitCode {
     exit_code(EXIT_OK)
 }
 
+fn cmd_toolchain_install(args: &[&str], out: &OutputContext) -> ExitCode {
+    let mut engine_id: Option<String> = None;
+    let mut dry_run = false;
+    let mut local_json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--json" {
+            local_json = true;
+            i += 1;
+        } else if arg == "--dry-run" {
+            dry_run = true;
+            i += 1;
+        } else if arg == "--engine" {
+            let Some(&val) = args.get(i + 1) else {
+                print_error(
+                    "toolchain install",
+                    "--engine requires <id>",
+                    None,
+                    &effective_out(out, local_json),
+                );
+                return exit_code(EXIT_USAGE);
+            };
+            engine_id = Some(val.trim().to_string());
+            i += 2;
+        } else {
+            print_error(
+                "toolchain install",
+                &format!("unexpected argument {arg:?}"),
+                None,
+                &effective_out(out, local_json),
+            );
+            return exit_code(EXIT_USAGE);
+        }
+    }
+
+    let eff = effective_out(out, local_json);
+    let paths = resolve_app_paths();
+
+    if dry_run {
+        let status = mistel_runtime::toolchain::inspect_status(&paths.config_dir, &paths.data_dir);
+        let steps = vec![
+            "1. Download micromamba into managed toolchain folder (if absent)",
+            "2. Create isolated conda-forge env (python, spirv-tools, dotnet-runtime, git, cmake, ninja, gcc)",
+            "3. Install Python packer dependencies (capstone, lz4, zbic)",
+            "4. Connect active engine checkout and build nximport_cli",
+        ];
+        if eff.is_machine() {
+            print_json_value(
+                &json!({
+                    "ok": true,
+                    "dryRun": true,
+                    "engineId": engine_id.as_deref().unwrap_or("peanuts"),
+                    "status": status,
+                    "plannedSteps": steps,
+                }),
+                &eff,
+            );
+        } else {
+            let blocks = vec![
+                Block::header_with_badge(
+                    "Toolchain Install Plan",
+                    Some(status.toolchain_dir.clone()),
+                    "DRY RUN",
+                    Tone::Info,
+                ),
+                Block::Fields(vec![
+                    (
+                        "Ready Now".to_string(),
+                        if status.ready {
+                            Cell::ok("yes")
+                        } else {
+                            Cell::warn("no")
+                        },
+                    ),
+                    (
+                        "Engine".to_string(),
+                        Cell::accent(engine_id.as_deref().unwrap_or("peanuts")),
+                    ),
+                    (
+                        "Toolchain Dir".to_string(),
+                        Cell::plain(&status.toolchain_dir),
+                    ),
+                ]),
+                Block::List {
+                    title: Some("Planned Stages".to_string()),
+                    items: steps.into_iter().map(Cell::plain).collect(),
+                },
+            ];
+            print_blocks(&blocks, &eff);
+        }
+        return exit_code(EXIT_OK);
+    }
+
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let verbose = eff.verbose;
+    let quiet = eff.quiet;
+    let progress = std::sync::Arc::new(move |p: mistel_runtime::toolchain::ToolchainProgress| {
+        if !quiet {
+            eprintln!("[{}/{}] {}: {}", p.step, p.total_steps, p.stage, p.message);
+        }
+        if verbose {
+            if let Some(line) = p.log_line {
+                eprintln!("  {line}");
+            }
+        }
+    });
+
+    match mistel_runtime::toolchain::run_install_toolchain_blocking(
+        paths.config_dir.clone(),
+        paths.data_dir.clone(),
+        engine_id,
+        cancel,
+        progress,
+    ) {
+        Ok(res) => {
+            if eff.is_machine() {
+                print_json_value(
+                    &serde_json::to_value(&res).unwrap_or_else(|_| json!({})),
+                    &eff,
+                );
+            } else {
+                let (badge, tone) = if res.ok {
+                    ("READY", Tone::Ok)
+                } else {
+                    ("INCOMPLETE", Tone::Warn)
+                };
+                let blocks = vec![
+                    Block::header_with_badge(
+                        "Managed Toolchain Installed",
+                        Some(res.status.toolchain_dir.clone()),
+                        badge,
+                        tone,
+                    ),
+                    Block::Fields(vec![
+                        (
+                            "Ready".to_string(),
+                            if res.ok {
+                                Cell::ok("yes")
+                            } else {
+                                Cell::warn("no")
+                            },
+                        ),
+                        (
+                            "Python".to_string(),
+                            opt_cell(res.status.python_path.as_deref()),
+                        ),
+                        (
+                            "CMake".to_string(),
+                            opt_cell(res.status.cmake_path.as_deref()),
+                        ),
+                        (
+                            "Importer".to_string(),
+                            opt_cell(res.status.importer_path.as_deref()),
+                        ),
+                    ]),
+                ];
+                print_blocks(&blocks, &eff);
+            }
+            if res.ok {
+                exit_code(EXIT_OK)
+            } else {
+                exit_code(EXIT_FAIL)
+            }
+        }
+        Err(msg) => {
+            print_error("toolchain install", &msg, None, &eff);
+            exit_code(EXIT_FAIL)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2204,9 +2402,10 @@ mod tests {
     #[test]
     fn specs_cover_all_recomp_and_toolchain_commands() {
         let all = specs();
-        assert_eq!(all.len(), 12);
+        assert_eq!(all.len(), 13);
         assert!(all.iter().all(|s| s.group == Group::Recomp));
         assert!(all.iter().any(|s| s.path == ["toolchain", "status"]));
+        assert!(all.iter().any(|s| s.path == ["toolchain", "install"]));
         assert!(all
             .iter()
             .any(|s| s.path == ["recomp", "engines"] && s.aliases.contains(&ALIAS_ENGINES_LIST)));
