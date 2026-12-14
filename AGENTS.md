@@ -2,7 +2,7 @@
 
 Rules for automated tools that read, change or test code in this repository. They come on top of [CONTRIBUTING.md](CONTRIBUTING.md), which holds for every change; where the two seem to differ, CONTRIBUTING.md wins.
 
-- **What Mistel is.** A toolkit for modding Switch games that run natively on Android through nxnative-based compatibility layers. The parts, their folders and their status are in the [README](README.md); how they fit together is in [docs/architecture.md](docs/architecture.md). The cheat format is one part of it, not the whole project.
+- **What Mistel is.** A toolkit for modding Switch games that run natively on Android through nxnative-based compatibility layers. The parts, their folders and their status are in the [README](README.md); how they fit together is in [mistel-docs/01-architecture/overview.md](mistel-docs/01-architecture/overview.md). The cheat format is one part of it, not the whole project.
 - **Two licenses.** [`format/`](format/) is MIT, so that any emulator can read `.mncf` files; everything else is GPL-3.0. Never move code from a GPL folder into `format/`, and never make `format/` depend on anything outside it.
 - **Inputs.** Mistel works only on a dump folder a player made from their own console. Everything extracted from it (code modules, RomFS files, memory dumps, traces) stays in that dump folder's work folder, never in this repository. Nothing in Mistel asks for keys or explains how to obtain games.
 - **Test data is made up.** Tests use made-up title IDs, build IDs, addresses and bytes. No cheat for a real game goes into the repository, also not as a test.

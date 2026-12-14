@@ -15,5 +15,5 @@ Use GitHub's private vulnerability reporting on this repository (Security, Repor
 ## Signing keys
 
 - Mistel signs its own packs with keys the maintainer keeps offline. A private key never enters this repository, an issue, a log or CI.
-- The public keys and their fingerprints will be listed in `docs/keys.md` once the first key exists.
+- The public keys and their fingerprints will be listed in [`mistel-docs/06-security-and-signing/keys.md`](mistel-docs/06-security-and-signing/keys.md) (with the trust list in [`mistel-docs/06-security-and-signing/keys.toml`](mistel-docs/06-security-and-signing/keys.toml)) once the first key exists.
 - A key that was exposed goes on a revocation list with the next release, and readers stop trusting it.

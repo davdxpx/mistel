@@ -1,6 +1,6 @@
 # Mistel app core
 
-The crate `mistel-core`: what the Mistel desktop app does without its window. The app's Tauri commands call its plain functions, hand them a progress callback and a cancel flag for long runs, and pass its serde types to the window as they are. Under the GNU General Public License v3.0 ([LICENSE](../../LICENSE)); it reads and writes `.mncf` files with the MIT library in [`format/lib/rust`](../../format/lib/rust/) and verifies `.pnk` kits with the MIT library in [`targets/peanuts/pnk-rust`](../../targets/peanuts/pnk-rust/).
+The crate `mistel-core`: what Mistel does without a window or OS-specific runtime shell. `mistel-native` (via `mistel-runtime`), `mistel-cli`, and the transitional Tauri shell (`src-tauri`) call its plain functions, hand them a progress callback and a cancel flag for long runs, and share its serde types ([architecture overview](../../mistel-docs/01-architecture/overview.md)). Under the GNU General Public License v3.0 ([LICENSE](../../LICENSE)); it reads and writes `.mncf` files with the MIT library in [`format/lib/rust`](../../format/lib/rust/) and verifies `.pnk` kits with the GPL-3.0-only library in [`targets/peanuts/pnk-rust`](../../targets/peanuts/pnk-rust/).
 
 | Module | What it does |
 |---|---|

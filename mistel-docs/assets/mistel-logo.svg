@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none" role="img" aria-label="Mistel logo">
+  <g transform="translate(8 8) scale(5.0909)">
+    <path d="M11 20V11" stroke="#3f6d52" stroke-width="1.9" stroke-linecap="round" />
+    <path d="M11 11C9 6 5 4 2 4c0 4 3 7 9 7zM11 11c2-5 6-7 9-7 0 4-3 7-9 7z" fill="#3f6d52" stroke="#2f5640" stroke-width="0.45" stroke-linejoin="round" />
+    <circle cx="8.5" cy="14" r="2.2" fill="#eae5d7" stroke="#2f5640" stroke-width="0.6" />
+    <circle cx="13.5" cy="14.5" r="2.2" fill="#eae5d7" stroke="#2f5640" stroke-width="0.6" />
+    <circle cx="11" cy="17.6" r="2.0" fill="#eae5d7" stroke="#2f5640" stroke-width="0.6" />
+  </g>
+</svg>

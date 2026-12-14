@@ -1,8 +1,22 @@
 # App
 
-Mistel as a desktop app (`mistel`) for Windows and Linux, plus the standalone `mistel-cli` binary and local MCP server. One workspace for `.mncf` cheats, `.mncp` packs, `.pnk` Peanuts Native kits, `.mnmf` content mods, and local recompilation workflows. Under the GNU General Public License v3.0 ([LICENSE](../LICENSE)).
+Mistel as a desktop app for Windows and Linux, plus the standalone `mistel-cli` binary and local MCP server. One workspace for `.mncf` cheats, `.mncp` packs, `.pnk` Peanuts Native kits, `.mnmf` content mods, and local recompilation workflows. Under the GNU General Public License v3.0 ([LICENSE](../LICENSE)).
 
-Built with [Tauri 2](https://tauri.app): a Rust backend (`mistel-core` + `mistel-cli`) and the system's web view (WebView2 on Windows, WebKitGTK on Linux), with the interface in Svelte 5 and TypeScript. Kit verification and `.pnk` parsing use [`pnk`](../targets/peanuts/pnk-rust/) over `pnk-format`, `pnk-profile`, and `pnk-patchops` from [`davdxpx/pnk-crates`](https://github.com/davdxpx/pnk-crates) (all `GPL-3.0-only`), alongside the MIT-licensed `.mncf` library in [`format/lib/rust`](../format/lib/rust/).
+Docs: [Player & Studio](../mistel-docs/02-desktop-app/player-and-studio.md), [Projects Workbench](../mistel-docs/02-desktop-app/projects-workbench.md), [Architecture](../mistel-docs/01-architecture/overview.md), and [CLI & MCP](../mistel-docs/05-cli-and-mcp/cli.md).
+
+## Workspace Architecture and Transition
+
+The Cargo workspace in `app/Cargo.toml` contains five crates and is actively transitioning from the legacy Tauri 2 + Svelte 5 shell (`src-tauri/` + `ui/`) to a pure-Rust native desktop workbench built on [GPUI](https://www.gpui.rs/) (`native/` + `runtime/`):
+
+| Crate | Folder | Role | Status |
+|---|---|---|---|
+| `mistel-native` | [`native/`](native/) | Native GPUI desktop workbench (`gpui` 0.3, `gpui_platform` 0.3, `rfd` 0.18), zero WebView or Node.js runtime; **Player Mode** (`Library`, `Packs & Kits`, `Devices`) and **Studio Mode** (`Projects` 3-pane IDE with live file watcher across `File`, `Profile`, `Patches`, `Display`, `Content`, `Lab`, `Export`, plus `Library`, `Cheat Editor`, `Tools`, `Devices`) and `Settings` | Active native frontend |
+| `mistel-runtime` | [`runtime/`](runtime/) | Tauri-free OS runtime extracted from `src-tauri`: standard `AppPaths`, `settings.json` / `keys.toml` / `trusted.toml`, Android ADB device management, managed toolchain provisioning, engine registry, native updater (`reqwest` + `rustls` + `minisign-verify`), `convert`, `editor`, `library`, `port`, `release`, `studio`, and `credits` | Active runtime layer |
+| `mistel-core` | [`core/`](core/) | Shared domain engine for `.mncf`, `.pnk`/`.mnmf` targets, `patch-ops/1`, `mistel-content-patch/1`, `pnk-display/1`, `lab`, `recomp`, and the JSON tool registry ([core/README.md](core/README.md)) | Shared core |
+| `mistel-cli` | [`cli/`](cli/) | Standalone CLI and stdio JSON-RPC MCP server (`mistel-cli mcp`, [cli/README.md](cli/README.md)) | Active CLI / MCP |
+| `mistel-app` | [`src-tauri/`](src-tauri/) + [`ui/`](ui/) | Legacy Tauri 2 shell (WebView2 / WebKitGTK) and Svelte 5 + TypeScript interface; retained during the cutover to `mistel-native` and still used by the current installer packaging ([RELEASING.md](RELEASING.md)) | Transitional |
+
+Kit verification and `.pnk` parsing use [`pnk`](../targets/peanuts/pnk-rust/) over `pnk-format`, `pnk-profile`, and `pnk-patchops` from [`davdxpx/pnk-crates`](https://github.com/davdxpx/pnk-crates) (all `GPL-3.0-only`), alongside the MIT-licensed `.mncf` library in [`format/lib/rust`](../format/lib/rust/).
 
 | What | Status |
 |---|---|
@@ -52,25 +66,45 @@ To remove Mistel: Windows Settings, Apps, Mistel, Uninstall; `sudo apt remove mi
 
 | Folder | What is in it |
 |---|---|
-| `core/` | `mistel-core`: shared Rust engine behind both the desktop app and `mistel-cli` ([core/README.md](core/README.md)) |
+| `native/` | `mistel-native`: GPUI desktop workbench (`app.rs`, `shell.rs`, `state.rs`, `theme.rs`, `motion.rs`, `components.rs`, `setup.rs`, `streaming.rs`, `text_input.rs`, `assets.rs`, `icons.rs`, and `screens/` including `projects.rs`, `projects_code.rs`, `projects_media.rs`, `projects_lab.rs`, `library.rs`, `packs.rs`, `editor.rs`, `tools.rs`, `devices.rs`, `settings.rs`) |
+| `runtime/` | `mistel-runtime`: Tauri-free OS runtime (`paths.rs`, `settings.rs`, `toolchain.rs`, `engines.rs`, `updater.rs`, `studio.rs`, `library.rs`, `editor.rs`, `convert.rs`, `port.rs`, `release.rs`, `credits.rs`, and `device/`) |
+| `core/` | `mistel-core`: shared Rust engine behind `mistel-native`, `mistel-runtime`, `mistel-cli`, and `src-tauri` ([core/README.md](core/README.md)) |
 | `cli/` | `mistel-cli`: command-line tool and local stdio MCP server (`mistel-cli mcp`, [cli/README.md](cli/README.md)) |
-| `ui/src/lib/` | The state of the app: the workspace (screen, tabs), the tab kinds, the commands and their shortcuts, the fuzzy search, toasts, motion; `library/` for cheats/packs; `studio/` for Kit Studio and Recomp Workbench |
-| `ui/src/components/` | The components of the design system: button, segment, row, table head, inspector section, fit grid, tag, field, select, check box, switch, toasts, command palette, `ScreenFillCanvas` |
-| `ui/src/shell/` | The window around the screens: sidebar, title bar, tab strip, status bar |
-| `ui/src/lib/device/` | The Test screen's state: devices, the device's answers, the switches and the live log |
-| `ui/src/editor/` | The editor tab: the open file's state (`doc.svelte.ts`), the tree, form, source and check views |
-| `ui/src/lib/release/`, `ui/src/lib/settings/` | The Release screen's state (`store.svelte.ts`) and what it works out from the library (`model.ts`); the Settings screen's state (keys, hand-over, trusted authors, engines & recomp keys, look) |
-| `ui/src/convert/` | Import and convert: the queue (`queue.svelte.ts`), the rules that plan it (`plan.ts`) and the result view |
-| `ui/src/screens/` | One view per screen; `studio/` holds the Kit Studio views (`RecompStep`, `InitStep`, `ProfileStep`, `ContentStep`, `DisplayStep`, `LabStep`, `ExportStep`, `VerifyStep`, `SetupGate`); `Gallery.svelte` shows every component in all its states (development builds only) |
-| `ui/src/styles/` | The design tokens and the fonts |
-| `src-tauri/` | The Tauri shell in Rust: the window and the commands the interface calls; `editor.rs`, `library.rs`, `convert.rs`, `release.rs`, `settings.rs`, `launch.rs`, `update.rs`, `device/` for ADB cheat testing, plus `studio.rs` and `toolchain.rs` for Kit Studio and the Recomp Workbench |
+| `ui/src/lib/` | Transitional Svelte 5 app state: workspace tabs, commands, fuzzy search, toasts, motion, `library/`, and `studio/` |
+| `ui/src/components/` | Transitional Svelte design-system components including `ScreenFillCanvas` |
+| `ui/src/shell/` | Transitional window chrome: sidebar, title bar, tab strip, status bar |
+| `ui/src/lib/device/` | Transitional Test screen state: devices, switches, and live log |
+| `ui/src/editor/` | Transitional cheat editor tab: `doc.svelte.ts`, tree, form, source, and check views |
+| `ui/src/lib/release/`, `ui/src/lib/settings/` | Transitional Release and Settings stores |
+| `ui/src/convert/` | Transitional Import and convert queue (`queue.svelte.ts`, `plan.ts`) |
+| `ui/src/screens/` | Transitional Svelte screen views; `studio/` holds the Kit Studio steps (`RecompStep`, `InitStep`, `ProfileStep`, `ContentStep`, `DisplayStep`, `LabStep`, `ExportStep`, `VerifyStep`, `SetupGate`) |
+| `ui/src/styles/` | Design tokens and fonts |
+| `src-tauri/` | Transitional Tauri 2 shell in Rust (`editor.rs`, `library.rs`, `convert.rs`, `release.rs`, `settings.rs`, `launch.rs`, `update.rs`, `device/`, `studio.rs`, `toolchain.rs`) |
 | `src-tauri/linux/` | The file types for Linux desktops, installed with the `.deb` and `.rpm` packages |
 | `src-tauri/windows/` | Hooks of the Windows setup.exe: the uninstaller also removes the `.mncf` and `.mncp` keys |
 | `scripts/` | The app's version (`version.py`), the update manifest of a release (`update_manifest.py`), the tag a release's notes start from (`notes-start.sh`), with their tests, and the install checks the release workflow runs on what it built (`install-check.ps1`, `install-check.sh`, which read the open tabs with `in_local_storage.py`) |
 
-The work itself (port, release, keys, check, the library index, Kit Studio, `.pnk`/`.mnmf` targets, recomp workflows, and the agent tool registry) lives in `mistel-core` under `core/`, beside `src-tauri/` and `cli/` in the same Cargo workspace ([core/README.md](core/README.md)).
+The shared domain engine (port, release, keys, check, the library index, Kit Studio, `.pnk`/`.mnmf` targets, recomp workflows, and the agent tool registry) lives in `mistel-core` under `core/`, while OS integration (paths, settings, ADB, toolchains, updater) lives in `mistel-runtime` under `runtime/`, serving `native/`, `cli/`, and the transitional `src-tauri/` shell in the same Cargo workspace ([core/README.md](core/README.md)).
 
 ## Build and run
+
+### Native GPUI workbench (`mistel-native`) and CLI (`mistel-cli`)
+
+Workspace crates use Rust 1.92+ (`mistel-native` sets `rust-version = "1.100"` in `native/Cargo.toml`). From `app/`:
+
+```bash
+cargo run -p mistel-native
+cargo build --release --locked -p mistel-native
+```
+
+To build or run `mistel-cli`:
+
+```bash
+cargo build --release --locked -p mistel-cli   # writes target/release/mistel-cli(.exe)
+cargo run --locked -p mistel-cli -- --help
+```
+
+### Transitional Tauri 2 + Svelte 5 desktop shell (`mistel-app`)
 
 You need Node.js 20.19 or later and Rust 1.92 or later. On Linux, also the libraries Tauri needs, on Ubuntu 24.04:
 
@@ -83,19 +117,12 @@ Then, in `app/`:
 ```bash
 npm ci
 npm run icons        # the app icons, made from src-tauri/icons/icon.svg
-npm run tauri dev    # the app, reloading on every change
+npm run tauri dev    # the Tauri app, reloading on every change
 ```
 
-`npm run dev` alone serves the interface in a browser on port 1420, without the Rust side; the window buttons and the core version are left out there.
+`npm run dev` alone serves the Svelte interface in a browser on port 1420, without the Rust side; the window buttons and the core version are left out there.
 
-To build or run `mistel-cli`:
-
-```bash
-cargo build --release --locked -p mistel-cli   # writes target/release/mistel-cli(.exe)
-cargo run --locked -p mistel-cli -- --help
-```
-
-A release build of the desktop app without installers:
+A release build of the Tauri desktop app without installers:
 
 ```bash
 npx tauri build --no-bundle
@@ -114,15 +141,15 @@ They are in `target/release/bundle/`, one folder per kind. The first run downloa
 
 ## Checks
 
-Every change runs these across the `app/` workspace (`mistel-app`, `mistel-core`, and `mistel-cli`), as the `app` job of the CI does on Windows and Linux:
+Every change runs these across the `app/` workspace (`mistel-native`, `mistel-runtime`, `mistel-core`, `mistel-cli`, and `mistel-app`), as the `app` job of the CI does on Windows and Linux:
 
 ```bash
-npm run check        # svelte-check, warnings count as errors
-npm test             # workspace (tabs), commands, fuzzy search, editor, library, studio, import queue, release, settings, look
-npm run build
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+npm run check        # svelte-check, warnings count as errors (transitional UI)
+npm test             # workspace (tabs), commands, fuzzy search, editor, library, studio, import queue, release, settings, look
+npm run build
 python scripts/version.py check                # one version in Cargo.toml, package.json and the lock files
 python -m unittest discover -s scripts         # the release scripts
 ```

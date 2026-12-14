@@ -579,7 +579,7 @@ id = "39f713d0a644253f"
 - Each `[[revoked]]` has the `id` of a key that is no longer trusted. It is 16 lower-case hexadecimal digits.
 - A trust list that breaks these rules is refused as a whole, with the codes of Appendix D (`format`, `schema:key`, `schema:revoked`).
 
-Mistel publishes its public keys and its revocation list as such a file, `docs/keys.toml`, and explains them in `docs/keys.md`. A signature says who made a file and that it is unchanged. It does not say that the cheats are harmless; the checks of section 11 do that.
+Mistel publishes its public keys and its revocation list as such a file, [`mistel-docs/06-security-and-signing/keys.toml`](../../mistel-docs/06-security-and-signing/keys.toml), and explains them in [`mistel-docs/06-security-and-signing/keys.md`](../../mistel-docs/06-security-and-signing/keys.md). A signature says who made a file and that it is unchanged. It does not say that the cheats are harmless; the checks of section 11 do that.
 
 ## 13. Packs
 

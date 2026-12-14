@@ -2,7 +2,7 @@
 
 Issues and pull requests are welcome. This page says how a change gets into Mistel and what a pull request has to bring. It holds for everyone who sends a change, and for any tool someone uses to write one.
 
-What the parts are and how they fit: [README.md](README.md) and [docs/architecture.md](docs/architecture.md). Rules for automated tools working in this repository: [AGENTS.md](AGENTS.md).
+What the parts are and how they fit: [README.md](README.md) and [mistel-docs/01-architecture/overview.md](mistel-docs/01-architecture/overview.md). Rules for automated tools working in this repository: [AGENTS.md](AGENTS.md).
 
 ## Never game files or keys
 
