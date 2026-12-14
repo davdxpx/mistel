@@ -1,6 +1,6 @@
-//! Main Mistel shell: 216px mistletoe sidebar with live Player/Studio mode switch, Projects/Library
-//! hubs, 7-section Settings (Appearance, Engines, Updates, About/Credits), Ctrl+K Command Palette,
-//! and Status Bar.
+//! Main Mistel shell: 216px mistletoe sidebar with custom icons and live Player/Studio switch,
+//! Projects/Library hubs, 7-section Settings (Appearance, Engines, Updates, About/Credits),
+//! Ctrl+K Command Palette, and Status Bar.
 
 use std::time::Duration;
 
@@ -14,16 +14,41 @@ use mistel_runtime::credits::{
 };
 use mistel_runtime::engines::EngineSupport;
 use mistel_runtime::settings::{
-    AppMode, DarkLeafStyle, Density, MotionMode, ThemeMode, UpdateChannel, UpdateSchedule,
+    AppMode, Density, MotionMode, ThemeMode, UpdateChannel, UpdateSchedule,
 };
 
 use crate::app::MistelApp;
 use crate::components::{
-    btn, fit_strip, kv_row, row_line, rule_box, section_head, segment, state_badge, BtnVariant, Fit,
+    btn_icon, fit_strip, icon_segment, kv_row, row_line_icon, rule_box, section_head_icon, segment,
+    state_badge, BtnVariant, Fit,
 };
+use crate::icons::{icon, Icon};
 use crate::setup::SegmentExt;
 use crate::state::{filter_palette_actions, ScreenId, SettingsSection};
 use crate::theme::{anim_duration_ms, DensityMetrics, Palette};
+
+fn screen_icon(screen: ScreenId) -> Icon {
+    match screen {
+        ScreenId::Projects => Icon::Projects,
+        ScreenId::Library => Icon::Library,
+        ScreenId::Packs => Icon::Packs,
+        ScreenId::Devices => Icon::Devices,
+        ScreenId::Tools => Icon::Tools,
+        ScreenId::Settings => Icon::Settings,
+    }
+}
+
+fn settings_icon(sec: SettingsSection) -> Icon {
+    match sec {
+        SettingsSection::Workspace => Icon::Folder,
+        SettingsSection::Engines => Icon::Engine,
+        SettingsSection::Devices => Icon::Devices,
+        SettingsSection::Signing => Icon::Key,
+        SettingsSection::Appearance => Icon::ThemeDark,
+        SettingsSection::Updates => Icon::Update,
+        SettingsSection::About => Icon::Info,
+    }
+}
 
 impl MistelApp {
     pub fn render_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -47,16 +72,22 @@ impl MistelApp {
             content.into_any_element()
         };
 
-        div().size_full().flex().min_h_0().child(sidebar).child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .bg(p.paper)
-                .child(animated_content),
-        )
+        div()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .child(sidebar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .bg(p.paper)
+                    .child(animated_content),
+            )
     }
 
     fn render_sidebar(&mut self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -69,7 +100,7 @@ impl MistelApp {
             nav_list = nav_list.child(self.sidebar_item(screen, active == screen, p, cx));
         }
 
-        let mode_pill = |idx: usize, target: AppMode, label: &'static str| {
+        let mode_pill = |idx: usize, target: AppMode, ic: Icon, label: &'static str| {
             let on = mode == target;
             let bg = if on {
                 p.paper
@@ -80,7 +111,7 @@ impl MistelApp {
             div()
                 .id(("sb-mode", idx))
                 .flex_1()
-                .h(px(24.0))
+                .h(px(26.0))
                 .rounded(px(4.0))
                 .bg(bg)
                 .text_color(fg)
@@ -93,18 +124,21 @@ impl MistelApp {
                 .flex()
                 .items_center()
                 .justify_center()
+                .gap_1p5()
                 .cursor_pointer()
                 .hover(move |s| if on { s } else { s.bg(p.leaf_hover) })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.state.set_mode(target);
                     cx.notify();
                 }))
+                .child(icon(ic, 13.0, fg))
                 .child(label)
         };
 
         div()
             .w(px(216.0))
             .h_full()
+            .min_h_0()
             .flex_none()
             .bg(p.leaf)
             .border_r_1()
@@ -128,8 +162,8 @@ impl MistelApp {
                             .bg(p.leaf_hover)
                             .flex()
                             .gap_1()
-                            .child(mode_pill(0, AppMode::Player, "Player"))
-                            .child(mode_pill(1, AppMode::Studio, "Studio")),
+                            .child(mode_pill(0, AppMode::Player, Icon::ModePlayer, "Player"))
+                            .child(mode_pill(1, AppMode::Studio, Icon::ModeStudio, "Studio")),
                     )
                     .child(
                         div()
@@ -171,6 +205,7 @@ impl MistelApp {
             gpui::transparent_black()
         };
         let fg = if active { p.ink } else { p.leaf_ink };
+        let ic_col = if active { p.ink } else { p.leaf_accent };
         let marker = if active {
             p.leaf_accent
         } else {
@@ -179,7 +214,7 @@ impl MistelApp {
 
         let mut row = div()
             .id(("sb-nav", screen as usize))
-            .h(px(32.0))
+            .h(px(34.0))
             .px_2()
             .flex()
             .items_center()
@@ -199,6 +234,7 @@ impl MistelApp {
                 cx.notify();
             }))
             .child(div().w(px(3.0)).h(px(14.0)).rounded(px(2.0)).bg(marker))
+            .child(icon(screen_icon(screen), 16.0, ic_col))
             .child(screen.label());
 
         if active {
@@ -211,6 +247,7 @@ impl MistelApp {
 
     fn page_header(
         &self,
+        lead_icon: Icon,
         title: &'static str,
         subtitle: &str,
         right: Option<gpui::AnyElement>,
@@ -218,11 +255,14 @@ impl MistelApp {
         dm: &DensityMetrics,
     ) -> Div {
         div()
+            .w_full()
+            .min_w_0()
             .px(dm.pad_x)
             .py(dm.pad_y)
             .border_b_1()
             .border_color(p.rule)
             .flex()
+            .flex_wrap()
             .items_end()
             .justify_between()
             .gap_4()
@@ -231,13 +271,21 @@ impl MistelApp {
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .min_w_0()
                     .child(
                         div()
-                            .text_2xl()
-                            .line_height(px(28.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(p.ink)
-                            .child(title),
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(icon(lead_icon, 22.0, p.ink))
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .line_height(px(28.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(p.ink)
+                                    .child(title),
+                            ),
                     )
                     .child(
                         div()
@@ -274,9 +322,11 @@ impl MistelApp {
         let mono = self.state.fonts.mono.clone();
         let right = div()
             .flex()
+            .flex_wrap()
             .gap_2()
-            .child(btn(
+            .child(btn_icon(
                 "proj-setup-btn",
+                Some(Icon::Sparkles),
                 "Setup assistant",
                 BtnVariant::Secondary,
                 None,
@@ -289,8 +339,9 @@ impl MistelApp {
                     cx.notify();
                 }),
             ))
-            .child(btn(
+            .child(btn_icon(
                 "proj-ws-btn",
+                Some(Icon::Folder),
                 "Open workspace folder",
                 BtnVariant::Primary,
                 None,
@@ -311,27 +362,54 @@ impl MistelApp {
             .into_any_element();
 
         let phases = [
-            ("1. Intake & Survey", "Probe .nsp/.xci/.z64/.xex containers, extract metadata, and inspect SDK modules."),
-            ("2. Recomp & Profile", "Run build pipelines, configure runtime options, and edit ARM64/code patches."),
-            ("3. Extend", "Layer BYML/text content recipes, display layouts, and portable .mncf cheats."),
-            ("4. Device Lab", "Push safely to test builds with isolated saves, stream logs, and diagnose crashes."),
-            ("5. Release & Port", "Verify archives, sign with Ed25519 keychain keys, and port cleanly to new game updates."),
+            (
+                Icon::Folder,
+                "1. Intake & Survey",
+                "Probe .nsp/.xci/.z64/.xex containers, extract metadata, and inspect SDK modules.",
+            ),
+            (
+                Icon::Engine,
+                "2. Recomp & Profile",
+                "Run build pipelines, configure runtime options, and edit ARM64/code patches.",
+            ),
+            (
+                Icon::Sparkles,
+                "3. Extend",
+                "Layer BYML/text content recipes, display layouts, and portable .mncf cheats.",
+            ),
+            (
+                Icon::Devices,
+                "4. Device Lab",
+                "Push safely to test builds with isolated saves, stream logs, and diagnose crashes.",
+            ),
+            (
+                Icon::Shield,
+                "5. Release & Port",
+                "Verify archives, sign with Ed25519 keychain keys, and port cleanly to new game updates.",
+            ),
         ];
 
-        let mut phase_strip = div().flex().gap_2().flex_wrap();
-        for (title, desc) in phases {
+        let mut phase_strip = div().w_full().min_w_0().flex().gap_2().flex_wrap();
+        for (ic, title, desc) in phases {
             phase_strip = phase_strip.child(
                 rule_box(p)
                     .flex_1()
-                    .min_w(px(190.0))
+                    .min_w(px(180.0))
                     .p_3()
                     .gap_1p5()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(p.ink)
-                            .child(title),
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(icon(ic, 14.0, p.ink))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(p.ink)
+                                    .child(title),
+                            ),
                     )
                     .child(div().text_xs().text_color(p.ink2).child(desc)),
             );
@@ -352,8 +430,9 @@ impl MistelApp {
                 .items_center()
                 .gap_3()
                 .child(badge)
-                .child(btn(
+                .child(btn_icon(
                     ("hub-eng", idx),
+                    if eng.active { Some(Icon::Check) } else { None },
                     if eng.active { "Active" } else { "Select" },
                     if eng.active {
                         BtnVariant::Primary
@@ -372,7 +451,8 @@ impl MistelApp {
                 ))
                 .into_any_element();
 
-            engines_box = engines_box.child(row_line(
+            engines_box = engines_box.child(row_line_icon(
+                Some(Icon::Engine),
                 format!(
                     "{} ({} -> {})",
                     eng.name, eng.source_platform, eng.target_platform
@@ -387,9 +467,11 @@ impl MistelApp {
         div()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .flex()
             .flex_col()
             .child(self.page_header(
+                Icon::Projects,
                 "Projects",
                 "One project per game, guided from container intake to signed release and update porting.",
                 Some(right),
@@ -401,18 +483,21 @@ impl MistelApp {
                     .id("proj-scroll")
                     .flex_1()
                     .min_h_0()
+                    .min_w_0()
                     .overflow_y_scroll()
                     .p(dm.pad_x)
                     .flex()
                     .flex_col()
                     .gap_6()
-                    .child(section_head(
+                    .child(section_head_icon(
+                        Some(Icon::ModeStudio),
                         "End-to-end recompilation lifecycle",
                         Some("Milestone 0 establishes the native shell and universal engine layer; Milestones 2 and 3 wire every project phase live."),
                         p,
                     ))
                     .child(phase_strip)
-                    .child(section_head(
+                    .child(section_head_icon(
+                        Some(Icon::Engine),
                         "Registered target engines",
                         Some("Mistel keeps the workbench runtime-agnostic across console-to-Android and desktop recompilations."),
                         p,
@@ -429,8 +514,9 @@ impl MistelApp {
     ) -> Div {
         let mono = self.state.fonts.mono.clone();
         let folders = &self.state.settings.folders;
-        let right = btn(
+        let right = btn_icon(
             "lib-add-folder",
+            Some(Icon::Folder),
             "Add cheat or kit folder",
             BtnVariant::Primary,
             None,
@@ -455,7 +541,8 @@ impl MistelApp {
 
         let mut box_el = rule_box(p);
         if folders.is_empty() {
-            box_el = box_el.child(row_line(
+            box_el = box_el.child(row_line_icon(
+                Some(Icon::Folder),
                 "No library folders added yet",
                 "Add a folder containing .mncf cheats, .mncp packs, or .pnk kits to index them by game and build.",
                 state_badge(Fit::Off, "Empty", p).into_any_element(),
@@ -464,7 +551,8 @@ impl MistelApp {
             ));
         } else {
             for f in folders {
-                box_el = box_el.child(row_line(
+                box_el = box_el.child(row_line_icon(
+                    Some(Icon::Folder),
                     f.display().to_string(),
                     if f.is_dir() {
                         "Folder accessible"
@@ -488,9 +576,11 @@ impl MistelApp {
         div()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .flex()
             .flex_col()
             .child(self.page_header(
+                Icon::Library,
                 "Library",
                 "Calm player view of your games, version compatibility squares, and synced packs.",
                 Some(right),
@@ -502,6 +592,7 @@ impl MistelApp {
                     .id("lib-scroll")
                     .flex_1()
                     .min_h_0()
+                    .min_w_0()
                     .overflow_y_scroll()
                     .p(dm.pad_x)
                     .flex()
@@ -514,8 +605,10 @@ impl MistelApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
+                                    .gap_2()
                                     .child(
                                         div()
                                             .text_sm()
@@ -550,7 +643,8 @@ impl MistelApp {
         let targets = TargetRegistry::with_defaults().list_targets();
         let mut box_el = rule_box(p);
         for t in targets {
-            box_el = box_el.child(row_line(
+            box_el = box_el.child(row_line_icon(
+                Some(Icon::Packs),
                 format!("{} (.{})", t.name, t.extension),
                 t.description,
                 div()
@@ -567,16 +661,27 @@ impl MistelApp {
         div()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .flex()
             .flex_col()
             .child(self.page_header(
+                Icon::Packs,
                 "Packs & Kits",
                 "Inspect signed .pnk game kits, .mnmf content mods, and .mncp cheat packs.",
                 None,
                 p,
                 dm,
             ))
-            .child(div().p(dm.pad_x).child(box_el))
+            .child(
+                div()
+                    .id("packs-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .p(dm.pad_x)
+                    .child(box_el),
+            )
     }
 
     fn render_devices_screen(
@@ -586,8 +691,9 @@ impl MistelApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let mono = self.state.fonts.mono.clone();
-        let right = btn(
+        let right = btn_icon(
             "dev-refresh",
+            Some(Icon::Refresh),
             "Refresh ADB",
             BtnVariant::Secondary,
             None,
@@ -605,9 +711,11 @@ impl MistelApp {
         div()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .flex()
             .flex_col()
             .child(self.page_header(
+                Icon::Devices,
                 "Devices",
                 "Sync cheats and test kits over USB or wireless ADB with isolated save protection.",
                 Some(right),
@@ -615,25 +723,32 @@ impl MistelApp {
                 dm,
             ))
             .child(
-                div().p(dm.pad_x).child(
-                    rule_box(p)
-                        .child(kv_row(
-                            "ADB binary",
-                            self.state.adb_path.clone().unwrap_or_else(|| {
-                                "Not found (install in Settings or PATH)".into()
-                            }),
-                            true,
-                            p,
-                            &mono,
-                        ))
-                        .child(kv_row(
-                            "Configured output targets",
-                            self.state.settings.targets.len().to_string(),
-                            true,
-                            p,
-                            &mono,
-                        )),
-                ),
+                div()
+                    .id("dev-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .p(dm.pad_x)
+                    .child(
+                        rule_box(p)
+                            .child(kv_row(
+                                "ADB binary",
+                                self.state.adb_path.clone().unwrap_or_else(|| {
+                                    "Not found (install in Settings or PATH)".into()
+                                }),
+                                true,
+                                p,
+                                &mono,
+                            ))
+                            .child(kv_row(
+                                "Configured output targets",
+                                self.state.settings.targets.len().to_string(),
+                                true,
+                                p,
+                                &mono,
+                            )),
+                    ),
             )
     }
 
@@ -670,16 +785,27 @@ impl MistelApp {
         div()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .flex()
             .flex_col()
             .child(self.page_header(
+                Icon::Tools,
                 "Tools",
                 "Standalone utilities: format conversion, archive verification, and CLI / MCP status.",
                 None,
                 p,
                 dm,
             ))
-            .child(div().p(dm.pad_x).child(box_el))
+            .child(
+                div()
+                    .id("tools-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .p(dm.pad_x)
+                    .child(box_el),
+            )
     }
 
     fn render_settings_screen(
@@ -690,7 +816,7 @@ impl MistelApp {
     ) -> Div {
         let active_sec = self.state.settings_section;
         let mut sec_nav = div()
-            .w(px(230.0))
+            .w(px(210.0))
             .flex_none()
             .border_r_1()
             .border_color(p.rule)
@@ -704,9 +830,10 @@ impl MistelApp {
                 div()
                     .id(("set-sec", sec as usize))
                     .h(px(36.0))
-                    .px_5()
+                    .px_4()
                     .flex()
                     .items_center()
+                    .gap_2p5()
                     .bg(if on { p.sel } else { gpui::transparent_black() })
                     .text_color(p.ink)
                     .text_sm()
@@ -721,6 +848,11 @@ impl MistelApp {
                         this.state.settings_section = sec;
                         cx.notify();
                     }))
+                    .child(icon(
+                        settings_icon(sec),
+                        15.0,
+                        if on { p.ink } else { p.ink2 },
+                    ))
                     .child(sec.label()),
             );
         }
@@ -738,9 +870,11 @@ impl MistelApp {
         div()
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .flex()
             .flex_col()
             .child(self.page_header(
+                Icon::Settings,
                 "Settings",
                 "Workspace paths, universal engines, appearance, native updates, and Mistel credits.",
                 None,
@@ -751,6 +885,7 @@ impl MistelApp {
                 div()
                     .flex_1()
                     .min_h_0()
+                    .min_w_0()
                     .flex()
                     .child(sec_nav)
                     .child(
@@ -758,9 +893,19 @@ impl MistelApp {
                             .id("set-scroll")
                             .flex_1()
                             .min_h_0()
+                            .min_w_0()
                             .overflow_y_scroll()
                             .p(px(24.0))
-                            .child(div().max_w(px(780.0)).flex().flex_col().gap_5().child(body)),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(760.0))
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_5()
+                                    .child(body),
+                            ),
                     ),
             )
     }
@@ -773,17 +918,21 @@ impl MistelApp {
     ) -> Div {
         let mono = self.state.fonts.mono.clone();
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_4()
-            .child(section_head(
+            .child(section_head_icon(
+                Some(Icon::Folder),
                 "Workspace & Storage",
                 Some("Standard OS folders used by Mistel for settings, data, and cache."),
                 p,
             ))
             .child(
                 rule_box(p)
-                    .child(row_line(
+                    .child(row_line_icon(
+                        Some(Icon::Folder),
                         "Workspace root",
                         self.state
                             .settings
@@ -791,8 +940,9 @@ impl MistelApp {
                             .as_ref()
                             .map(|v| v.display().to_string())
                             .unwrap_or_else(|| "Not set".into()),
-                        btn(
+                        btn_icon(
                             "set-ws-btn",
+                            Some(Icon::Folder),
                             "Choose folder",
                             BtnVariant::Secondary,
                             None,
@@ -849,15 +999,17 @@ impl MistelApp {
         for (idx, eng) in self.state.engines.clone().into_iter().enumerate() {
             let eng_id = eng.id.clone();
             let eng_name = eng.name.clone();
-            eng_box = eng_box.child(row_line(
+            eng_box = eng_box.child(row_line_icon(
+                Some(Icon::Engine),
                 format!(
                     "{} ({} -> {})",
                     eng.name, eng.source_platform, eng.target_platform
                 ),
                 eng.local_path
                     .unwrap_or_else(|| "No local folder linked".to_string()),
-                btn(
+                btn_icon(
                     ("set-eng-link", idx),
+                    Some(Icon::Link),
                     "Link folder",
                     BtnVariant::Secondary,
                     None,
@@ -883,10 +1035,13 @@ impl MistelApp {
 
         let tc = &self.state.toolchain;
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_4()
-            .child(section_head(
+            .child(section_head_icon(
+                Some(Icon::Engine),
                 "Engines & Toolchain",
                 Some("Universal target adapters and isolated local build tools."),
                 p,
@@ -932,40 +1087,43 @@ impl MistelApp {
     ) -> Div {
         let mono = self.state.fonts.mono.clone();
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_4()
-            .child(section_head(
+            .child(section_head_icon(
+                Some(Icon::Devices),
                 "Devices & Lab",
                 Some("Device runs always target test builds with copied saves, never release apps or real user saves."),
                 p,
             ))
-            .child(
-                rule_box(p).child(row_line(
-                    "Android Debug Bridge (adb)",
-                    self.state
-                        .adb_path
-                        .clone()
-                        .unwrap_or_else(|| "Not detected".into()),
-                    btn(
-                        "set-adb-refresh",
-                        "Refresh",
-                        BtnVariant::Secondary,
-                        None,
-                        false,
-                        p,
-                        dm,
-                        &mono,
-                        cx.listener(|this, _, _, cx| {
-                            this.state.refresh_environment();
-                            cx.notify();
-                        }),
-                    )
-                    .into_any_element(),
+            .child(rule_box(p).child(row_line_icon(
+                Some(Icon::Devices),
+                "Android Debug Bridge (adb)",
+                self.state
+                    .adb_path
+                    .clone()
+                    .unwrap_or_else(|| "Not detected".into()),
+                btn_icon(
+                    "set-adb-refresh",
+                    Some(Icon::Refresh),
+                    "Refresh",
+                    BtnVariant::Secondary,
+                    None,
+                    false,
                     p,
                     dm,
-                )),
-            )
+                    &mono,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.refresh_environment();
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+                p,
+                dm,
+            )))
     }
 
     fn render_settings_signing(
@@ -977,10 +1135,13 @@ impl MistelApp {
         let mono = self.state.fonts.mono.clone();
         let ask = self.state.settings.ask_unknown_keys;
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_4()
-            .child(section_head(
+            .child(section_head_icon(
+                Some(Icon::Key),
                 "Signing & Trust",
                 Some("Private Ed25519 keys live only in the OS keychain and never leave your machine."),
                 p,
@@ -1009,7 +1170,8 @@ impl MistelApp {
                         p,
                         &mono,
                     ))
-                    .child(row_line(
+                    .child(row_line_icon(
+                        Some(Icon::Shield),
                         "Ask before deploying unsigned or unknown-key cheats",
                         "Recommended guard when pushing packs to a device.",
                         segment(
@@ -1038,22 +1200,32 @@ impl MistelApp {
     ) -> Div {
         let s = &self.state.settings;
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_4()
-            .child(section_head(
+            .child(section_head_icon(
+                Some(if p.is_dark { Icon::ThemeDark } else { Icon::ThemeLight }),
                 "Appearance & Motion",
-                Some("Switch between Light Paper and Dark Olive-Charcoal, compare sidebar leaf tones, and tune density and motion."),
+                Some("Switch between Light Paper and Dark Deep Olive, and tune spacing and motion."),
                 p,
             ))
             .child(
                 rule_box(p)
-                    .child(row_line(
+                    .child(row_line_icon(
+                        Some(match s.app_mode {
+                            AppMode::Player => Icon::ModePlayer,
+                            AppMode::Studio => Icon::ModeStudio,
+                        }),
                         "Mode",
                         "Choose Player for calm library management or Studio for full recompilation work.",
-                        segment(
+                        icon_segment(
                             "set-mode",
-                            &[(AppMode::Player, "Player"), (AppMode::Studio, "Studio")],
+                            &[
+                                (AppMode::Player, "Player", Some(Icon::ModePlayer)),
+                                (AppMode::Studio, "Studio", Some(Icon::ModeStudio)),
+                            ],
                             s.app_mode,
                             p,
                             cx.listener_val(|this, val: AppMode, _, cx| {
@@ -1065,15 +1237,16 @@ impl MistelApp {
                         p,
                         dm,
                     ))
-                    .child(row_line(
+                    .child(row_line_icon(
+                        Some(if p.is_dark { Icon::ThemeDark } else { Icon::ThemeLight }),
                         "Theme",
-                        "Mistel Paper (light), Olive-Charcoal (dark), or follow OS appearance.",
-                        segment(
+                        "Mistel Paper (light), Deep Olive (dark), or follow OS appearance.",
+                        icon_segment(
                             "set-theme",
                             &[
-                                (ThemeMode::Light, "Light"),
-                                (ThemeMode::Dark, "Dark"),
-                                (ThemeMode::System, "System"),
+                                (ThemeMode::Light, "Light", Some(Icon::ThemeLight)),
+                                (ThemeMode::Dark, "Dark", Some(Icon::ThemeDark)),
+                                (ThemeMode::System, "System", Some(Icon::ThemeSystem)),
                             ],
                             s.theme,
                             p,
@@ -1086,27 +1259,8 @@ impl MistelApp {
                         p,
                         dm,
                     ))
-                    .child(row_line(
-                        "Dark sidebar leaf",
-                        "Compare muted mistletoe leaf (#7F8C26) against deep olive (#232A16) in dark mode.",
-                        segment(
-                            "set-leaf-style",
-                            &[
-                                (DarkLeafStyle::MutedLeaf, "Muted Leaf"),
-                                (DarkLeafStyle::DeepOlive, "Deep Olive"),
-                            ],
-                            s.dark_leaf_style,
-                            p,
-                            cx.listener_val(|this, val: DarkLeafStyle, _, cx| {
-                                this.state.set_dark_leaf_style(val);
-                                cx.notify();
-                            }),
-                        )
-                        .into_any_element(),
-                        p,
-                        dm,
-                    ))
-                    .child(row_line(
+                    .child(row_line_icon(
+                        None,
                         "Density",
                         "Compact fits more rows and sections on screen at once.",
                         segment(
@@ -1126,7 +1280,8 @@ impl MistelApp {
                         p,
                         dm,
                     ))
-                    .child(row_line(
+                    .child(row_line_icon(
+                        None,
                         "Motion",
                         "Controls setup morphs, step slides, and screen transitions.",
                         segment(
@@ -1147,7 +1302,8 @@ impl MistelApp {
                         p,
                         dm,
                     ))
-                    .child(row_line(
+                    .child(row_line_icon(
+                        None,
                         "High contrast",
                         "Strengthens quiet inks and 1px rules.",
                         segment(
@@ -1182,10 +1338,13 @@ impl MistelApp {
         let checking = self.state.update_checking;
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_4()
-            .child(section_head(
+            .child(section_head_icon(
+                Some(Icon::Update),
                 "Updates",
                 Some("Mistel verifies every release installer with an offline minisign signature before installing."),
                 p,
@@ -1200,7 +1359,8 @@ impl MistelApp {
                         &mono,
                     ))
                     .child(kv_row("Status", status_text, false, p, &mono))
-                    .child(row_line(
+                    .child(row_line_icon(
+                        None,
                         "Release channel",
                         "Stable for tested releases, Beta for early builds.",
                         segment(
@@ -1220,7 +1380,8 @@ impl MistelApp {
                         p,
                         dm,
                     ))
-                    .child(row_line(
+                    .child(row_line_icon(
+                        None,
                         "Check schedule",
                         "When Mistel checks GitHub releases in the background.",
                         segment(
@@ -1241,11 +1402,13 @@ impl MistelApp {
                         p,
                         dm,
                     ))
-                    .child(row_line(
+                    .child(row_line_icon(
+                        Some(Icon::Update),
                         "Check now",
                         self.state.update_endpoint(),
-                        btn(
+                        btn_icon(
                             "set-upd-check",
+                            Some(Icon::Refresh),
                             if checking { "Checking..." } else { "Look now" },
                             BtnVariant::Primary,
                             None,
@@ -1284,7 +1447,8 @@ impl MistelApp {
 
         let mut notices_box = rule_box(p);
         for n in THIRD_PARTY_NOTICES {
-            notices_box = notices_box.child(row_line(
+            notices_box = notices_box.child(row_line_icon(
+                Some(Icon::Info),
                 format!("{} ({})", n.name, n.license),
                 n.note,
                 div().into_any_element(),
@@ -1294,10 +1458,13 @@ impl MistelApp {
         }
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_4()
-            .child(section_head(
+            .child(section_head_icon(
+                Some(Icon::Info),
                 "About & Credits",
                 Some("Authorship, dual-licensing, fonts, and open-source Rust components."),
                 p,
@@ -1327,9 +1494,11 @@ impl MistelApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
-                    .child(btn(
+                    .child(btn_icon(
                         "about-copy-info",
+                        Some(Icon::Copy),
                         "Copy system info",
                         BtnVariant::Secondary,
                         None,
@@ -1350,8 +1519,9 @@ impl MistelApp {
                             cx.notify();
                         }),
                     ))
-                    .child(btn(
+                    .child(btn_icon(
                         "about-rerun-setup",
+                        Some(Icon::Sparkles),
                         "Run setup assistant again",
                         BtnVariant::Primary,
                         None,
@@ -1359,16 +1529,15 @@ impl MistelApp {
                         p,
                         dm,
                         &mono,
-                        cx.listener(|this, _, window, cx| {
+                        cx.listener(|this, _, _, cx| {
                             this.state.reopen_setup();
-                            window.request_animation_frame();
                             cx.notify();
                         }),
                     )),
             )
-            .child(section_head("Author & Contributors", None, p))
+            .child(section_head_icon(None, "Author & Contributors", None, p))
             .child(contrib_box)
-            .child(section_head("Open-Source Notices", None, p))
+            .child(section_head_icon(None, "Open-Source Notices", None, p))
             .child(notices_box)
     }
 
@@ -1511,19 +1680,27 @@ impl MistelApp {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(if self.state.palette_query.is_empty() {
-                                        p.ink3
-                                    } else {
-                                        p.ink
-                                    })
-                                    .child(if self.state.palette_query.is_empty() {
-                                        "Type to filter commands...".to_string()
-                                    } else {
-                                        self.state.palette_query.clone()
-                                    }),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(icon(Icon::Search, 15.0, p.ink3))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(if self.state.palette_query.is_empty() {
+                                                p.ink3
+                                            } else {
+                                                p.ink
+                                            })
+                                            .child(if self.state.palette_query.is_empty() {
+                                                "Type to filter commands...".to_string()
+                                            } else {
+                                                self.state.palette_query.clone()
+                                            }),
+                                    ),
                             )
                             .child(
                                 div()

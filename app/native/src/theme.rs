@@ -1,15 +1,14 @@
-//! Dual-theme Mistel design tokens (Light "Paper" and Dark "Olive-Charcoal"), density metrics,
-//! and motion timing helpers.
+//! Dual-theme Mistel design tokens (Light "Paper" and Dark "Olive-Charcoal + Deep Olive"),
+//! density metrics, and motion timing helpers.
 
 use gpui::{px, rgb, Hsla, Pixels, WindowAppearance};
-use mistel_runtime::{DarkLeafStyle, Density, MotionMode, Settings, ThemeMode};
+use mistel_runtime::{Density, MotionMode, Settings, ThemeMode};
 
 /// Resolved Mistel color palette for the active theme.
 #[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]
 pub struct Palette {
     pub is_dark: bool,
-    pub deep_olive_leaf: bool,
     pub paper: Hsla,
     pub wash: Hsla,
     pub sel: Hsla,
@@ -23,6 +22,7 @@ pub struct Palette {
     pub leaf_ink: Hsla,
     pub leaf_muted_ink: Hsla,
     pub leaf_accent: Hsla,
+    pub berry_fill: Hsla,
     pub leaf_marker: Hsla,
     pub ink_hover: Hsla,
     pub pri_text: Hsla,
@@ -81,7 +81,7 @@ pub fn anim_duration_ms(mode: MotionMode) -> u64 {
     }
 }
 
-/// Morph transition duration in milliseconds from the 40% setup panel to the 216px sidebar.
+/// Morph transition duration in milliseconds from the setup panel to the 216px sidebar.
 pub fn morph_duration_ms(mode: MotionMode) -> u64 {
     match mode {
         MotionMode::Full => 280,
@@ -95,13 +95,15 @@ impl Palette {
         let dark = match settings.theme {
             ThemeMode::Light => false,
             ThemeMode::Dark => true,
-            ThemeMode::System => matches!(
-                system,
-                WindowAppearance::Dark | WindowAppearance::VibrantDark
-            ),
+            ThemeMode::System => {
+                matches!(
+                    system,
+                    WindowAppearance::Dark | WindowAppearance::VibrantDark
+                )
+            }
         };
         if dark {
-            Self::dark(settings.dark_leaf_style, settings.high_contrast)
+            Self::dark(settings.high_contrast)
         } else {
             Self::light(settings.high_contrast)
         }
@@ -110,7 +112,6 @@ impl Palette {
     pub fn light(high_contrast: bool) -> Self {
         Self {
             is_dark: false,
-            deep_olive_leaf: false,
             paper: rgb(0xffffff).into(),
             wash: rgb(0xf5f6f0).into(),
             sel: rgb(0xeef2d6).into(),
@@ -124,6 +125,7 @@ impl Palette {
             leaf_ink: rgb(0x171a12).into(),
             leaf_muted_ink: rgb(0x3f4a12).into(),
             leaf_accent: rgb(0x171a12).into(),
+            berry_fill: rgb(0xffffff).into(),
             leaf_marker: rgb(0xffffff).into(),
             ink_hover: rgb(0x2c3123).into(),
             pri_text: rgb(0xffffff).into(),
@@ -146,31 +148,9 @@ impl Palette {
         }
     }
 
-    pub fn dark(leaf_style: DarkLeafStyle, high_contrast: bool) -> Self {
-        let (leaf, leaf_hover, leaf_ink, leaf_muted_ink, leaf_accent, leaf_marker, deep) =
-            match leaf_style {
-                DarkLeafStyle::MutedLeaf => (
-                    rgb(0x7f8c26).into(),
-                    rgb(0x6e7a20).into(),
-                    rgb(0x141710).into(),
-                    rgb(0x23290e).into(),
-                    rgb(0x141710).into(),
-                    rgb(0x141710).into(),
-                    false,
-                ),
-                DarkLeafStyle::DeepOlive => (
-                    rgb(0x232a16).into(),
-                    rgb(0x2d361c).into(),
-                    rgb(0xedefe6).into(),
-                    rgb(0x9eab7c).into(),
-                    rgb(0xb5c43e).into(),
-                    rgb(0x141710).into(),
-                    true,
-                ),
-            };
+    pub fn dark(high_contrast: bool) -> Self {
         Self {
             is_dark: true,
-            deep_olive_leaf: deep,
             paper: rgb(0x141710).into(),
             wash: rgb(0x1b1f16).into(),
             sel: rgb(0x262d1c).into(),
@@ -179,12 +159,13 @@ impl Palette {
             ink3: rgb(if high_contrast { 0xc3cbb8 } else { 0x78806e }).into(),
             rule: rgb(if high_contrast { 0x3a4230 } else { 0x2a3022 }).into(),
             rule2: rgb(if high_contrast { 0x5c664d } else { 0x3a4230 }).into(),
-            leaf,
-            leaf_hover,
-            leaf_ink,
-            leaf_muted_ink,
-            leaf_accent,
-            leaf_marker,
+            leaf: rgb(0x232a16).into(),
+            leaf_hover: rgb(0x2d361c).into(),
+            leaf_ink: rgb(0xedefe6).into(),
+            leaf_muted_ink: rgb(0x9eab7c).into(),
+            leaf_accent: rgb(0xb5c43e).into(),
+            berry_fill: rgb(0xedefe6).into(),
+            leaf_marker: rgb(0x141710).into(),
             ink_hover: rgb(0xd8dcd0).into(),
             pri_text: rgb(0x141710).into(),
             bar_bg: rgb(0x0d100a).into(),
@@ -219,16 +200,11 @@ mod tests {
         assert_eq!(light.leaf, Hsla::from(rgb(0xc2d046)));
         assert_eq!(light.ink, Hsla::from(rgb(0x171a12)));
 
-        let dark_muted = Palette::dark(DarkLeafStyle::MutedLeaf, false);
-        assert!(dark_muted.is_dark);
-        assert!(!dark_muted.deep_olive_leaf);
-        assert_eq!(dark_muted.paper, Hsla::from(rgb(0x141710)));
-        assert_eq!(dark_muted.leaf, Hsla::from(rgb(0x7f8c26)));
-
-        let dark_deep = Palette::dark(DarkLeafStyle::DeepOlive, false);
-        assert!(dark_deep.is_dark);
-        assert!(dark_deep.deep_olive_leaf);
-        assert_eq!(dark_deep.leaf, Hsla::from(rgb(0x232a16)));
+        let dark = Palette::dark(false);
+        assert!(dark.is_dark);
+        assert_eq!(dark.paper, Hsla::from(rgb(0x141710)));
+        assert_eq!(dark.leaf, Hsla::from(rgb(0x232a16)));
+        assert_eq!(dark.leaf_accent, Hsla::from(rgb(0xb5c43e)));
     }
 
     #[test]

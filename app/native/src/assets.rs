@@ -1,15 +1,9 @@
-//! Embedded SVG brand marks and local SIL OFL font loader.
+//! Local SIL OFL font loader (Familjen Grotesk and IBM Plex Mono) with graceful system fallback.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use gpui::{App, SharedString};
-
-/// Mistletoe mark: two dark leaves and three white berries (for light/muted green backgrounds).
-pub const LOGO_LIGHT_SVG: &[u8] = include_bytes!("../assets/mistel-logo.svg");
-
-/// Mistletoe mark for deep olive dark sidebar backgrounds.
-pub const LOGO_DARK_SVG: &[u8] = include_bytes!("../assets/mistel-logo-dark.svg");
 
 /// Resolved font family names active in the UI.
 #[derive(Debug, Clone)]

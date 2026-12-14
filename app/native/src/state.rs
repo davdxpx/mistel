@@ -11,8 +11,8 @@ use mistel_runtime::device::find_adb;
 use mistel_runtime::device::install::managed_dir;
 use mistel_runtime::engines::{list_engines, EngineEntry};
 use mistel_runtime::settings::{
-    self, AppMode, DarkLeafStyle, Density, KeychainState, MotionMode, Settings, ThemeMode,
-    UpdateChannel, UpdateSchedule,
+    self, AppMode, Density, KeychainState, MotionMode, Settings, ThemeMode, UpdateChannel,
+    UpdateSchedule,
 };
 use mistel_runtime::toolchain::{inspect_status, ToolchainStatus};
 use mistel_runtime::updater::{self, UpdateCheckResult, DEFAULT_UPDATE_PUBKEY};
@@ -219,13 +219,7 @@ pub fn palette_actions() -> Vec<PaletteAction> {
         },
         PaletteAction {
             id: "theme-toggle",
-            label: "Toggle Light (Paper) / Dark (Olive-Charcoal)",
-            category: "Look",
-            shortcut: None,
-        },
-        PaletteAction {
-            id: "dark-leaf-toggle",
-            label: "Toggle Dark Sidebar Leaf (Muted Leaf / Deep Olive)",
+            label: "Toggle Light (Paper) / Dark (Deep Olive)",
             category: "Look",
             shortcut: None,
         },
@@ -391,11 +385,6 @@ impl MistelState {
 
     pub fn set_theme(&mut self, theme: ThemeMode) {
         self.settings.theme = theme;
-        self.persist_settings();
-    }
-
-    pub fn set_dark_leaf_style(&mut self, style: DarkLeafStyle) {
-        self.settings.dark_leaf_style = style;
         self.persist_settings();
     }
 
@@ -577,7 +566,7 @@ mod tests {
     fn palette_filter_matches_label_and_category() {
         assert_eq!(filter_palette_actions("").len(), palette_actions().len());
         let hits = filter_palette_actions("olive");
-        assert!(hits.iter().any(|a| a.id == "dark-leaf-toggle"));
+        assert!(hits.iter().any(|a| a.id == "theme-toggle"));
         assert!(filter_palette_actions("zzzz-missing").is_empty());
     }
 }

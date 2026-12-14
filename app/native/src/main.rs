@@ -3,6 +3,7 @@
 mod app;
 mod assets;
 mod components;
+mod icons;
 mod setup;
 mod shell;
 mod state;
@@ -22,7 +23,7 @@ fn main() {
     application().run(|cx: &mut App| {
         let fonts = load_local_fonts(cx);
         let paths = AppPaths::resolve();
-        let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
 
         cx.open_window(
             WindowOptions {
@@ -33,7 +34,7 @@ fn main() {
                     traffic_light_position: None,
                 }),
                 window_decorations: Some(WindowDecorations::Client),
-                window_min_size: Some(size(px(960.0), px(600.0))),
+                window_min_size: Some(size(px(900.0), px(580.0))),
                 app_id: Some("io.github.davdxpx.mistel".to_string()),
                 ..Default::default()
             },

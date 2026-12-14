@@ -1,17 +1,17 @@
-//! Root GPUI application entity: window chrome, morph animation driver, keyboard shortcuts,
-//! and dispatch between the global 40/60 setup and the main Mistel shell.
+//! Root GPUI application entity: real native window chrome, morph animation driver, keyboard
+//! shortcuts, and dispatch between the global 40/60 setup and the main Mistel shell.
 
 use std::time::Instant;
 
 use gpui::{
-    div, prelude::*, px, svg, App, Context, Div, FocusHandle, KeyDownEvent, Window,
-    WindowControlArea,
+    div, prelude::*, px, App, Context, Div, FocusHandle, KeyDownEvent, Window, WindowControlArea,
 };
 use mistel_runtime::settings::AppMode;
 use mistel_runtime::updater::{self, UpdateCheckResult};
 use mistel_runtime::AppPaths;
 
-use crate::assets::{FontSet, LOGO_DARK_SVG, LOGO_LIGHT_SVG};
+use crate::assets::FontSet;
+use crate::icons::{icon, mistel_mark, Icon};
 use crate::state::{filter_palette_actions, AppStage, MistelState, ScreenId};
 use crate::theme::{morph_duration_ms, DensityMetrics, Palette};
 
@@ -112,17 +112,6 @@ impl MistelApp {
                 };
                 self.state.set_theme(next);
             }
-            "dark-leaf-toggle" => {
-                let next = match self.state.settings.dark_leaf_style {
-                    mistel_runtime::DarkLeafStyle::MutedLeaf => {
-                        mistel_runtime::DarkLeafStyle::DeepOlive
-                    }
-                    mistel_runtime::DarkLeafStyle::DeepOlive => {
-                        mistel_runtime::DarkLeafStyle::MutedLeaf
-                    }
-                };
-                self.state.set_dark_leaf_style(next);
-            }
             "check-updates" => {
                 self.state.settings_section = crate::state::SettingsSection::Updates;
                 self.state.go_screen(ScreenId::Settings);
@@ -137,7 +126,7 @@ impl MistelApp {
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
@@ -204,13 +193,12 @@ impl MistelApp {
             let total = self.state.active_setup_steps().len();
             if self.state.setup_step_idx + 1 >= total {
                 self.state.finish_setup();
-                window.request_animation_frame();
                 cx.notify();
             }
         }
     }
 
-    fn advance_morph(&mut self, window: &mut Window) -> Option<f32> {
+    fn advance_morph(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<f32> {
         let dur = morph_duration_ms(self.state.settings.motion) as f32;
         match self.state.stage {
             AppStage::MorphToShell { started_at } => {
@@ -225,7 +213,8 @@ impl MistelApp {
                     self.state.stage = AppStage::Shell;
                     None
                 } else {
-                    window.request_animation_frame();
+                    let entity = cx.entity_id();
+                    window.on_next_frame(move |_, cx| cx.notify(entity));
                     Some(eased)
                 }
             }
@@ -241,7 +230,8 @@ impl MistelApp {
                     self.state.stage = AppStage::Setup;
                     None
                 } else {
-                    window.request_animation_frame();
+                    let entity = cx.entity_id();
+                    window.on_next_frame(move |_, cx| cx.notify(entity));
                     Some(1.0 - eased)
                 }
             }
@@ -257,16 +247,11 @@ impl MistelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let logo_bytes = if p.deep_olive_leaf {
-            LOGO_DARK_SVG
-        } else {
-            LOGO_LIGHT_SVG
-        };
         let is_max = window.is_maximized();
         let active_place = if in_shell {
             self.state.screen.label()
         } else {
-            "First-run setup"
+            "Setup"
         };
 
         div()
@@ -284,12 +269,14 @@ impl MistelApp {
                     .h_full()
                     .flex_none()
                     .bg(p.leaf)
+                    .border_r_1()
+                    .border_color(p.rule)
                     .px_3p5()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_2p5()
                     .window_control_area(WindowControlArea::Drag)
-                    .child(svg().size(px(20.0)).data(logo_bytes))
+                    .child(mistel_mark(20.0, p))
                     .child(
                         div()
                             .text_base()
@@ -301,33 +288,47 @@ impl MistelApp {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
-                    .px_4()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(p.ink2)
-                            .child(active_place),
+                            .px_4()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(p.ink2)
+                                    .child(active_place),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
                     )
                     .when(in_shell, |d| {
                         d.child(
                             div()
                                 .id("titlebar-search")
-                                .w(px(340.0))
+                                .w(px(300.0))
                                 .h(px(26.0))
-                                .px_3()
+                                .px_2p5()
                                 .rounded(px(5.0))
                                 .border_1()
                                 .border_color(p.rule2)
                                 .bg(p.wash)
                                 .flex()
+                                .flex_none()
                                 .items_center()
                                 .justify_between()
+                                .gap_2()
                                 .cursor_pointer()
                                 .hover(|s| s.border_color(p.ink3))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -338,9 +339,16 @@ impl MistelApp {
                                 }))
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(p.ink3)
-                                        .child("Search screens, mode, look..."),
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(icon(Icon::Search, 14.0, p.ink3))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.ink3)
+                                                .child("Search commands..."),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -353,20 +361,44 @@ impl MistelApp {
                     })
                     .child(
                         div()
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    .child(
+                        div()
+                            .h_full()
+                            .flex_none()
                             .flex()
                             .items_center()
-                            .gap_1()
-                            .child(win_btn("win-min", "-", false, p, |w, _| {
-                                w.minimize_window()
-                            }))
-                            .child(win_btn(
+                            .child(win_control_btn(
+                                "win-min",
+                                Icon::WinMinimize,
+                                WindowControlArea::Min,
+                                false,
+                                p,
+                                |w, _| w.minimize_window(),
+                            ))
+                            .child(win_control_btn(
                                 "win-max",
-                                if is_max { "[]" } else { "[ ]" },
+                                if is_max {
+                                    Icon::WinRestore
+                                } else {
+                                    Icon::WinMaximize
+                                },
+                                WindowControlArea::Max,
                                 false,
                                 p,
                                 |w, _| w.zoom_window(),
                             ))
-                            .child(win_btn("win-close", "x", true, p, |w, _| w.remove_window())),
+                            .child(win_control_btn(
+                                "win-close",
+                                Icon::WinClose,
+                                WindowControlArea::Close,
+                                true,
+                                p,
+                                |w, _| w.remove_window(),
+                            )),
                     ),
             )
     }
@@ -391,44 +423,51 @@ impl MistelApp {
     }
 }
 
-fn win_btn(
+fn win_control_btn(
     id: &'static str,
-    glyph: &'static str,
+    ic: Icon,
+    area: WindowControlArea,
     is_close: bool,
     p: &Palette,
-    on_click: impl Fn(&mut Window, &mut App) + 'static,
+    on_click_unix: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let hover_bg = if is_close { p.bad_bg } else { p.wash };
-    let hover_fg = if is_close { p.bad } else { p.ink };
-    div()
+    let hover_bg = if is_close { p.bad } else { p.wash };
+    let hover_fg = if is_close { p.pri_text } else { p.ink };
+
+    let el = div()
         .id(id)
-        .w(px(30.0))
-        .h(px(26.0))
-        .rounded(px(4.0))
+        .w(px(46.0))
+        .h_full()
+        .window_control_area(area)
         .flex()
         .items_center()
         .justify_center()
-        .text_xs()
-        .text_color(p.ink2)
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-        .on_click(move |_, window, cx| on_click(window, cx))
-        .child(glyph)
+        .child(icon(ic, 14.0, p.ink2));
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        el.on_click(move |_, window, cx| on_click_unix(window, cx))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = on_click_unix;
+        el
+    }
 }
 
 impl Render for MistelApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette(window);
-        let morph_t = self.advance_morph(window);
-        let win_width = f32::from(window.viewport_size().width).max(960.0);
+        let morph_t = self.advance_morph(window, cx);
+        let win_width = f32::from(window.viewport_size().width).max(900.0);
+        let setup_w = (win_width * 0.38).clamp(280.0, 440.0);
 
         let (in_shell, bar_w) = match (self.state.stage, morph_t) {
             (AppStage::Shell, _) => (true, 216.0),
-            (AppStage::Setup, _) => (false, (win_width * 0.40).clamp(320.0, 540.0)),
-            (_, Some(t)) => {
-                let start = (win_width * 0.40).clamp(320.0, 540.0);
-                (false, start + (216.0 - start) * t)
-            }
+            (AppStage::Setup, _) => (false, setup_w),
+            (_, Some(t)) => (false, setup_w + (216.0 - setup_w) * t),
             (_, None) => (true, 216.0),
         };
 
@@ -449,7 +488,15 @@ impl Render for MistelApp {
             .bg(p.paper)
             .text_color(p.ink)
             .child(self.render_titlebar(&p, in_shell, bar_w, window, cx))
-            .child(div().flex_1().min_h_0().w_full().flex().child(body));
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .child(body),
+            );
 
         if in_shell {
             root = root.child(self.render_status_bar(&p));
