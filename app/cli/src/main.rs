@@ -2,7 +2,11 @@
 
 #![deny(unsafe_code)]
 
+#[allow(dead_code, unused_imports)]
+mod cli;
 mod mcp;
+#[allow(dead_code, unused_imports)]
+mod output;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
