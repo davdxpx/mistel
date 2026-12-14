@@ -541,6 +541,13 @@ pub enum WorkspaceTab {
     Lab,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewProjectSource {
+    GameFiles,
+    Blank,
+    DecryptedDump,
+}
+
 #[allow(dead_code)]
 pub struct ProjectsUiState {
     pub phase: usize,
@@ -552,6 +559,8 @@ pub struct ProjectsUiState {
     pub recent_projects: Vec<PathBuf>,
     pub new_proj_engine: String,
     pub new_proj_step: usize,
+    pub new_proj_source: NewProjectSource,
+    pub new_proj_inputs: Vec<PathBuf>,
     pub file_snapshot: BTreeMap<String, (u64, u64)>,
     pub selected_target_id: Option<String>,
     pub dump_report: Option<DumpReport>,
@@ -591,6 +600,8 @@ impl Default for ProjectsUiState {
             recent_projects: Vec::new(),
             new_proj_engine: "peanuts".to_string(),
             new_proj_step: 0,
+            new_proj_source: NewProjectSource::GameFiles,
+            new_proj_inputs: Vec::new(),
             file_snapshot: BTreeMap::new(),
             selected_target_id: None,
             dump_report: None,

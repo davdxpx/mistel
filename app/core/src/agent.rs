@@ -931,7 +931,7 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
             let report = project::init_from_dump(
                 Path::new(dump_dir),
                 Path::new(output_dir),
-                &ProjectInitOptions { name, targets, version, force },
+                &ProjectInitOptions { name, title_id: None, targets, version, force },
             )
             .map_err(|e| ToolError::Execution(e.to_string()))?;
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))

@@ -8,9 +8,10 @@ use gpui::{
     WindowControlArea,
 };
 use mistel_core::keystore::Keys;
+use mistel_core::project::load_project;
 use mistel_core::recomp::{
-    load_recomp_env, recomp_doctor, recomp_ingest, recomp_pack, recomp_survey, RecompIngestOptions,
-    RecompPackOptions, RecompSurveyOptions, SystemRecompRunner,
+    load_recomp_env, recomp_doctor, recomp_ingest, recomp_pack, recomp_survey, save_recomp_env,
+    RecompIngestOptions, RecompPackOptions, RecompSurveyOptions, SystemRecompRunner,
 };
 use mistel_runtime::device::adb::Reach;
 use mistel_runtime::settings::AppMode;
@@ -26,8 +27,8 @@ use crate::motion;
 use crate::screens;
 use crate::setup::SegmentExt;
 use crate::state::{
-    filter_palette_actions, AppDialog, DrawerTab, InputId, LogLevelFilter, ProjectDialogKind,
-    ResizeDrag, ScreenId, SettingsSection, StatusPopover,
+    filter_palette_actions, AppDialog, DrawerTab, InputId, LogLevelFilter, NewProjectSource,
+    ProjectDialogKind, ResizeDrag, ScreenId, SettingsSection, StatusPopover,
 };
 use crate::text_input::render_text_field;
 use crate::theme::{DensityMetrics, Palette};
@@ -1543,83 +1544,381 @@ impl MistelApp {
                 .child(disabled_card("eng-lock-custom", "Custom Local Engine", "Attach a custom recompilation adapter"))
                 .into_any_element()
         } else {
+            let src_mode = self.state.projects_ui.new_proj_source;
+            let src_idx = match src_mode {
+                NewProjectSource::GameFiles => 0usize,
+                NewProjectSource::Blank => 1usize,
+                NewProjectSource::DecryptedDump => 2usize,
+            };
+            let inputs = self.state.projects_ui.new_proj_inputs.clone();
+            let single_nup = inputs.len() == 1
+                && inputs[0]
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("nup"));
+            let keys_ok = self.state.toolchain.keys_configured;
+            let importer_ok = self.state.toolchain.importer_path.is_some();
+
+            let mode_seg = segment(
+                "dlg-np-source-seg",
+                &[
+                    (NewProjectSource::GameFiles, "Game Files (.nsp/.xci)"),
+                    (NewProjectSource::Blank, "Empty Project"),
+                    (NewProjectSource::DecryptedDump, "Decrypted Dump"),
+                ],
+                src_mode,
+                p,
+                motion_mode,
+                cx.listener_val(|this, val: NewProjectSource, _, cx| {
+                    this.state.projects_ui.new_proj_source = val;
+                    this.state.active_input = None;
+                    cx.notify();
+                }),
+            );
+
+            let mode_body = match src_mode {
+                NewProjectSource::GameFiles => {
+                    let mut files_box = rule_box(p);
+                    if inputs.is_empty() {
+                        files_box = files_box.child(
+                            div()
+                                .px_3p5()
+                                .py_2p5()
+                                .text_xs()
+                                .text_color(p.ink3)
+                                .child("No .nsp, .xci, or .nup files selected yet."),
+                        );
+                    } else {
+                        for (idx, path) in inputs.iter().enumerate() {
+                            let label = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("file")
+                                .to_string();
+                            let full = path.display().to_string();
+                            files_box = files_box.child(
+                                div()
+                                    .id(("np-inp-row", idx))
+                                    .px_3p5()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(p.rule)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(p.ink)
+                                                    .truncate()
+                                                    .child(label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(mono.clone())
+                                                    .text_xs()
+                                                    .text_color(p.ink3)
+                                                    .truncate()
+                                                    .child(full),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("np-inp-rm", idx))
+                                            .size(px(22.0))
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(p.wash))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if idx < this.state.projects_ui.new_proj_inputs.len()
+                                                {
+                                                    this.state
+                                                        .projects_ui
+                                                        .new_proj_inputs
+                                                        .remove(idx);
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(icon(Icon::WinClose, 10.0, p.ink2)),
+                                    ),
+                            );
+                        }
+                    }
+
+                    let mut panel = div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(btn_icon(
+                                            "dlg-np-pick-files",
+                                            Some(Icon::Plus),
+                                            "Pick .nsp / .xci / .nup...",
+                                            BtnVariant::Secondary,
+                                            None,
+                                            false,
+                                            p,
+                                            dm,
+                                            &mono,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.spawn_pick_files(
+                                                    "Pick game .nsp, .xci, or .nup files",
+                                                    "Switch Game Files",
+                                                    &["nsp", "xci", "nup"],
+                                                    cx,
+                                                    |app, paths, _cx| {
+                                                        for path in paths {
+                                                            if !app
+                                                                .state
+                                                                .projects_ui
+                                                                .new_proj_inputs
+                                                                .contains(&path)
+                                                            {
+                                                                app.state
+                                                                    .projects_ui
+                                                                    .new_proj_inputs
+                                                                    .push(path);
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                            }),
+                                        ))
+                                        .when(!inputs.is_empty(), |d| {
+                                            d.child(btn_icon(
+                                                "dlg-np-clear-files",
+                                                None,
+                                                "Clear",
+                                                BtnVariant::Ghost,
+                                                None,
+                                                false,
+                                                p,
+                                                dm,
+                                                &mono,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.state.projects_ui.new_proj_inputs.clear();
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        }),
+                                )
+                                .when(!single_nup, |d| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(state_badge(
+                                                if keys_ok { Fit::Ok } else { Fit::Warn },
+                                                if keys_ok {
+                                                    "prod.keys ready"
+                                                } else {
+                                                    "prod.keys required"
+                                                },
+                                                p,
+                                            ))
+                                            .child(btn_icon(
+                                                "dlg-np-pick-keys",
+                                                Some(Icon::Key),
+                                                if keys_ok { "Change" } else { "Select prod.keys" },
+                                                BtnVariant::Secondary,
+                                                None,
+                                                false,
+                                                p,
+                                                dm,
+                                                &mono,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.spawn_pick_file(
+                                                        "Select Switch prod.keys",
+                                                        "Keys",
+                                                        &["keys"],
+                                                        cx,
+                                                        |app, file, _cx| {
+                                                            match load_recomp_env(
+                                                                &app.state.paths.config_dir,
+                                                            ) {
+                                                                Ok(mut env) => {
+                                                                    env.prod_keys = Some(
+                                                                        file.display().to_string(),
+                                                                    );
+                                                                    if let Err(e) = save_recomp_env(
+                                                                        &app.state.paths.config_dir,
+                                                                        &env,
+                                                                    ) {
+                                                                        app.state.set_toast(
+                                                                            Fit::Bad,
+                                                                            format!(
+                                                                                "Save keys failed: {e}"
+                                                                            ),
+                                                                        );
+                                                                    } else {
+                                                                        app.state
+                                                                            .refresh_environment();
+                                                                        app.state.set_toast(
+                                                                            Fit::Ok,
+                                                                            "Saved prod.keys path.",
+                                                                        );
+                                                                    }
+                                                                }
+                                                                Err(e) => app.state.set_toast(
+                                                                    Fit::Bad,
+                                                                    format!(
+                                                                        "Load env failed: {e}"
+                                                                    ),
+                                                                ),
+                                                            }
+                                                        },
+                                                    );
+                                                }),
+                                            )),
+                                    )
+                                }),
+                        )
+                        .child(files_box);
+
+                    if !importer_ok {
+                        panel = panel.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(p.warn_line)
+                                .bg(p.warn_bg)
+                                .text_xs()
+                                .text_color(p.warn)
+                                .child("Managed toolchain (nximport_cli) is not ready yet. Install it under Settings -> Engines & Toolchain, or switch to Empty Project."),
+                        );
+                    }
+                    panel.into_any_element()
+                }
+                NewProjectSource::Blank => rule_box(p)
+                    .child(
+                        div()
+                            .p_3p5()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(icon(Icon::Projects, 15.0, p.ink2))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(p.ink2)
+                                    .child("Creates a clean mistel.toml project scaffold immediately without any game files. You can link a dump or ingest .nsp/.xci files later inside the workbench."),
+                            ),
+                    )
+                    .into_any_element(),
+                NewProjectSource::DecryptedDump => div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.ink3)
+                            .child("Decrypted Dump Folder (ExeFS + RomFS)"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(render_text_field(
+                                "dlg-np-dump",
+                                &self.state.projects_ui.dump_dir,
+                                self.state.active_input == Some(InputId::ProjectsDumpDir),
+                                Some(&mono),
+                                None,
+                                p,
+                                focus_input(cx, InputId::ProjectsDumpDir),
+                            ))
+                            .child(btn_icon(
+                                "dlg-np-dump-pick",
+                                Some(Icon::Folder),
+                                "Browse",
+                                BtnVariant::Secondary,
+                                None,
+                                false,
+                                p,
+                                dm,
+                                &mono,
+                                cx.listener(|this, _, _, cx| {
+                                    this.spawn_pick_folder(
+                                        "Choose decrypted dump folder",
+                                        cx,
+                                        |app, folder, _cx| {
+                                            app.state
+                                                .projects_ui
+                                                .dump_dir
+                                                .set_value(folder.display().to_string());
+                                            if let Ok(rep) = studio::inspect_dump_dir(&folder) {
+                                                if let Some(tid) = rep.title_id.clone() {
+                                                    app.state
+                                                        .projects_ui
+                                                        .title_id
+                                                        .set_value(tid);
+                                                }
+                                                app.state.projects_ui.dump_report = Some(rep);
+                                            }
+                                        },
+                                    );
+                                }),
+                            )),
+                    )
+                    .into_any_element(),
+            };
+
             div()
                 .flex()
                 .flex_col()
                 .gap_3()
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(icon(Icon::EnginePeanuts, 18.0, p.ink))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(p.ink)
-                                .child("Peanuts Native Project"),
-                        ),
+                    div().flex().items_center().justify_between().gap_2().child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(Icon::EnginePeanuts, 18.0, p.ink))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(p.ink)
+                                    .child("Peanuts Native Project"),
+                            ),
+                    ),
                 )
-                .child(
+                .child(mode_seg)
+                .child(motion::expand_panel(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.ink3)
-                                .child("Decrypted Dump Folder (ExeFS + RomFS)"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(render_text_field(
-                                    "dlg-np-dump",
-                                    &self.state.projects_ui.dump_dir,
-                                    self.state.active_input == Some(InputId::ProjectsDumpDir),
-                                    Some(&mono),
-                                    None,
-                                    p,
-                                    focus_input(cx, InputId::ProjectsDumpDir),
-                                ))
-                                .child(btn_icon(
-                                    "dlg-np-dump-pick",
-                                    Some(Icon::Folder),
-                                    "Browse",
-                                    BtnVariant::Secondary,
-                                    None,
-                                    false,
-                                    p,
-                                    dm,
-                                    &mono,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.spawn_pick_folder(
-                                            "Choose decrypted dump folder",
-                                            cx,
-                                            |app, folder, _cx| {
-                                                app.state
-                                                    .projects_ui
-                                                    .dump_dir
-                                                    .set_value(folder.display().to_string());
-                                                if let Ok(rep) = studio::inspect_dump_dir(&folder) {
-                                                    if let Some(tid) = rep.title_id.clone() {
-                                                        app.state
-                                                            .projects_ui
-                                                            .title_id
-                                                            .set_value(tid);
-                                                    }
-                                                    app.state.projects_ui.dump_report = Some(rep);
-                                                }
-                                            },
-                                        );
-                                    }),
-                                )),
-                        ),
-                )
+                        .id(("dlg-np-src-wrap", src_idx))
+                        .w_full()
+                        .child(mode_body),
+                    ("dlg-np-src-anim", src_idx),
+                    motion_mode,
+                ))
                 .child(
                     div()
                         .flex()
@@ -1789,44 +2088,174 @@ impl MistelApp {
                     dm,
                     &mono,
                     cx.listener(|this, _, _, cx| {
-                        let dump = PathBuf::from(this.state.projects_ui.dump_dir.value.trim());
                         let out = PathBuf::from(this.state.projects_ui.out_dir.value.trim());
-                        if dump.as_os_str().is_empty() || out.as_os_str().is_empty() {
-                            this.state.set_toast(
-                                Fit::Warn,
-                                "Choose both a dump folder and output folder.",
-                            );
+                        if out.as_os_str().is_empty() {
+                            this.state
+                                .set_toast(Fit::Warn, "Choose a project output folder.");
                             cx.notify();
                             return;
                         }
-                        let tid = this.state.projects_ui.title_id.value.trim().to_string();
-                        let gname = this.state.projects_ui.game_name.value.trim().to_string();
+                        let src_mode = this.state.projects_ui.new_proj_source;
+                        let dump = PathBuf::from(this.state.projects_ui.dump_dir.value.trim());
+                        let inputs = this.state.projects_ui.new_proj_inputs.clone();
+
+                        match src_mode {
+                            NewProjectSource::DecryptedDump if dump.as_os_str().is_empty() => {
+                                this.state
+                                    .set_toast(Fit::Warn, "Choose a decrypted dump folder.");
+                                cx.notify();
+                                return;
+                            }
+                            NewProjectSource::GameFiles if inputs.is_empty() => {
+                                this.state.set_toast(
+                                    Fit::Warn,
+                                    "Pick at least one .nsp, .xci, or .nup file.",
+                                );
+                                cx.notify();
+                                return;
+                            }
+                            _ => {}
+                        }
+
+                        let tid_raw = this.state.projects_ui.title_id.value.trim().to_string();
+                        let gname_raw = this.state.projects_ui.game_name.value.trim().to_string();
+                        let opt_tid = (!tid_raw.is_empty()).then_some(tid_raw);
+                        let opt_name = (!gname_raw.is_empty()).then_some(gname_raw.clone());
                         let cfg_dir = this.state.paths.config_dir.clone();
+                        let data_dir = this.state.paths.data_dir.clone();
                         this.state.projects_ui.busy = true;
+                        if src_mode == NewProjectSource::GameFiles {
+                            this.state.push_activity(
+                                Fit::Ok,
+                                "project",
+                                "Ingesting game files into local work directory...",
+                            );
+                        }
                         cx.notify();
 
                         cx.spawn(async move |entity, cx| {
-                            let res = cx
-                                .background_executor()
-                                .spawn(async move {
-                                    let _rep = studio::init_project_from_dump(
-                                        &dump,
-                                        &out,
-                                        (!gname.is_empty()).then_some(gname),
-                                        vec!["peanuts".to_string()],
-                                        (!tid.is_empty()).then_some(tid),
-                                        false,
-                                    )?;
-                                    studio::open_project_with_links(&out, &cfg_dir)
-                                })
-                                .await;
+                            let res: Result<(studio::StudioProjectInfo, Option<PathBuf>), String> =
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        match src_mode {
+                                            NewProjectSource::Blank => {
+                                                let _rep = studio::init_blank_project(
+                                                    &out,
+                                                    opt_name,
+                                                    opt_tid,
+                                                    vec!["peanuts".to_string()],
+                                                    None,
+                                                    false,
+                                                )
+                                                .map_err(|e| e.to_string())?;
+                                                let info =
+                                                    studio::open_project_with_links(&out, &cfg_dir)
+                                                        .map_err(|e| e.to_string())?;
+                                                Ok((info, None))
+                                            }
+                                            NewProjectSource::DecryptedDump => {
+                                                let _rep =
+                                                    studio::init_project_from_dump_with_title(
+                                                        &dump,
+                                                        &out,
+                                                        opt_name,
+                                                        opt_tid,
+                                                        vec!["peanuts".to_string()],
+                                                        None,
+                                                        false,
+                                                    )
+                                                    .map_err(|e| e.to_string())?;
+                                                if let Ok(proj) = load_project(&out) {
+                                                    let _ = studio::write_dump_link(
+                                                        &cfg_dir,
+                                                        &proj.id,
+                                                        Some(&dump),
+                                                    );
+                                                }
+                                                let info =
+                                                    studio::open_project_with_links(&out, &cfg_dir)
+                                                        .map_err(|e| e.to_string())?;
+                                                Ok((info, None))
+                                            }
+                                            NewProjectSource::GameFiles => {
+                                                let raw_slug = opt_name
+                                                    .as_deref()
+                                                    .or_else(|| {
+                                                        out.file_name().and_then(|n| n.to_str())
+                                                    })
+                                                    .unwrap_or("project");
+                                                let mut slug: String = raw_slug
+                                                    .chars()
+                                                    .map(|c| {
+                                                        if c.is_ascii_alphanumeric()
+                                                            || c == '-'
+                                                            || c == '_'
+                                                        {
+                                                            c.to_ascii_lowercase()
+                                                        } else {
+                                                            '-'
+                                                        }
+                                                    })
+                                                    .collect();
+                                                slug = slug.trim_matches('-').to_string();
+                                                if slug.is_empty() {
+                                                    slug = "project".to_string();
+                                                }
+                                                let work_dir = data_dir.join("work").join(slug);
+                                                let env = load_recomp_env(&cfg_dir)
+                                                    .map_err(|e| e.to_string())?;
+                                                let ing = recomp_ingest(
+                                                    &env,
+                                                    &RecompIngestOptions {
+                                                        inputs,
+                                                        out_dir: work_dir.clone(),
+                                                        base_title_id: opt_tid.clone(),
+                                                        extract_firmware_fonts: false,
+                                                        dry_run: false,
+                                                    },
+                                                    &SystemRecompRunner,
+                                                )
+                                                .map_err(|e| e.to_string())?;
+                                                let resolved_tid = ing.base_title_id.or(opt_tid);
+                                                let _rep =
+                                                    studio::init_project_from_dump_with_title(
+                                                        &work_dir,
+                                                        &out,
+                                                        opt_name,
+                                                        resolved_tid,
+                                                        vec!["peanuts".to_string()],
+                                                        None,
+                                                        false,
+                                                    )
+                                                    .map_err(|e| e.to_string())?;
+                                                if let Ok(proj) = load_project(&out) {
+                                                    let _ = studio::write_dump_link(
+                                                        &cfg_dir,
+                                                        &proj.id,
+                                                        Some(&work_dir),
+                                                    );
+                                                }
+                                                let info =
+                                                    studio::open_project_with_links(&out, &cfg_dir)
+                                                        .map_err(|e| e.to_string())?;
+                                                Ok((info, Some(work_dir)))
+                                            }
+                                        }
+                                    })
+                                    .await;
                             let _ = entity.update(cx, |app, cx| {
                                 app.state.projects_ui.busy = false;
                                 match res {
-                                    Ok(info) => {
+                                    Ok((info, maybe_work)) => {
                                         let pdir = PathBuf::from(&info.project_dir);
                                         if !app.state.projects_ui.recent_projects.contains(&pdir) {
                                             app.state.projects_ui.recent_projects.insert(0, pdir);
+                                        }
+                                        if let Some(wdir) = maybe_work {
+                                            app.state
+                                                .projects_ui
+                                                .work_dir
+                                                .set_value(wdir.display().to_string());
                                         }
                                         app.state.select_engine(&info.engine);
                                         app.state.push_activity(
@@ -1839,6 +2268,7 @@ impl MistelApp {
                                             format!("Project ready: {}", info.name),
                                         );
                                         app.state.projects_ui.project = Some(info);
+                                        app.state.projects_ui.new_proj_inputs.clear();
                                         app.state.projects_ui.file_snapshot.clear();
                                         app.state.reload_project_tree_now();
                                         app.state.close_dialog();
@@ -1870,10 +2300,10 @@ impl MistelApp {
             if step == 0 {
                 "New Project - Choose Engine"
             } else {
-                "New Project - Dump & Location"
+                "New Project - Source & Location"
             },
             Some(format!("Step {} of 2", step + 1).into()),
-            560.0,
+            600.0,
             body,
             Some(footer),
             closing_t,

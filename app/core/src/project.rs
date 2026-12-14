@@ -140,11 +140,13 @@ pub struct ProjectTree {
     pub files: BTreeMap<String, Vec<u8>>,
 }
 
-/// Options for scaffolding a new universal Mistel project from a local Switch dump.
+/// Options for scaffolding a new universal Mistel project.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectInitOptions {
     pub name: Option<String>,
+    #[serde(default)]
+    pub title_id: Option<String>,
     #[serde(default)]
     pub targets: Vec<String>,
     #[serde(default)]
@@ -908,9 +910,41 @@ fn select_romfs_marker(sample_files: &[String]) -> Option<String> {
         .or_else(|| sample_files.iter().find(|p| is_valid_rel_path(p, false) && !is_forbidden_entry(p)).cloned())
 }
 
-/// Scaffolds a clean, zero-game-data `mistel-project/1` tree at `project_dir` by inspecting
-/// `dump_dir` in strictly read-only mode, then validates the generated project before returning.
-pub fn init_from_dump(dump_dir: &Path, project_dir: &Path, opts: &ProjectInitOptions) -> Result<ProjectInitReport> {
+fn parse_explicit_title_id(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !is_hex(trimmed, 16, 16, false) {
+        return Err(Error::Value(format!("title_id {trimmed:?} must be 16 hexadecimal digits")));
+    }
+    Ok(Some(trimmed.to_ascii_uppercase()))
+}
+
+struct ScaffoldParams<'a> {
+    project_dir: &'a Path,
+    opts: &'a ProjectInitOptions,
+    title_id: String,
+    engine: String,
+    romfs_marker: Option<String>,
+    main_build_id: Option<String>,
+    sdk_build_id: Option<String>,
+    summary: String,
+    warnings: Vec<String>,
+}
+
+fn scaffold_project(params: ScaffoldParams<'_>) -> Result<ProjectInitReport> {
+    let ScaffoldParams {
+        project_dir,
+        opts,
+        title_id,
+        engine,
+        romfs_marker,
+        main_build_id,
+        sdk_build_id,
+        summary,
+        warnings,
+    } = params;
+
     let targets = normalize_init_targets(&opts.targets)?;
     let has_peanuts = targets.iter().any(|t| t == "peanuts");
     let has_mnmf = targets.iter().any(|t| t == "mnmf");
@@ -919,36 +953,6 @@ pub fn init_from_dump(dump_dir: &Path, project_dir: &Path, opts: &ProjectInitOpt
     if manifest_path.exists() && !opts.force {
         return Err(Error::Value(format!("{} already exists (pass force=true to overwrite)", manifest_path.display())));
     }
-
-    let dump = crate::dump::inspect_dump(dump_dir)?;
-    let mut warnings = dump.warnings.clone();
-
-    let title_id = match dump.title_id.as_deref() {
-        Some(tid) if is_hex(tid, 16, 16, false) => tid.to_ascii_uppercase(),
-        _ => {
-            warnings.push(
-                "could not detect 16-hex Title ID from dump path; using placeholder 0100000000000000".to_string(),
-            );
-            "0100000000000000".to_string()
-        }
-    };
-
-    let main_build_id = dump
-        .main_build_id_16
-        .clone()
-        .or_else(|| dump.main_build_id_32.clone())
-        .or_else(|| dump.main_build_id_short.clone());
-    let sdk_build_id = dump
-        .modules
-        .iter()
-        .find(|m| m.name == "sdk")
-        .and_then(|m| m.build_id_16.clone().or_else(|| m.build_id_32.clone()).or_else(|| m.build_id_short.clone()));
-    if main_build_id.is_none() {
-        warnings.push("no readable main NSO0 build ID found in dump; [builds] left empty".to_string());
-    }
-
-    let engine = dump.romfs.engine_hint.as_deref().unwrap_or("unknown").to_string();
-    let romfs_marker = select_romfs_marker(&dump.romfs.sample_files);
 
     let proj_name = opts
         .name
@@ -965,10 +969,7 @@ pub fn init_from_dump(dump_dir: &Path, project_dir: &Path, opts: &ProjectInitOpt
     mistel_toml.push_str(&format!("title_id = {}\n", string(&title_id)));
     mistel_toml.push_str(&format!("name = {}\n", string(&proj_name)));
     mistel_toml.push_str("version = \"0.1.0\"\n");
-    mistel_toml.push_str(&format!(
-        "summary = {}\n",
-        string(&format!("Starter Mistel project initialized from local dump {title_id}."))
-    ));
+    mistel_toml.push_str(&format!("summary = {}\n", string(&summary)));
 
     mistel_toml.push_str("\n[game]\n");
     mistel_toml.push_str("platform = \"switch\"\n");
@@ -1092,6 +1093,90 @@ movies = \"aspect_fit\"\n";
         builds: tree.project.builds.keys().cloned().collect(),
         targets,
         created_files,
+        warnings,
+    })
+}
+
+/// Scaffolds a clean, zero-game-data `mistel-project/1` tree at `project_dir` by inspecting
+/// `dump_dir` in strictly read-only mode, then validates the generated project before returning.
+pub fn init_from_dump(dump_dir: &Path, project_dir: &Path, opts: &ProjectInitOptions) -> Result<ProjectInitReport> {
+    let manifest_path = project_dir.join("mistel.toml");
+    if manifest_path.exists() && !opts.force {
+        return Err(Error::Value(format!("{} already exists (pass force=true to overwrite)", manifest_path.display())));
+    }
+
+    let override_tid = parse_explicit_title_id(opts.title_id.as_deref())?;
+    let dump = crate::dump::inspect_dump(dump_dir)?;
+    let mut warnings = dump.warnings.clone();
+
+    let title_id = if let Some(tid) = override_tid {
+        tid
+    } else {
+        match dump.title_id.as_deref() {
+            Some(tid) if is_hex(tid, 16, 16, false) => tid.to_ascii_uppercase(),
+            _ => {
+                warnings.push(
+                    "could not detect 16-hex Title ID from dump path; using placeholder 0100000000000000".to_string(),
+                );
+                "0100000000000000".to_string()
+            }
+        }
+    };
+
+    let main_build_id = dump
+        .main_build_id_16
+        .clone()
+        .or_else(|| dump.main_build_id_32.clone())
+        .or_else(|| dump.main_build_id_short.clone());
+    let sdk_build_id = dump
+        .modules
+        .iter()
+        .find(|m| m.name == "sdk")
+        .and_then(|m| m.build_id_16.clone().or_else(|| m.build_id_32.clone()).or_else(|| m.build_id_short.clone()));
+    if main_build_id.is_none() {
+        warnings.push("no readable main NSO0 build ID found in dump; [builds] left empty".to_string());
+    }
+
+    let engine = dump.romfs.engine_hint.as_deref().unwrap_or("unknown").to_string();
+    let romfs_marker = select_romfs_marker(&dump.romfs.sample_files);
+    let summary = format!("Starter Mistel project initialized from local dump {title_id}.");
+
+    scaffold_project(ScaffoldParams {
+        project_dir,
+        opts,
+        title_id,
+        engine,
+        romfs_marker,
+        main_build_id,
+        sdk_build_id,
+        summary,
+        warnings,
+    })
+}
+
+/// Scaffolds a valid, zero-game-data `mistel-project/1` project directory without needing a dump folder yet.
+pub fn init_blank(project_dir: &Path, opts: &ProjectInitOptions) -> Result<ProjectInitReport> {
+    let mut warnings = Vec::new();
+    let title_id = match parse_explicit_title_id(opts.title_id.as_deref())? {
+        Some(tid) => tid,
+        None => {
+            warnings.push(
+                "no Title ID provided; using placeholder 0100000000000000 (update in mistel.toml or link a dump later)"
+                    .to_string(),
+            );
+            "0100000000000000".to_string()
+        }
+    };
+
+    scaffold_project(ScaffoldParams {
+        project_dir,
+        opts,
+        title_id,
+        engine: "unknown".to_string(),
+        romfs_marker: None,
+        main_build_id: None,
+        sdk_build_id: None,
+        summary: "Starter Mistel project ready for configuration or dump linking.".to_string(),
         warnings,
     })
 }
@@ -1354,6 +1439,7 @@ runtime_tuning = true
             &project_dir,
             &ProjectInitOptions {
                 name: None,
+                title_id: None,
                 targets: vec!["peanuts".to_string(), "mnmf".to_string()],
                 version: Some("1.0.0".to_string()),
                 force: false,
@@ -1426,6 +1512,7 @@ runtime_tuning = true
             &project_dir,
             &ProjectInitOptions {
                 name: Some("Custom Quest".to_string()),
+                title_id: None,
                 targets: vec!["mnmf".to_string()],
                 version: Some("1.2.0".to_string()),
                 force: true,
@@ -1440,6 +1527,48 @@ runtime_tuning = true
         assert_eq!(reloaded.name, "Custom Quest");
         assert!(reloaded.peanuts.is_none());
         assert!(reloaded.mnmf.is_some());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn init_blank_scaffolds_valid_project_without_dump() {
+        let root = std::env::temp_dir().join(format!("mistel-init-blank-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let proj_explicit = root.join("explicit");
+        let rep = init_blank(
+            &proj_explicit,
+            &ProjectInitOptions {
+                name: Some("My Game".to_string()),
+                title_id: Some("0100123456789abc".to_string()),
+                targets: vec!["peanuts".to_string()],
+                version: None,
+                force: false,
+            },
+        )
+        .unwrap();
+        assert!(rep.ok);
+        assert_eq!(rep.title_id, "0100123456789ABC");
+        assert!(rep.builds.is_empty());
+        assert!(rep.warnings.is_empty());
+        let loaded = load_project(&proj_explicit).unwrap();
+        assert_eq!(loaded.name, "My Game");
+        assert_eq!(loaded.title_id, "0100123456789ABC");
+        validate_project_tree(&proj_explicit).unwrap();
+
+        let proj_default = root.join("default-tid");
+        let rep2 = init_blank(&proj_default, &ProjectInitOptions::default()).unwrap();
+        assert!(rep2.ok);
+        assert_eq!(rep2.title_id, "0100000000000000");
+        assert!(rep2.warnings.iter().any(|w| w.contains("placeholder 0100000000000000")));
+        validate_project_tree(&proj_default).unwrap();
+
+        let bad_tid = init_blank(
+            &root.join("bad-tid"),
+            &ProjectInitOptions { title_id: Some("not-hex".to_string()), ..ProjectInitOptions::default() },
+        );
+        assert!(bad_tid.is_err());
 
         std::fs::remove_dir_all(&root).unwrap();
     }

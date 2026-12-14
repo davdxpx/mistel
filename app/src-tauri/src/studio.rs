@@ -304,6 +304,7 @@ pub fn init_project_from_dump(
 ) -> CoreResult<ProjectInitReport> {
     let opts = ProjectInitOptions {
         name: clean_opt_str(name),
+        title_id: None,
         targets: targets
             .into_iter()
             .map(|t| t.trim().to_string())

@@ -28,7 +28,8 @@ use mistel_core::lab::{
     TargetValidation,
 };
 use mistel_core::project::{
-    init_from_dump, load_project, validate_project_tree, ProjectInitOptions, ProjectInitReport,
+    init_blank, init_from_dump, load_project, validate_project_tree, ProjectInitOptions,
+    ProjectInitReport,
 };
 use mistel_core::targets::{
     peanuts::PeanutsTarget, verify_artifact_with_options, TargetInfo, TargetRegistry,
@@ -275,8 +276,21 @@ pub fn init_project_from_dump(
     version: Option<String>,
     force: bool,
 ) -> CoreResult<ProjectInitReport> {
+    init_project_from_dump_with_title(dump_dir, project_dir, name, None, targets, version, force)
+}
+
+pub fn init_project_from_dump_with_title(
+    dump_dir: &Path,
+    project_dir: &Path,
+    name: Option<String>,
+    title_id: Option<String>,
+    targets: Vec<String>,
+    version: Option<String>,
+    force: bool,
+) -> CoreResult<ProjectInitReport> {
     let opts = ProjectInitOptions {
         name: clean_opt_str(name),
+        title_id: clean_opt_str(title_id),
         targets: targets
             .into_iter()
             .map(|t| t.trim().to_string())
@@ -286,6 +300,28 @@ pub fn init_project_from_dump(
         force,
     };
     init_from_dump(dump_dir, project_dir, &opts)
+}
+
+pub fn init_blank_project(
+    project_dir: &Path,
+    name: Option<String>,
+    title_id: Option<String>,
+    targets: Vec<String>,
+    version: Option<String>,
+    force: bool,
+) -> CoreResult<ProjectInitReport> {
+    let opts = ProjectInitOptions {
+        name: clean_opt_str(name),
+        title_id: clean_opt_str(title_id),
+        targets: targets
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+        version: clean_opt_str(version),
+        force,
+    };
+    init_blank(project_dir, &opts)
 }
 
 /// Validates and loads an existing Mistel kit project folder into a shared Studio context, without a dump.
@@ -1519,5 +1555,32 @@ expect_format = "json"
         );
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn studio_init_blank_project_opens_cleanly() {
+        let root = std::env::temp_dir().join(format!("mistel-rt-blank-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cfg_dir = root.join("cfg");
+        let proj_dir = root.join("proj");
+
+        let rep = init_blank_project(
+            &proj_dir,
+            Some("Blank Studio Kit".into()),
+            Some("0100abcdef123456".into()),
+            vec!["peanuts".into()],
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(rep.ok);
+        assert_eq!(rep.title_id, "0100ABCDEF123456");
+
+        let info = open_project_with_links(&proj_dir, &cfg_dir).unwrap();
+        assert_eq!(info.name, "Blank Studio Kit");
+        assert_eq!(info.title_id, "0100ABCDEF123456");
+        assert!(matches!(info.dump.state, DumpLinkState::Unlinked));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
