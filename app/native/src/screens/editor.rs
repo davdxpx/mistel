@@ -686,6 +686,11 @@ fn render_main_pane(
         };
 
         let entity_click = cx.entity().downgrade();
+        let entity_wheel = cx.entity().downgrade();
+        let entity_vdrag = cx.entity().downgrade();
+        let entity_hdrag = cx.entity().downgrade();
+        let dragging_v = matches!(app.state.active_drag, Some(ResizeDrag::ScrollbarV { .. }));
+        let dragging_h = matches!(app.state.active_drag, Some(ResizeDrag::ScrollbarH { .. }));
         let src_field = div()
             .w_full()
             .h(px(460.0))
@@ -700,6 +705,10 @@ fn render_main_pane(
                 mono,
                 "MNCF",
                 p,
+                &tab.source_vscroll,
+                &tab.source_hscroll,
+                dragging_v,
+                dragging_h,
                 move |line, col, window, cx| {
                     let _ = entity_click.update(cx, |this, cx| {
                         let focus = this.focus_handle.clone();
@@ -715,6 +724,51 @@ fn render_main_pane(
                             t.source.set_line_col(line, col);
                         }
                         cx.notify();
+                    });
+                },
+                move |cx| {
+                    let _ = entity_wheel.update(cx, |_, cx| {
+                        cx.notify();
+                    });
+                },
+                move |start_mouse_y, start_scroll_y, max_y, travel, _, cx| {
+                    let _ = entity_vdrag.update(cx, |this, cx| {
+                        if let Some(t) = this
+                            .state
+                            .editor_ui
+                            .tabs
+                            .get(this.state.editor_ui.active_tab)
+                        {
+                            let handle = t.source_vscroll.clone();
+                            this.state.active_drag = Some(ResizeDrag::ScrollbarV {
+                                handle,
+                                start_mouse_y,
+                                start_scroll_y,
+                                max_y,
+                                travel,
+                            });
+                            cx.notify();
+                        }
+                    });
+                },
+                move |start_mouse_x, start_scroll_x, max_x, travel, _, cx| {
+                    let _ = entity_hdrag.update(cx, |this, cx| {
+                        if let Some(t) = this
+                            .state
+                            .editor_ui
+                            .tabs
+                            .get(this.state.editor_ui.active_tab)
+                        {
+                            let handle = t.source_hscroll.clone();
+                            this.state.active_drag = Some(ResizeDrag::ScrollbarH {
+                                handle,
+                                start_mouse_x,
+                                start_scroll_x,
+                                max_x,
+                                travel,
+                            });
+                            cx.notify();
+                        }
                     });
                 },
             ));

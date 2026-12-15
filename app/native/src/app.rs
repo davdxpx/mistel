@@ -924,7 +924,7 @@ impl MistelApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(drag) = self.state.active_drag else {
+        let Some(drag) = self.state.active_drag.clone() else {
             return;
         };
         let mx = f32::from(ev.position.x);
@@ -938,6 +938,30 @@ impl MistelApp {
             }
             ResizeDrag::Drawer { start_y, start_h } => {
                 self.state.drawer_height = (start_h - (my - start_y)).clamp(110.0, 520.0);
+            }
+            ResizeDrag::ScrollbarV {
+                handle,
+                start_mouse_y,
+                start_scroll_y,
+                max_y,
+                travel,
+            } => {
+                let next_y = (start_scroll_y + ((my - start_mouse_y) / travel.max(1.0)) * max_y)
+                    .clamp(0.0, max_y);
+                let cur = handle.offset();
+                handle.set_offset(gpui::point(cur.x, px(-next_y)));
+            }
+            ResizeDrag::ScrollbarH {
+                handle,
+                start_mouse_x,
+                start_scroll_x,
+                max_x,
+                travel,
+            } => {
+                let next_x = (start_scroll_x + ((mx - start_mouse_x) / travel.max(1.0)) * max_x)
+                    .clamp(0.0, max_x);
+                let cur = handle.offset();
+                handle.set_offset(gpui::point(px(-next_x), cur.y));
             }
         }
         cx.notify();
@@ -1105,10 +1129,22 @@ impl MistelApp {
                             {
                                 tab.dirty = true;
                                 tab.parsed = Some(mistel_runtime::editor::parse(&tab.source.value));
+                                let (line, _) = tab.source.line_col();
+                                crate::text_input::ensure_line_visible(
+                                    &tab.source_vscroll,
+                                    line,
+                                    22.0,
+                                );
                             }
                         }
                         Some(crate::state::InputId::ProjectsFileEditor) => {
                             self.state.projects_ui.file_dirty = true;
+                            let (line, _) = self.state.projects_ui.file_editor.line_col();
+                            crate::text_input::ensure_line_visible(
+                                &self.state.projects_ui.file_editor_vscroll,
+                                line,
+                                22.0,
+                            );
                         }
                         _ => {}
                     }
@@ -1116,6 +1152,32 @@ impl MistelApp {
                     cx.notify();
                 }
                 crate::text_input::KeyOutcome::CursorMoved => {
+                    match active_input {
+                        Some(crate::state::InputId::EditorSource) => {
+                            if let Some(tab) = self
+                                .state
+                                .editor_ui
+                                .tabs
+                                .get(self.state.editor_ui.active_tab)
+                            {
+                                let (line, _) = tab.source.line_col();
+                                crate::text_input::ensure_line_visible(
+                                    &tab.source_vscroll,
+                                    line,
+                                    22.0,
+                                );
+                            }
+                        }
+                        Some(crate::state::InputId::ProjectsFileEditor) => {
+                            let (line, _) = self.state.projects_ui.file_editor.line_col();
+                            crate::text_input::ensure_line_visible(
+                                &self.state.projects_ui.file_editor_vscroll,
+                                line,
+                                22.0,
+                            );
+                        }
+                        _ => {}
+                    }
                     self.state.reset_caret_blink();
                     cx.notify();
                 }
@@ -1762,6 +1824,40 @@ impl Render for MistelApp {
                     .bottom(px(if in_shell { 38.0 } else { 18.0 }))
                     .child(banner),
             );
+        }
+
+        let need_editor_measure = in_shell
+            && f32::from(window.viewport_size().height) > 60.0
+            && match self.state.screen {
+                ScreenId::Projects
+                    if self.state.projects_ui.project.is_some()
+                        && !self.state.projects_ui.release_studio_open
+                        && self.state.projects_ui.workspace_tab == WorkspaceTab::FilePreview
+                        && self.state.projects_ui.file_editor.line_count() > 1 =>
+                {
+                    f32::from(
+                        self.state
+                            .projects_ui
+                            .file_editor_vscroll
+                            .bounds()
+                            .size
+                            .height,
+                    ) < 1.0
+                }
+                ScreenId::Editor if !self.state.editor_ui.form_mode => self
+                    .state
+                    .editor_ui
+                    .tabs
+                    .get(self.state.editor_ui.active_tab)
+                    .is_some_and(|t| {
+                        t.source.line_count() > 1
+                            && f32::from(t.source_vscroll.bounds().size.height) < 1.0
+                    }),
+                _ => false,
+            };
+        if need_editor_measure {
+            let entity = cx.entity_id();
+            window.on_next_frame(move |_, cx| cx.notify(entity));
         }
 
         let _ = mistel_mark;

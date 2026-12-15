@@ -323,6 +323,8 @@ pub struct EditorTab {
     pub title: String,
     pub dirty: bool,
     pub source: TextField,
+    pub source_vscroll: gpui::ScrollHandle,
+    pub source_hscroll: gpui::ScrollHandle,
     pub parsed: Option<Parsed>,
     pub selected_cheat: usize,
     pub check: Option<Check>,
@@ -358,6 +360,8 @@ impl EditorTab {
             source: TextField::new("Write .mncf source...")
                 .multiline()
                 .with_value(sample),
+            source_vscroll: gpui::ScrollHandle::new(),
+            source_hscroll: gpui::ScrollHandle::new(),
             parsed,
             selected_cheat: 0,
             check: None,
@@ -500,11 +504,34 @@ impl Default for DevicesUiState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum ResizeDrag {
-    Inspector { start_x: f32, start_w: f32 },
-    Explorer { start_x: f32, start_w: f32 },
-    Drawer { start_y: f32, start_h: f32 },
+    Inspector {
+        start_x: f32,
+        start_w: f32,
+    },
+    Explorer {
+        start_x: f32,
+        start_w: f32,
+    },
+    Drawer {
+        start_y: f32,
+        start_h: f32,
+    },
+    ScrollbarV {
+        handle: gpui::ScrollHandle,
+        start_mouse_y: f32,
+        start_scroll_y: f32,
+        max_y: f32,
+        travel: f32,
+    },
+    ScrollbarH {
+        handle: gpui::ScrollHandle,
+        start_mouse_x: f32,
+        start_scroll_x: f32,
+        max_x: f32,
+        travel: f32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -618,6 +645,8 @@ pub struct ProjectsUiState {
     pub open_file: Option<String>,
     pub file_preview: String,
     pub file_editor: TextField,
+    pub file_editor_vscroll: gpui::ScrollHandle,
+    pub file_editor_hscroll: gpui::ScrollHandle,
     pub file_dirty: bool,
     pub file_external_conflict: bool,
     pub file_saved_flash: bool,
@@ -704,6 +733,8 @@ impl Default for ProjectsUiState {
             open_file: None,
             file_preview: String::new(),
             file_editor: TextField::new("Select a file on the left to edit...").multiline(),
+            file_editor_vscroll: gpui::ScrollHandle::new(),
+            file_editor_hscroll: gpui::ScrollHandle::new(),
             file_dirty: false,
             file_external_conflict: false,
             file_saved_flash: false,
@@ -1560,6 +1591,8 @@ impl MistelState {
                     source: TextField::new("Write .mncf source...")
                         .multiline()
                         .with_value(ft.text),
+                    source_vscroll: gpui::ScrollHandle::new(),
+                    source_hscroll: gpui::ScrollHandle::new(),
                     parsed,
                     selected_cheat: 0,
                     check: None,

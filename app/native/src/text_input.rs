@@ -4,8 +4,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
-    div, prelude::*, px, App, ClipboardItem, Div, ElementId, KeyDownEvent, SharedString, Stateful,
-    Window,
+    div, prelude::*, px, App, ClipboardItem, Div, ElementId, KeyDownEvent, MouseButton,
+    MouseDownEvent, ScrollHandle, SharedString, Stateful, Window,
 };
 
 use crate::theme::Palette;
@@ -440,6 +440,53 @@ impl TextField {
 }
 
 type LineFocusCb = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
+type ScrollNotifyCb = Rc<dyn Fn(&mut App)>;
+type StartScrollDragCb = Rc<dyn Fn(f32, f32, f32, f32, &mut Window, &mut App)>;
+
+/// Computes `(thumb_offset, thumb_len, travel)` along one axis, or `None` if no overflow.
+pub fn scrollbar_thumb_metrics(
+    view_len: f32,
+    max_offset: f32,
+    scroll_pos: f32,
+    track_pad: f32,
+    min_thumb: f32,
+) -> Option<(f32, f32, f32)> {
+    if max_offset <= 0.5 || view_len <= 1.0 {
+        return None;
+    }
+    let content_len = view_len + max_offset;
+    let track_len = (view_len - track_pad * 2.0).max(min_thumb);
+    let thumb_len = ((view_len / content_len) * track_len).clamp(min_thumb, track_len);
+    let travel = (track_len - thumb_len).max(0.0);
+    let clamped_pos = scroll_pos.clamp(0.0, max_offset);
+    let thumb_offset = if max_offset > 0.0 {
+        (clamped_pos / max_offset) * travel
+    } else {
+        0.0
+    };
+    Some((thumb_offset, thumb_len, travel))
+}
+
+/// Scrolls `vscroll` vertically just enough to keep `line` visible inside the viewport.
+pub fn ensure_line_visible(vscroll: &ScrollHandle, line: usize, row_height: f32) {
+    let view_h = f32::from(vscroll.bounds().size.height);
+    let max_y = f32::from(vscroll.max_offset().y).max(0.0);
+    if view_h <= row_height || max_y <= 0.5 {
+        return;
+    }
+    let line_top = (line as f32) * row_height;
+    let line_bot = line_top + row_height;
+    let cur = vscroll.offset();
+    let scroll_y = (-f32::from(cur.y)).clamp(0.0, max_y);
+    if line_top < scroll_y {
+        vscroll.set_offset(gpui::point(cur.x, px(-line_top.clamp(0.0, max_y))));
+    } else if line_bot > scroll_y + view_h {
+        vscroll.set_offset(gpui::point(
+            cur.x,
+            px(-(line_bot - view_h).clamp(0.0, max_y)),
+        ));
+    }
+}
 
 /// Renders an editorial `.fld` single-line text field with subtle leaf focus accent and caret.
 #[allow(clippy::too_many_arguments)]
@@ -536,7 +583,8 @@ pub fn render_text_field(
 }
 
 /// Renders a clean, edge-to-edge line-numbered code editor with pinned gutter, horizontal
-/// scroll for long non-wrapping lines, blinking caret, active-line highlight, and `Ln / Col` bar.
+/// scroll for long non-wrapping lines, interactive vertical/horizontal scrollbars,
+/// blinking caret, active-line highlight, and `Ln / Col` bar.
 #[allow(clippy::too_many_arguments)]
 pub fn render_code_editor(
     id_prefix: &'static str,
@@ -545,9 +593,19 @@ pub fn render_code_editor(
     mono_font: &SharedString,
     lang_label: &str,
     p: &Palette,
+    vscroll: &ScrollHandle,
+    hscroll: &ScrollHandle,
+    dragging_v: bool,
+    dragging_h: bool,
     on_focus_line: impl Fn(usize, usize, &mut Window, &mut App) + 'static,
+    on_scroll_notify: impl Fn(&mut App) + 'static,
+    on_start_vdrag: impl Fn(f32, f32, f32, f32, &mut Window, &mut App) + 'static,
+    on_start_hdrag: impl Fn(f32, f32, f32, f32, &mut Window, &mut App) + 'static,
 ) -> Div {
     let cb: LineFocusCb = Rc::new(on_focus_line);
+    let notify_cb: ScrollNotifyCb = Rc::new(on_scroll_notify);
+    let start_vdrag: StartScrollDragCb = Rc::new(on_start_vdrag);
+    let start_hdrag: StartScrollDragCb = Rc::new(on_start_hdrag);
     let (cur_line, cur_col) = field.line_col();
     let raw_lines: Vec<&str> = field.value.split('\n').collect();
     let total_lines = raw_lines.len().max(1);
@@ -676,13 +734,18 @@ pub fn render_code_editor(
             .on_click(move |_, window, cx| cb_tail(tail_line, tail_col, window, cx)),
     );
 
+    let notify_wheel_v = Rc::clone(&notify_cb);
+    let notify_wheel_h = Rc::clone(&notify_cb);
     let rows_scroll = div()
         .id((id_prefix, 0usize))
         .flex_1()
         .min_h_0()
-        .w_full()
+        .min_w_0()
+        .h_full()
         .bg(p.paper)
         .overflow_y_scroll()
+        .track_scroll(vscroll)
+        .on_scroll(move |_, _, cx| notify_wheel_v(cx))
         .font_family(mono_font.clone())
         .child(
             div()
@@ -698,11 +761,178 @@ pub fn render_code_editor(
                         .flex_1()
                         .min_w_0()
                         .overflow_x_scroll()
+                        .track_scroll(hscroll)
+                        .on_scroll(move |_, _, cx| notify_wheel_h(cx))
                         .flex()
                         .flex_row()
                         .child(code_inner),
                 ),
         );
+
+    let v_bounds = vscroll.bounds();
+    let view_h = f32::from(v_bounds.size.height);
+    let max_y = f32::from(vscroll.max_offset().y).max(0.0);
+    let scroll_y = (-f32::from(vscroll.offset().y)).clamp(0.0, max_y);
+
+    let mut v_rail = div()
+        .id((id_prefix, 910_000usize))
+        .w(px(12.0))
+        .h_full()
+        .flex_none()
+        .bg(p.wash)
+        .border_l_1()
+        .border_color(p.rule)
+        .relative();
+
+    if let Some((thumb_top, thumb_h, travel)) =
+        scrollbar_thumb_metrics(view_h, max_y, scroll_y, 3.0, 28.0)
+    {
+        let vs_track = vscroll.clone();
+        let drag_track = Rc::clone(&start_vdrag);
+        let vs_thumb = vscroll.clone();
+        let drag_thumb = Rc::clone(&start_vdrag);
+        let thumb_bg = if dragging_v { p.leaf } else { p.rule2 };
+        let thumb_hover = if dragging_v { p.leaf } else { p.ink3 };
+
+        v_rail = v_rail
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+                let rel_y =
+                    (f32::from(ev.position.y) - f32::from(v_bounds.top()) - 3.0 - thumb_h * 0.5)
+                        .clamp(0.0, travel);
+                let next_y = if travel > 0.0 {
+                    (rel_y / travel) * max_y
+                } else {
+                    0.0
+                };
+                let cur = vs_track.offset();
+                vs_track.set_offset(gpui::point(cur.x, px(-next_y)));
+                drag_track(f32::from(ev.position.y), next_y, max_y, travel, window, cx);
+            })
+            .child(
+                div()
+                    .id((id_prefix, 910_001usize))
+                    .absolute()
+                    .left(px(3.0))
+                    .top(px(3.0 + thumb_top))
+                    .w(px(6.0))
+                    .h(px(thumb_h))
+                    .rounded(px(3.0))
+                    .bg(thumb_bg)
+                    .hover(move |s| s.bg(thumb_hover))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        let cur_y = (-f32::from(vs_thumb.offset().y)).clamp(0.0, max_y);
+                        drag_thumb(f32::from(ev.position.y), cur_y, max_y, travel, window, cx);
+                    }),
+            );
+    }
+
+    let editor_body = div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_row()
+        .child(rows_scroll)
+        .child(v_rail);
+
+    let h_bounds = hscroll.bounds();
+    let view_w = f32::from(h_bounds.size.width);
+    let max_x = f32::from(hscroll.max_offset().x).max(0.0);
+    let scroll_x = (-f32::from(hscroll.offset().x)).clamp(0.0, max_x);
+    let h_bar = scrollbar_thumb_metrics(view_w, max_x, scroll_x, 3.0, 32.0).map(
+        |(thumb_left, thumb_w, travel)| {
+            let hs_track = hscroll.clone();
+            let drag_track = Rc::clone(&start_hdrag);
+            let hs_thumb = hscroll.clone();
+            let drag_thumb = Rc::clone(&start_hdrag);
+            let thumb_bg = if dragging_h { p.leaf } else { p.rule2 };
+            let thumb_hover = if dragging_h { p.leaf } else { p.ink3 };
+
+            div()
+                .w_full()
+                .h(px(10.0))
+                .flex_none()
+                .bg(p.wash)
+                .border_t_1()
+                .border_color(p.rule)
+                .flex()
+                .flex_row()
+                .child(
+                    div()
+                        .w(px(50.0))
+                        .h_full()
+                        .flex_none()
+                        .bg(p.wash)
+                        .border_r_1()
+                        .border_color(p.rule),
+                )
+                .child(
+                    div()
+                        .id((id_prefix, 920_000usize))
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .relative()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+                            let rel_x = (f32::from(ev.position.x)
+                                - f32::from(h_bounds.left())
+                                - 3.0
+                                - thumb_w * 0.5)
+                                .clamp(0.0, travel);
+                            let next_x = if travel > 0.0 {
+                                (rel_x / travel) * max_x
+                            } else {
+                                0.0
+                            };
+                            let cur = hs_track.offset();
+                            hs_track.set_offset(gpui::point(px(-next_x), cur.y));
+                            drag_track(f32::from(ev.position.x), next_x, max_x, travel, window, cx);
+                        })
+                        .child(
+                            div()
+                                .id((id_prefix, 920_001usize))
+                                .absolute()
+                                .top(px(2.0))
+                                .left(px(3.0 + thumb_left))
+                                .h(px(6.0))
+                                .w(px(thumb_w))
+                                .rounded(px(3.0))
+                                .bg(thumb_bg)
+                                .hover(move |s| s.bg(thumb_hover))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    move |ev: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        let cur_x =
+                                            (-f32::from(hs_thumb.offset().x)).clamp(0.0, max_x);
+                                        drag_thumb(
+                                            f32::from(ev.position.x),
+                                            cur_x,
+                                            max_x,
+                                            travel,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(12.0))
+                        .h_full()
+                        .flex_none()
+                        .bg(p.wash)
+                        .border_l_1()
+                        .border_color(p.rule),
+                )
+        },
+    );
 
     let trunc_banner = if total_lines > shown_lines {
         Some(
@@ -763,7 +993,8 @@ pub fn render_code_editor(
         .flex()
         .flex_col()
         .bg(p.paper)
-        .child(rows_scroll)
+        .child(editor_body)
+        .when_some(h_bar, |d, hb| d.child(hb))
         .when_some(trunc_banner, |d, b| d.child(b))
         .child(status_bar)
 }
@@ -825,5 +1056,24 @@ mod tests {
         assert_eq!(f.cursor, 6);
         f.move_word_right();
         assert_eq!(f.cursor, 13);
+    }
+
+    #[test]
+    fn scrollbar_thumb_metrics_computes_bounds_and_clamps() {
+        assert!(scrollbar_thumb_metrics(400.0, 0.0, 0.0, 3.0, 28.0).is_none());
+        assert!(scrollbar_thumb_metrics(0.0, 200.0, 0.0, 3.0, 28.0).is_none());
+
+        let (top0, h0, tr0) = scrollbar_thumb_metrics(400.0, 400.0, 0.0, 3.0, 28.0).unwrap();
+        assert_eq!(top0, 0.0);
+        assert!((h0 - 197.0).abs() < 0.01);
+        assert!((tr0 - 197.0).abs() < 0.01);
+
+        let (mid, _, _) = scrollbar_thumb_metrics(400.0, 400.0, 200.0, 3.0, 28.0).unwrap();
+        assert!((mid - tr0 * 0.5).abs() < 0.01);
+
+        let (bot, h_min, tr_min) =
+            scrollbar_thumb_metrics(200.0, 10_000.0, 12_000.0, 3.0, 28.0).unwrap();
+        assert_eq!(h_min, 28.0);
+        assert!((bot - tr_min).abs() < 0.01);
     }
 }

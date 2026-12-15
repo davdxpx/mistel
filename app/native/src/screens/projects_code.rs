@@ -17,7 +17,7 @@ use crate::icons::Icon;
 use crate::motion;
 use crate::screens::projects::refresh_export_preflight;
 use crate::setup::SegmentExt;
-use crate::state::{InputId, WorkspaceTab};
+use crate::state::{InputId, ResizeDrag, WorkspaceTab};
 use crate::text_input::{render_code_editor, render_text_field};
 use crate::theme::{DensityMetrics, Palette};
 
@@ -200,6 +200,15 @@ pub fn load_project_file_into_editor(app: &mut MistelApp, proj_dir: &Path, rel: 
     app.state.projects_ui.open_file = Some(clean_rel);
     app.state.projects_ui.file_preview = text.clone();
     app.state.projects_ui.file_editor.set_value(text);
+    app.state.projects_ui.file_editor.set_line_col(0, 0);
+    app.state
+        .projects_ui
+        .file_editor_vscroll
+        .set_offset(gpui::point(px(0.0), px(0.0)));
+    app.state
+        .projects_ui
+        .file_editor_hscroll
+        .set_offset(gpui::point(px(0.0), px(0.0)));
     app.state.projects_ui.file_dirty = false;
     app.state.projects_ui.file_external_conflict = false;
     app.state.projects_ui.file_saved_flash = false;
@@ -536,6 +545,11 @@ pub fn render_tab_file(
 
     let lang = lang_label_for_rel(&full.to_string_lossy());
     let entity_click = cx.entity().downgrade();
+    let entity_wheel = cx.entity().downgrade();
+    let entity_vdrag = cx.entity().downgrade();
+    let entity_hdrag = cx.entity().downgrade();
+    let dragging_v = matches!(app.state.active_drag, Some(ResizeDrag::ScrollbarV { .. }));
+    let dragging_h = matches!(app.state.active_drag, Some(ResizeDrag::ScrollbarH { .. }));
     let editor_view = render_code_editor(
         "proj-file-editor",
         &app.state.projects_ui.file_editor,
@@ -543,6 +557,10 @@ pub fn render_tab_file(
         mono,
         lang,
         p,
+        &app.state.projects_ui.file_editor_vscroll,
+        &app.state.projects_ui.file_editor_hscroll,
+        dragging_v,
+        dragging_h,
         move |line, col, window, cx| {
             let _ = entity_click.update(cx, |this, cx| {
                 let focus = this.focus_handle.clone();
@@ -550,6 +568,37 @@ pub fn render_tab_file(
                 this.state.active_input = Some(InputId::ProjectsFileEditor);
                 this.state.projects_ui.file_editor.set_line_col(line, col);
                 this.state.reset_caret_blink();
+                cx.notify();
+            });
+        },
+        move |cx| {
+            let _ = entity_wheel.update(cx, |_, cx| {
+                cx.notify();
+            });
+        },
+        move |start_mouse_y, start_scroll_y, max_y, travel, _, cx| {
+            let _ = entity_vdrag.update(cx, |this, cx| {
+                let handle = this.state.projects_ui.file_editor_vscroll.clone();
+                this.state.active_drag = Some(ResizeDrag::ScrollbarV {
+                    handle,
+                    start_mouse_y,
+                    start_scroll_y,
+                    max_y,
+                    travel,
+                });
+                cx.notify();
+            });
+        },
+        move |start_mouse_x, start_scroll_x, max_x, travel, _, cx| {
+            let _ = entity_hdrag.update(cx, |this, cx| {
+                let handle = this.state.projects_ui.file_editor_hscroll.clone();
+                this.state.active_drag = Some(ResizeDrag::ScrollbarH {
+                    handle,
+                    start_mouse_x,
+                    start_scroll_x,
+                    max_x,
+                    travel,
+                });
                 cx.notify();
             });
         },
