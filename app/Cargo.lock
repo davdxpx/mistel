@@ -4098,7 +4098,7 @@ dependencies = [
 
 [[package]]
 name = "mistel-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -4109,7 +4109,7 @@ dependencies = [
 
 [[package]]
 name = "mistel-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "mistel-core",
  "mistel-runtime",
@@ -4120,7 +4120,7 @@ dependencies = [
 
 [[package]]
 name = "mistel-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -4137,7 +4137,7 @@ dependencies = [
 
 [[package]]
 name = "mistel-runtime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dirs 7.0.0",
  "minisign-verify",
@@ -4156,7 +4156,7 @@ dependencies = [
 
 [[package]]
 name = "mistel-tauri-legacy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "miniz_oxide 0.8.9",
  "mistel-core",
