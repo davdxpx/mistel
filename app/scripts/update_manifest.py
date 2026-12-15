@@ -1,10 +1,10 @@
 """update_manifest.py <folder> <tag> [<repo>]: the latest.json of an app release, read by the in-app updater.
 
-Takes the installers in <folder> and their .sig files (made by the Tauri bundler, or offline with
-`tauri signer sign`) and writes <folder>/latest.json, with one entry per installer kind
-(windows-x86_64-nsis, linux-x86_64-deb, ...) and one per system for older clients. Writes nothing when no
-installer is signed (the release is then signed offline, see RELEASING.md), and refuses a release where only some are.
-<repo> defaults to $GITHUB_REPOSITORY, else davdxpx/mistel.
+Takes the native mistel-app installers/archives in <folder> and their offline minisign .sig files
+(made with `minisign -S`) and writes <folder>/latest.json, with one entry per installer kind
+(windows-x86_64-nsis, linux-x86_64-deb, ...) and one per system (`windows-x86_64`, `linux-x86_64`).
+Writes nothing when no installer is signed (see RELEASING.md), and refuses a release where only
+some are. <repo> defaults to $GITHUB_REPOSITORY, else davdxpx/mistel.
 """
 import json
 import os
