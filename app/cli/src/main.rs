@@ -7,9 +7,12 @@ mod commands;
 mod mcp;
 mod output;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use mistel_core::agent::AgentContext;
+use mistel_core::lab::LabRegistry;
+use mistel_runtime::{device, settings, studio, AppPaths};
 
 use cli::{
     exit_code, parse_global_args, render_command_help, render_group_help, render_root_help,
@@ -17,8 +20,18 @@ use cli::{
 };
 use output::{print_error, OutputContext, Terminal};
 
+fn default_agent_context() -> AgentContext {
+    let paths = AppPaths::resolve();
+    let cfg = settings::load(&paths.config_dir).unwrap_or_default();
+    let managed = device::install::managed_dir(&paths.data_dir);
+    let (_, adb_status) =
+        studio::resolve_studio_adb_status(cfg.adb_path.as_deref(), Some(&managed));
+    let adb_path = adb_status.path.map(PathBuf::from);
+    AgentContext::with_lab(LabRegistry::with_adb_path(adb_path))
+}
+
 fn run_mcp_stdio() -> ExitCode {
-    let ctx = AgentContext::default();
+    let ctx = default_agent_context();
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     match mcp::serve_stdio(&ctx, stdin.lock(), stdout.lock()) {
@@ -103,7 +116,7 @@ fn run(args: &[String]) -> ExitCode {
         if spec.path == ["mcp"] {
             return run_mcp_stdio();
         }
-        let ctx = AgentContext::default();
+        let ctx = default_agent_context();
         return commands::dispatch_matched(matched_path, remaining, &specs, &ctx, &out);
     }
 

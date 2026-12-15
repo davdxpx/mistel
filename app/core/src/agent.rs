@@ -773,20 +773,44 @@ fn recomp_env_schema(extra: Vec<(&str, Value)>, required: Vec<&str>) -> Value {
     })
 }
 
-fn resolve_agent_config_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("MISTEL_CONFIG_DIR").filter(|s| !s.is_empty()) {
+const DESKTOP_APP_CONFIG_ID: &str = "io.github.davdxpx.mistel";
+
+fn pick_config_subdir(base: &Path) -> PathBuf {
+    let desktop = base.join(DESKTOP_APP_CONFIG_ID);
+    let legacy = base.join("mistel");
+    if !desktop.join("recomp-env.toml").is_file() && legacy.join("recomp-env.toml").is_file() {
+        return legacy;
+    }
+    desktop
+}
+
+fn resolve_agent_config_dir_with(
+    mistel_cfg: Option<&std::ffi::OsStr>,
+    appdata: Option<&std::ffi::OsStr>,
+    xdg: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    if let Some(p) = mistel_cfg.filter(|s| !s.is_empty()) {
         return PathBuf::from(p);
     }
-    if let Some(p) = std::env::var_os("APPDATA").filter(|s| !s.is_empty()) {
-        return PathBuf::from(p).join("mistel");
+    if let Some(p) = appdata.filter(|s| !s.is_empty()) {
+        return pick_config_subdir(Path::new(p));
     }
-    if let Some(p) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
-        return PathBuf::from(p).join("mistel");
+    if let Some(p) = xdg.filter(|s| !s.is_empty()) {
+        return pick_config_subdir(Path::new(p));
     }
-    if let Some(p) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|s| !s.is_empty()) {
-        return PathBuf::from(p).join(".config").join("mistel");
+    if let Some(p) = home.filter(|s| !s.is_empty()) {
+        return pick_config_subdir(&PathBuf::from(p).join(".config"));
     }
     std::env::temp_dir().join("mistel")
+}
+
+fn resolve_agent_config_dir() -> PathBuf {
+    let mistel_cfg = std::env::var_os("MISTEL_CONFIG_DIR");
+    let appdata = std::env::var_os("APPDATA");
+    let xdg = std::env::var_os("XDG_CONFIG_HOME");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    resolve_agent_config_dir_with(mistel_cfg.as_deref(), appdata.as_deref(), xdg.as_deref(), home.as_deref())
 }
 
 fn resolve_agent_engines_dir(config_dir: &Path) -> PathBuf {
@@ -1769,6 +1793,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(compat["ok"], true);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resolve_agent_config_dir_prefers_desktop_id_and_respects_override() {
+        let dir = std::env::temp_dir().join(format!("mistel-agent-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = dir.join("appdata");
+        std::fs::create_dir_all(&base).unwrap();
+
+        let explicit = dir.join("custom");
+        assert_eq!(
+            resolve_agent_config_dir_with(Some(explicit.as_os_str()), Some(base.as_os_str()), None, None),
+            explicit
+        );
+        assert_eq!(
+            resolve_agent_config_dir_with(None, Some(base.as_os_str()), None, None),
+            base.join(DESKTOP_APP_CONFIG_ID)
+        );
+
+        let legacy_dir = base.join("mistel");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join("recomp-env.toml"), "active_engine = \"peanuts\"\n").unwrap();
+        assert_eq!(resolve_agent_config_dir_with(None, Some(base.as_os_str()), None, None), legacy_dir);
+
+        let desktop_dir = base.join(DESKTOP_APP_CONFIG_ID);
+        std::fs::create_dir_all(&desktop_dir).unwrap();
+        std::fs::write(desktop_dir.join("recomp-env.toml"), "active_engine = \"peanuts\"\n").unwrap();
+        assert_eq!(resolve_agent_config_dir_with(None, Some(base.as_os_str()), None, None), desktop_dir);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
