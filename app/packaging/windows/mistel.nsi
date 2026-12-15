@@ -1,6 +1,7 @@
 ; Native GPUI Mistel installer for Windows (per-user, no administrator rights required).
 Unicode True
 !include "MUI2.nsh"
+!include "LogicLib.nsh"
 
 !ifndef VERSION
   !define VERSION "0.3.0"
