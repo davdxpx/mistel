@@ -27,7 +27,7 @@ name = "Moon jump"
 
 function New-Cheat($name) {
   $f = Join-Path $demo $name
-  Set-Content -Encoding utf8 $f $cheat
+  [IO.File]::WriteAllText($f, $cheat, [Text.UTF8Encoding]::new($false))
   $f
 }
 
@@ -44,6 +44,22 @@ function Wait-Tab($leafName) {
   $false
 }
 
+function Show-OpenDiagnostics($proc) {
+  if ($proc) {
+    $alive = Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue
+    Write-Host "diag: mistel-app PID $($proc.ProcessId) alive=$([bool]$alive)"
+  }
+  if (Test-Path $dataDir) {
+    $items = Get-ChildItem -Force $dataDir | ForEach-Object { "$($_.Name) ($($_.Length)B)" }
+    Write-Host "diag: dataDir ($dataDir): $($items -join ', ')"
+  } else {
+    Write-Host "diag: dataDir missing: $dataDir"
+  }
+  if (Test-Path $tabsFile) {
+    Write-Host "diag: open_tabs.json:`n$(Get-Content -Raw -Encoding utf8 $tabsFile)"
+  }
+}
+
 function Check-Opens($exe) {
   $id = Get-Random
   $first = New-Cheat "lumen-drift-$id.mncf"
@@ -56,10 +72,14 @@ function Check-Opens($exe) {
     if ($proc) { break }
   }
   Check ($proc -and $proc.ExecutablePath -eq $exe) "opening a .mncf starts $exe with the file"
-  Check (Wait-Tab (Split-Path -Leaf $first)) 'first .mncf recorded in open_tabs.json'
+  $firstRecorded = Wait-Tab (Split-Path -Leaf $first)
+  if (-not $firstRecorded) { Show-OpenDiagnostics $proc }
+  Check $firstRecorded 'first .mncf recorded in open_tabs.json'
   $p = Start-Process $second -PassThru
   Check ($p -and $p.WaitForExit(30000)) 'second .mncf handed off to running window and exited'
-  Check (Wait-Tab (Split-Path -Leaf $second)) 'second .mncf recorded in open_tabs.json'
+  $secondRecorded = Wait-Tab (Split-Path -Leaf $second)
+  if (-not $secondRecorded) { Show-OpenDiagnostics $proc }
+  Check $secondRecorded 'second .mncf recorded in open_tabs.json'
   Check (Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue) 'mistel-app is still running'
   Stop-Process -Id $proc.ProcessId -Force
   Start-Sleep 2
