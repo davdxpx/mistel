@@ -278,34 +278,20 @@ jobs:
         working-directory: app
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: app/package-lock.json
-      - name: WebKitGTK and the other Linux libraries of Tauri
+      - name: GPUI X11/Wayland/Vulkan system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev libfontconfig1-dev libssl-dev pkg-config libwayland-dev
       - name: Rust stable with rustfmt and Clippy
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
-      - name: Interface packages and the app icons
-        run: |
-          npm ci
-          npm run icons
-      - name: Interface checks, tests and build
-        run: |
-          npm run check
-          npm test
-          npm run build
       - name: Formatting, Clippy and tests
         run: |
-          cargo fmt --check
-          cargo clippy --all-targets --locked -- -D warnings
-          cargo test --locked
-      - name: The app, built without bundling
-        run: npx tauri build --no-bundle
+          cargo fmt -p mistel-core -p mistel-runtime -p mistel-cli -p mistel-app -- --check
+          cargo clippy -p mistel-core -p mistel-runtime -p mistel-cli -p mistel-app --all-targets --locked -- -D warnings
+          cargo test -p mistel-core -p mistel-runtime -p mistel-cli -p mistel-app --locked
+      - name: Release binaries (mistel-app and mistel CLI)
+        run: cargo build --release --locked -p mistel-app -p mistel-cli
 
   app-version:
     name: Mistel app, one version everywhere

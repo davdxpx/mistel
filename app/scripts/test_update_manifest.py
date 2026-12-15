@@ -53,6 +53,26 @@ class ManifestTest(unittest.TestCase):
             'linux-x86_64', 'linux-x86_64-appimage', 'linux-x86_64-deb', 'linux-x86_64-rpm',
             'windows-x86_64', 'windows-x86_64-msi', 'windows-x86_64-nsis'])
 
+    def test_native_gpui_setup_and_deb_populate_plain_targets(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        f = Path(d.name)
+        native_files = [
+            'Mistel_0.3.0_x64-setup.exe',
+            'Mistel_0.3.0_x64-portable.zip',
+            'Mistel_0.3.0_amd64.deb',
+            'Mistel_0.3.0-linux-x86_64.tar.gz',
+        ]
+        for name in native_files + ['mistel-0.3.0-windows-x86_64.zip', 'mistel-0.3.0-linux-x86_64.tar.gz']:
+            (f / name).write_bytes(b'data')
+        for name in native_files:
+            (f / f'{name}.sig').write_text(f'sig:{name}\n')
+        m = manifest(f, 'app-v0.3.0', 'davdxpx/mistel', '2026-12-15T10:00:00Z')
+        self.assertEqual(m['version'], '0.3.0')
+        self.assertEqual(m['platforms']['windows-x86_64'], m['platforms']['windows-x86_64-nsis'])
+        self.assertEqual(m['platforms']['linux-x86_64'], m['platforms']['linux-x86_64-deb'])
+        self.assertNotIn('mistel-0.3.0-windows-x86_64.zip', str(m))
+
 
 if __name__ == '__main__':
     unittest.main()

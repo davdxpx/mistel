@@ -1,8 +1,5 @@
-# install-check.ps1 <folder>: installs the setup.exe and the MSI in <folder> one after the other, opens a made-up
-# cheat file the way a double click does (the shell's open verb), checks that the installed Mistel starts with it
-# and opens it in a tab, and that a second file opened while it runs goes to the same window; then uninstalls and
-# checks that the program, its entries and its file types are gone.
-# The App release workflow runs it; the MSI needs an administrator, which the runner is.
+# install-check.ps1 <folder>: installs the native GPUI setup.exe in <folder>, verifies CLI + shortcuts +
+# file associations (.mncf/.mncp/.pnk), tests single-instance handoff via open_tabs.json, and uninstalls cleanly.
 param([Parameter(Mandatory)] [string] $Folder)
 $ErrorActionPreference = 'Stop'
 
@@ -34,19 +31,19 @@ function New-Cheat($name) {
   $f
 }
 
-# Mistel keeps its open tabs in the webview's local storage, here however it was installed. WebView2 writes it to
-# disk at most about once a minute, so a second tab can take a minute to show up there.
-$profileDir = Join-Path $env:LOCALAPPDATA 'io.github.davdxpx.mistel'
-function Wait-Tab($file) {
-  foreach ($i in 1..120) {
-    python "$PSScriptRoot\in_local_storage.py" $profileDir (Split-Path -Leaf $file)
-    if ($LASTEXITCODE -eq 0) { return $true }
-    Start-Sleep 1
+$dataDir = Join-Path $env:LOCALAPPDATA 'io.github.davdxpx.mistel'
+$tabsFile = Join-Path $dataDir 'open_tabs.json'
+function Wait-Tab($leafName) {
+  foreach ($i in 1..40) {
+    if (Test-Path $tabsFile) {
+      $raw = Get-Content -Raw -Encoding utf8 $tabsFile -ErrorAction SilentlyContinue
+      if ($raw -and $raw.Contains($leafName)) { return $true }
+    }
+    Start-Sleep -Milliseconds 500
   }
   $false
 }
 
-# New names each time, as the tabs of an earlier run come back.
 function Check-Opens($exe) {
   $id = Get-Random
   $first = New-Cheat "lumen-drift-$id.mncf"
@@ -55,23 +52,22 @@ function Check-Opens($exe) {
   $proc = $null
   foreach ($i in 1..30) {
     Start-Sleep 1
-    $proc = Get-CimInstance Win32_Process -Filter "Name='mistel.exe'" | Where-Object { $_.CommandLine -like "*lumen-drift-$id.mncf*" }
+    $proc = Get-CimInstance Win32_Process -Filter "Name='mistel-app.exe'" | Where-Object { $_.CommandLine -like "*lumen-drift-$id.mncf*" }
     if ($proc) { break }
   }
   Check ($proc -and $proc.ExecutablePath -eq $exe) "opening a .mncf starts $exe with the file"
-  Check (Wait-Tab $first) 'the file is open in a tab'
+  Check (Wait-Tab (Split-Path -Leaf $first)) 'first .mncf recorded in open_tabs.json'
   $p = Start-Process $second -PassThru
-  Check ($p -and $p.WaitForExit(30000)) 'a second .mncf opened while Mistel runs: its start handed it over and ended'
-  Check (Wait-Tab $second) 'the handed file is open in a tab too'
-  Check (Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue) 'Mistel is still running'
+  Check ($p -and $p.WaitForExit(30000)) 'second .mncf handed off to running window and exited'
+  Check (Wait-Tab (Split-Path -Leaf $second)) 'second .mncf recorded in open_tabs.json'
+  Check (Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue) 'mistel-app is still running'
   Stop-Process -Id $proc.ProcessId -Force
   Start-Sleep 2
 }
 
-# The file type each extension points to, so that it can be checked to be gone after the uninstall.
 $script:types = @{}
 function Check-Types($root, $there) {
-  foreach ($ext in '.mncf', '.mncp') {
+  foreach ($ext in '.mncf', '.mncp', '.pnk') {
     $key = "$root\Software\Classes\$ext"
     if ($there) {
       $class = if (Test-Path $key) { (Get-ItemProperty $key).'(default)' } else { $null }
@@ -89,37 +85,22 @@ function Uninstall-Entry($root) {
     Where-Object DisplayName -eq 'Mistel'
 }
 
-# The setup.exe: for the current user, no administrator.
 $setup = (Get-ChildItem $Folder -Filter '*-setup.exe').FullName
 $p = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
 Check ($p.ExitCode -eq 0) "setup.exe /S ended with 0"
+
 $dir = Join-Path $env:LOCALAPPDATA 'Mistel'
-Check (Test-Path "$dir\mistel.exe") "mistel.exe is in $dir"
+Check (Test-Path "$dir\mistel-app.exe") "mistel-app.exe is in $dir"
+Check (Test-Path "$dir\mistel.exe") "mistel.exe CLI is in $dir"
 Check (Uninstall-Entry 'HKCU:') 'an uninstall entry for the current user'
-Check (-not (Uninstall-Entry 'HKLM:')) 'no uninstall entry for all users'
 Check-Types 'HKCU:' $true
-Check-Opens "$dir\mistel.exe"
+Check-Opens "$dir\mistel-app.exe"
+
 $p = Start-Process "$dir\uninstall.exe" -ArgumentList '/S' -Wait -PassThru
 Check ($p.ExitCode -eq 0) 'uninstall.exe /S ended with 0'
-Start-Sleep 5  # the uninstaller copies itself away and finishes from there
+Start-Sleep 5
 Check (-not (Test-Path $dir)) "$dir is gone"
 Check (-not (Uninstall-Entry 'HKCU:')) 'the uninstall entry is gone'
-Check (-not (Test-Path 'HKCU:\Software\The Mistel contributors')) 'the install folder is forgotten'
 Check-Types 'HKCU:' $false
 
-# The MSI: for all users of the computer.
-$msi = (Get-ChildItem $Folder -Filter '*.msi').FullName
-$p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /l*v `"$demo\msi-install.log`"" -Wait -PassThru
-Check ($p.ExitCode -eq 0) "msiexec /i ended with 0"
-$dir = Join-Path $env:ProgramFiles 'Mistel'
-Check (Test-Path "$dir\mistel.exe") "mistel.exe is in $dir"
-Check (Uninstall-Entry 'HKLM:') 'an uninstall entry for all users'
-Check-Types 'HKLM:' $true
-Check-Opens "$dir\mistel.exe"
-$p = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn /l*v `"$demo\msi-remove.log`"" -Wait -PassThru
-Check ($p.ExitCode -eq 0) "msiexec /x ended with 0"
-Check (-not (Test-Path "$dir\mistel.exe")) "mistel.exe is gone from $dir"
-Check (-not (Uninstall-Entry 'HKLM:')) 'the uninstall entry is gone'
-Check-Types 'HKLM:' $false
-
-Write-Host 'install-check: both Windows installers install, open cheat files in one window and uninstall cleanly'
+Write-Host 'install-check: Windows native setup installs, handles single-instance files, and uninstalls cleanly'

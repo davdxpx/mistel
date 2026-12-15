@@ -16,7 +16,8 @@ from pathlib import Path
 APP = Path(__file__).resolve().parent.parent
 SEMVER = re.compile(r'\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?')
 CARGO = re.compile(r'(\[workspace\.package\][^\[]*?\nversion = ")([^"]*)(")')
-LOCK_PACKAGES = ('mistel-app', 'mistel-core', 'mistel-runtime', 'mistel-cli', 'mistel-tauri-legacy')
+CORE_PACKAGES = ('mistel-app', 'mistel-core', 'mistel-runtime', 'mistel-cli')
+OPTIONAL_LOCK_PACKAGES = ('mistel-tauri-legacy',)
 
 
 def lock_rx(pkg):
@@ -40,20 +41,27 @@ def version(app=APP):
 
 def copies(app=APP):
     """Every place that carries the version, with what it says there."""
-    pkg = json.loads(read(app / 'package.json'))
-    lock = json.loads(read(app / 'package-lock.json'))
     lock_text = read(app / 'Cargo.lock')
-    tauri = json.loads(read(app / 'src-tauri' / 'tauri.conf.json'))
-    out = {
-        'package.json': pkg.get('version'),
-        'package-lock.json': lock.get('version'),
-        'package-lock.json packages[""]': lock.get('packages', {}).get('', {}).get('version'),
+    out = {}
+    if (app / 'package.json').is_file():
+        pkg = json.loads(read(app / 'package.json'))
+        out['package.json'] = pkg.get('version')
+    if (app / 'package-lock.json').is_file():
+        lock = json.loads(read(app / 'package-lock.json'))
+        out['package-lock.json'] = lock.get('version')
+        out['package-lock.json packages[""]'] = lock.get('packages', {}).get('', {}).get('version')
+    tauri_conf = app / 'src-tauri' / 'tauri.conf.json'
+    if tauri_conf.is_file():
+        tauri = json.loads(read(tauri_conf))
         # Tauri reads Cargo's version while tauri.conf.json has none; a version there would be a second source.
-        'src-tauri/tauri.conf.json': tauri.get('version', version(app)),
-    }
-    for name in LOCK_PACKAGES:
+        out['src-tauri/tauri.conf.json'] = tauri.get('version', version(app))
+    for name in CORE_PACKAGES:
         m = lock_rx(name).search(lock_text)
         out[f'Cargo.lock {name}'] = m.group(2) if m else None
+    for name in OPTIONAL_LOCK_PACKAGES:
+        m = lock_rx(name).search(lock_text)
+        if m:
+            out[f'Cargo.lock {name}'] = m.group(2)
     return out
 
 
@@ -76,13 +84,19 @@ def set_version(new, app=APP):
         raise SystemExit('app/Cargo.toml: the version line is missing')
     write(app / 'Cargo.toml', CARGO.sub(lambda m: m.group(1) + new + m.group(3), cargo_text, count=1))
     lock_text = read(app / 'Cargo.lock')
-    for pkg in LOCK_PACKAGES:
+    for pkg in CORE_PACKAGES:
         rx = lock_rx(pkg)
         if not rx.search(lock_text):
             raise SystemExit(f'app/Cargo.lock: the {pkg} version line is missing')
         lock_text = rx.sub(lambda m: m.group(1) + new + m.group(3), lock_text, count=1)
+    for pkg in OPTIONAL_LOCK_PACKAGES:
+        rx = lock_rx(pkg)
+        if rx.search(lock_text):
+            lock_text = rx.sub(lambda m: m.group(1) + new + m.group(3), lock_text, count=1)
     write(app / 'Cargo.lock', lock_text)
     for name in ('package.json', 'package-lock.json'):
+        if not (app / name).is_file():
+            continue
         data = json.loads(read(app / name))
         data['version'] = new
         if name == 'package-lock.json':

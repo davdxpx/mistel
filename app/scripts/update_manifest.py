@@ -18,12 +18,18 @@ from urllib.parse import quote
 KINDS = [
     ('-setup.exe', 'windows', 'nsis'),
     ('.msi', 'windows', 'msi'),
+    ('-portable.zip', 'windows', 'portable'),
     ('.AppImage', 'linux', 'appimage'),
     ('.deb', 'linux', 'deb'),
     ('.rpm', 'linux', 'rpm'),
+    ('-linux-x86_64.tar.gz', 'linux', 'tarball'),
+    ('-linux-aarch64.tar.gz', 'linux', 'tarball'),
 ]
-# What a client gets that looks for {os}-{arch} only.
-PLAIN = {'windows': 'nsis', 'linux': 'appimage'}
+# Ordered fallback preference for plain {os}-{arch} entries.
+PLAIN_ORDER = {
+    'windows': ('nsis', 'portable', 'msi'),
+    'linux': ('appimage', 'deb', 'tarball', 'rpm'),
+}
 
 
 def arch(name):
@@ -35,8 +41,13 @@ def arch(name):
     raise SystemExit(f'{name}: no architecture in the file name')
 
 
+def is_cli_archive(name):
+    return name.startswith('mistel-') and (name.endswith('.zip') or name.endswith('.tar.gz'))
+
+
 def manifest(folder, tag, repo, now):
     installers = [(f, system, kind) for f in sorted(Path(folder).iterdir())
+                  if not is_cli_archive(f.name)
                   for end, system, kind in KINDS if f.name.endswith(end)]
     signed = [i for i in installers if i[0].with_name(i[0].name + '.sig').is_file()]
     if not signed:
@@ -45,6 +56,7 @@ def manifest(folder, tag, repo, now):
         missing = sorted({f.name for f, _, _ in installers} - {f.name for f, _, _ in signed})
         raise SystemExit(f'not every installer is signed, missing: {", ".join(missing)}')
     platforms = {}
+    plain_candidates = {}
     for f, system, kind in signed:
         entry = {
             'signature': f.with_name(f.name + '.sig').read_text(encoding='utf-8').strip(),
@@ -52,8 +64,12 @@ def manifest(folder, tag, repo, now):
         }
         target = f'{system}-{arch(f.name)}'
         platforms[f'{target}-{kind}'] = entry
-        if PLAIN[system] == kind:
-            platforms[target] = entry
+        plain_candidates.setdefault((target, system), {})[kind] = entry
+    for (target, system), by_kind in plain_candidates.items():
+        for pref in PLAIN_ORDER.get(system, ()):
+            if pref in by_kind:
+                platforms[target] = by_kind[pref]
+                break
     return {
         'version': tag.removeprefix('app-v'),
         'notes': f'https://github.com/{repo}/releases/tag/{tag}',

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Mistel
+Comment=Native workbench for cheat authoring, kits, and recompilation
+Exec=mistel-app %F
+Icon=mistel
+Terminal=false
+Type=Application
+Categories=Development;Utility;
+MimeType=application/x-mncf;application/x-mncp;application/x-pnk;
+StartupWMClass=io.github.davdxpx.mistel
