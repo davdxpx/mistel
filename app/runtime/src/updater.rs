@@ -5,12 +5,13 @@
 //! progress with cancellation support.
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use minisign::SecretKeyBox;
 use minisign_verify::{PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 
@@ -204,6 +205,30 @@ fn decode_b64(input: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+fn encode_b64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// Parses a minisign public key stored either as raw minisign text, base64-encoded minisign text,
@@ -522,6 +547,275 @@ pub fn launch_verified_update(path: &Path) -> Result<String, String> {
     }
 }
 
+/// Decrypted maintainer secret key used for offline update signing (`mistel update sign`).
+pub struct UpdateSigningKey(minisign::SecretKey);
+
+/// Summary returned by [`sign_release_dir`] after signing installers and writing `latest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedReleaseSummary {
+    pub tag: String,
+    pub version: String,
+    pub manifest_path: PathBuf,
+    pub signed_files: Vec<String>,
+    pub platforms: Vec<String>,
+}
+
+/// Ordered candidate locations checked when `--key` is omitted on `mistel update sign`.
+pub fn default_update_key_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(env_key) = std::env::var("MISTEL_UPDATE_KEY") {
+        let trimmed = env_key.trim();
+        if !trimmed.is_empty() {
+            out.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        out.push(home.join(".mistel").join("updater.key"));
+        out.push(home.join(".tauri").join("mistel-updater.key"));
+    }
+    out
+}
+
+/// Parses either standard minisign secret-key box text or base64-wrapped updater secret-key text
+/// and decrypts it with `password`.
+pub fn load_update_signing_key(
+    raw: &str,
+    password: Option<String>,
+) -> Result<UpdateSigningKey, String> {
+    let trimmed = raw.trim();
+    let box_text = if trimmed.contains("untrusted comment:") || trimmed.contains('\n') {
+        trimmed.to_string()
+    } else {
+        let bytes = decode_b64(trimmed)?;
+        String::from_utf8(bytes).map_err(|_| "Invalid secret key UTF-8 encoding".to_string())?
+    };
+    let sk_box = SecretKeyBox::from_string(&box_text)
+        .map_err(|e| format!("Invalid minisign secret key: {e}"))?;
+    let sk = sk_box
+        .into_secret_key(password)
+        .map_err(|e| format!("Could not unlock update signing key: {e}"))?;
+    Ok(UpdateSigningKey(sk))
+}
+
+/// Signs raw installer bytes and returns base64-encoded minisign `.sig` contents compatible with
+/// both Mistel's native updater and legacy `0.2.0` clients.
+pub fn sign_update_bytes(
+    key: &UpdateSigningKey,
+    file_name: &str,
+    version: &str,
+    data: &[u8],
+) -> Result<String, String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let trusted_comment = format!("timestamp:{ts}\tfile:{file_name}\tversion:{version}");
+    let pk = minisign::PublicKey::from_secret_key(&key.0)
+        .map_err(|e| format!("Could not derive public key from signing key: {e}"))?;
+    let sig_box = minisign::sign(
+        Some(&pk),
+        &key.0,
+        std::io::Cursor::new(data),
+        Some(&trusted_comment),
+        None,
+    )
+    .map_err(|e| format!("Could not sign {file_name}: {e}"))?;
+    let sig_b64 = encode_b64(sig_box.into_string().as_bytes());
+    let pk_text = pk
+        .to_box()
+        .map_err(|e| format!("Could not encode public key: {e}"))?
+        .into_string();
+    verify_minisign_payload(&pk_text, data, &sig_b64)?;
+    Ok(sig_b64)
+}
+
+fn installer_kind_for_name(name: &str) -> Option<(&'static str, &'static str)> {
+    const KINDS: &[(&str, &str, &str)] = &[
+        ("-setup.exe", "windows", "nsis"),
+        (".msi", "windows", "msi"),
+        ("-portable.zip", "windows", "portable"),
+        (".AppImage", "linux", "appimage"),
+        (".deb", "linux", "deb"),
+        (".rpm", "linux", "rpm"),
+        ("-linux-x86_64.tar.gz", "linux", "tarball"),
+        ("-linux-aarch64.tar.gz", "linux", "tarball"),
+    ];
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("mistel-") && (lower.ends_with(".zip") || lower.ends_with(".tar.gz")) {
+        return None;
+    }
+    KINDS
+        .iter()
+        .find(|(suffix, _, _)| name.ends_with(suffix))
+        .map(|(_, os, kind)| (*os, *kind))
+}
+
+fn installer_arch_for_name(name: &str) -> Result<&'static str, String> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("aarch64") || lower.contains("arm64") {
+        Ok("aarch64")
+    } else if lower.contains("x64") || lower.contains("amd64") || lower.contains("x86_64") {
+        Ok("x86_64")
+    } else {
+        Err(format!("{name}: no architecture in installer filename"))
+    }
+}
+
+fn percent_encode_asset_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn format_utc_rfc3339(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (UTC).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Signs every Mistel installer archive/binary inside `dir`, writes `.sig` files beside each
+/// installer, and generates `latest.json` for `tag` (`app-vX.Y.Z`) under `repo`.
+pub fn sign_release_dir(
+    dir: &Path,
+    tag: &str,
+    repo: &str,
+    key: &UpdateSigningKey,
+) -> Result<SignedReleaseSummary, String> {
+    if !dir.is_dir() {
+        return Err(format!("Release folder does not exist: {}", dir.display()));
+    }
+    let trimmed_tag = tag.trim();
+    if !trimmed_tag.starts_with("app-v") || trimmed_tag.len() <= 5 {
+        return Err(format!(
+            "Tag must start with `app-v` followed by a version (got {trimmed_tag:?})"
+        ));
+    }
+    let version = trimmed_tag.trim_start_matches("app-v").to_string();
+
+    let mut entries: Vec<(PathBuf, String, &'static str, &'static str)> = Vec::new();
+    let rd =
+        std::fs::read_dir(dir).map_err(|e| format!("Could not read {}: {e}", dir.display()))?;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if let Some((os, kind)) = installer_kind_for_name(&name) {
+            entries.push((path, name, os, kind));
+        }
+    }
+    entries.sort_by(|a, b| a.1.cmp(&b.1));
+    if entries.is_empty() {
+        return Err(format!(
+            "No signable Mistel installers found in {}",
+            dir.display()
+        ));
+    }
+
+    let mut platforms = BTreeMap::new();
+    let mut plain_candidates: BTreeMap<
+        (String, &'static str),
+        BTreeMap<&'static str, PlatformAsset>,
+    > = BTreeMap::new();
+    let mut signed_files = Vec::new();
+
+    for (path, name, os, kind) in entries {
+        let arch = installer_arch_for_name(&name)?;
+        let bytes =
+            std::fs::read(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        let signature = sign_update_bytes(key, &name, &version, &bytes)?;
+        let sig_path = path.with_file_name(format!("{name}.sig"));
+        std::fs::write(&sig_path, format!("{signature}\n"))
+            .map_err(|e| format!("Could not write {}: {e}", sig_path.display()))?;
+
+        let asset = PlatformAsset {
+            signature,
+            url: format!(
+                "https://github.com/{repo}/releases/download/{trimmed_tag}/{}",
+                percent_encode_asset_name(&name)
+            ),
+        };
+        let target = format!("{os}-{arch}");
+        platforms.insert(format!("{target}-{kind}"), asset.clone());
+        plain_candidates
+            .entry((target, os))
+            .or_default()
+            .insert(kind, asset);
+        signed_files.push(name);
+    }
+
+    for ((target, os), by_kind) in plain_candidates {
+        let order: &[&str] = match os {
+            "windows" => &["nsis", "portable", "msi"],
+            "linux" => &["appimage", "deb", "tarball", "rpm"],
+            _ => &[],
+        };
+        for &pref in order {
+            if let Some(asset) = by_kind.get(pref) {
+                platforms.insert(target, asset.clone());
+                break;
+            }
+        }
+    }
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let manifest = LatestManifest {
+        version: version.clone(),
+        notes: Some(format!(
+            "https://github.com/{repo}/releases/tag/{trimmed_tag}"
+        )),
+        pub_date: Some(format_utc_rfc3339(now_secs)),
+        platforms,
+    };
+    let mut json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("Could not serialize latest.json: {e}"))?;
+    json.push('\n');
+    let manifest_path = dir.join("latest.json");
+    std::fs::write(&manifest_path, json.as_bytes())
+        .map_err(|e| format!("Could not write {}: {e}", manifest_path.display()))?;
+
+    let platform_keys = manifest.platforms.keys().cloned().collect();
+    Ok(SignedReleaseSummary {
+        tag: trimmed_tag.to_string(),
+        version,
+        manifest_path,
+        signed_files,
+        platforms: platform_keys,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,5 +905,64 @@ mod tests {
         assert!(!is_safe_update_filename("dir\\file.exe"));
         let missing = std::env::temp_dir().join("mistel-nonexistent-installer.exe");
         assert!(launch_verified_update(&missing).is_err());
+    }
+
+    #[test]
+    fn offline_signing_signs_installers_and_writes_latest_manifest() {
+        let kp = minisign::KeyPair::generate_encrypted_keypair(
+            minisign::KeyAlgorithm::Ed25519,
+            Some("test-pass".to_string()),
+        )
+        .unwrap();
+        let sk_box = kp.sk.to_box(None).unwrap().into_string();
+        let sk_wrapped = encode_b64(sk_box.as_bytes());
+        let pk_box = kp.pk.to_box().unwrap().into_string();
+
+        let _k1 = load_update_signing_key(&sk_box, Some("test-pass".to_string()))
+            .expect("raw minisign key unlocks");
+        let k2 = load_update_signing_key(&sk_wrapped, Some("test-pass".to_string()))
+            .expect("base64-wrapped key unlocks");
+        assert!(load_update_signing_key(&sk_wrapped, Some("wrong-pass".to_string())).is_err());
+
+        let root = std::env::temp_dir().join(format!("mistel-sign-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let setup = root.join("Mistel_0.3.0_x64-setup.exe");
+        let portable = root.join("Mistel_0.3.0_x64-portable.zip");
+        let deb = root.join("Mistel_0.3.0_amd64.deb");
+        let linux_tar = root.join("Mistel_0.3.0-linux-x86_64.tar.gz");
+        let cli_zip = root.join("mistel-0.3.0-windows-x86_64.zip");
+        for (p, data) in [
+            (&setup, b"setup-payload".as_slice()),
+            (&portable, b"portable-payload".as_slice()),
+            (&deb, b"deb-payload".as_slice()),
+            (&linux_tar, b"tarball-payload".as_slice()),
+            (&cli_zip, b"cli-zip-payload".as_slice()),
+        ] {
+            std::fs::write(p, data).unwrap();
+        }
+
+        let summary = sign_release_dir(&root, "app-v0.3.0", "davdxpx/mistel", &k2).unwrap();
+        assert_eq!(summary.version, "0.3.0");
+        assert_eq!(summary.signed_files.len(), 4);
+        assert!(!cli_zip
+            .with_file_name("mistel-0.3.0-windows-x86_64.zip.sig")
+            .exists());
+
+        let manifest_raw = std::fs::read_to_string(&summary.manifest_path).unwrap();
+        let manifest: LatestManifest = serde_json::from_str(&manifest_raw).unwrap();
+        assert_eq!(manifest.platforms.len(), 6);
+        assert_eq!(
+            manifest.platforms["windows-x86_64"].url,
+            "https://github.com/davdxpx/mistel/releases/download/app-v0.3.0/Mistel_0.3.0_x64-setup.exe"
+        );
+
+        let setup_sig =
+            std::fs::read_to_string(root.join("Mistel_0.3.0_x64-setup.exe.sig")).unwrap();
+        verify_minisign_payload(&pk_box, b"setup-payload", &setup_sig)
+            .expect("generated signature verifies cleanly");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

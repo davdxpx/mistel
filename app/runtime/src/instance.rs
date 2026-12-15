@@ -238,6 +238,26 @@ pub fn load_open_tabs(data_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Returns `true` on Windows when the CLI binary owns its own transient console window (e.g.
+/// double-clicked, launched from an older `0.2.0` shortcut, or relaunched by an older updater).
+pub fn is_sole_console_process() -> bool {
+    #[cfg(windows)]
+    {
+        use std::io::IsTerminal;
+        use windows_sys::Win32::System::Console::GetConsoleProcessList;
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            return false;
+        }
+        let mut pids = [0u32; 4];
+        let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
+        count == 1
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

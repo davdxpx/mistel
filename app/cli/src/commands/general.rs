@@ -1,13 +1,17 @@
 //! System commands: command catalog, shell completion, version metadata, and MCP spec.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use mistel_core::agent::AgentContext;
+use mistel_runtime::updater::{
+    default_update_key_candidates, load_update_signing_key, sign_release_dir,
+};
 use serde_json::{json, Value};
 
 use crate::cli::{
     exit_code, generate_completion, ArgSpec, CommandSpec, FlagKind, FlagSpec, Group, Locality,
-    EXIT_OK, EXIT_USAGE,
+    EXIT_FAIL, EXIT_OK, EXIT_USAGE,
 };
 use crate::output::{
     print_blocks, print_error, print_json_value, Block, Cell, Column, OutputContext, OutputFormat,
@@ -25,6 +29,39 @@ const COMPLETION_ARGS: &[ArgSpec] = &[ArgSpec::required(
     "shell",
     "Target shell: bash, zsh, fish, or powershell",
 )];
+
+const UPDATE_SIGN_ARGS: &[ArgSpec] = &[ArgSpec::required(
+    "dir",
+    "Directory containing downloaded Mistel release installers",
+)];
+
+const UPDATE_SIGN_FLAGS: &[FlagSpec] = &[
+    FlagSpec::option(
+        "tag",
+        Some('t'),
+        "app-vX.Y.Z",
+        "Release tag matching the downloaded installers",
+    ),
+    FlagSpec::option(
+        "key",
+        Some('k'),
+        "path",
+        "Path to the offline updater signing key (defaults to ~/.mistel/updater.key)",
+    ),
+    FlagSpec::option_default(
+        "repo",
+        None,
+        "owner/name",
+        "davdxpx/mistel",
+        "GitHub repository slug for manifest download URLs",
+    ),
+    FlagSpec::option(
+        "password-env",
+        None,
+        "VAR",
+        "Read the updater key password from this environment variable",
+    ),
+];
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -79,6 +116,20 @@ pub fn specs() -> Vec<CommandSpec> {
             flags: &[],
             examples: &["mistel mcp"],
         },
+        CommandSpec {
+            path: &["update", "sign"],
+            aliases: &[&["release", "sign-update"]],
+            group: Group::System,
+            summary: "Sign downloaded release installers offline and generate latest.json",
+            description: "Signs Mistel Windows/Linux installers in <dir> with the offline maintainer key, writes .sig files beside them, and generates latest.json without Node or external signing tools.",
+            locality: Locality::Offline,
+            args: UPDATE_SIGN_ARGS,
+            flags: UPDATE_SIGN_FLAGS,
+            examples: &[
+                "mistel update sign ~/mistel-app-v0.3.0 --tag app-v0.3.0",
+                "mistel update sign ./dist --tag app-v0.3.0 --key ~/.mistel/updater.key",
+            ],
+        },
     ]
 }
 
@@ -91,6 +142,7 @@ pub fn dispatch(
     match path {
         ["completion"] => Some(dispatch_completion(&specs(), args, out)),
         ["version"] => Some(dispatch_version(args, out)),
+        ["update", "sign"] | ["release", "sign-update"] => Some(dispatch_update_sign(args, out)),
         _ => None,
     }
 }
@@ -269,6 +321,197 @@ fn dispatch_version(args: &[&str], out: &OutputContext) -> ExitCode {
         return run_version(&json_out);
     }
     run_version(out)
+}
+
+fn dispatch_update_sign(args: &[&str], out: &OutputContext) -> ExitCode {
+    let mut dir: Option<PathBuf> = None;
+    let mut tag: Option<String> = None;
+    let mut key_path: Option<PathBuf> = None;
+    let mut repo = "davdxpx/mistel".to_string();
+    let mut password_env = "MISTEL_UPDATE_KEY_PASSWORD".to_string();
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--json" => as_json = true,
+            "-t" | "--tag" => {
+                i += 1;
+                if i >= args.len() {
+                    print_error("update sign", "missing value for --tag", None, out);
+                    return exit_code(EXIT_USAGE);
+                }
+                tag = Some(args[i].to_string());
+            }
+            "-k" | "--key" => {
+                i += 1;
+                if i >= args.len() {
+                    print_error("update sign", "missing value for --key", None, out);
+                    return exit_code(EXIT_USAGE);
+                }
+                key_path = Some(PathBuf::from(args[i]));
+            }
+            "--repo" => {
+                i += 1;
+                if i >= args.len() {
+                    print_error("update sign", "missing value for --repo", None, out);
+                    return exit_code(EXIT_USAGE);
+                }
+                repo = args[i].to_string();
+            }
+            "--password-env" => {
+                i += 1;
+                if i >= args.len() {
+                    print_error("update sign", "missing value for --password-env", None, out);
+                    return exit_code(EXIT_USAGE);
+                }
+                password_env = args[i].to_string();
+            }
+            arg if arg.starts_with('-') => {
+                print_error("update sign", &format!("unknown flag {arg:?}"), None, out);
+                return exit_code(EXIT_USAGE);
+            }
+            arg => {
+                if dir.is_some() {
+                    print_error(
+                        "update sign",
+                        &format!("unexpected argument {arg:?}"),
+                        None,
+                        out,
+                    );
+                    return exit_code(EXIT_USAGE);
+                }
+                dir = Some(PathBuf::from(arg));
+            }
+        }
+        i += 1;
+    }
+
+    let Some(dir) = dir else {
+        print_error(
+            "update sign",
+            "missing <dir> containing downloaded installers",
+            None,
+            out,
+        );
+        return exit_code(EXIT_USAGE);
+    };
+    let Some(tag) = tag else {
+        print_error(
+            "update sign",
+            "missing required --tag app-vX.Y.Z",
+            None,
+            out,
+        );
+        return exit_code(EXIT_USAGE);
+    };
+
+    let resolved_key = if let Some(explicit) = key_path {
+        explicit
+    } else {
+        let candidates = default_update_key_candidates();
+        let Some(found) = candidates.iter().find(|p| p.is_file()).cloned() else {
+            let searched = candidates
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            print_error(
+                "update sign",
+                &format!("no updater signing key found (checked: {searched})"),
+                Some("Pass --key <path> or store your key at ~/.mistel/updater.key."),
+                out,
+            );
+            return exit_code(EXIT_FAIL);
+        };
+        found
+    };
+
+    let raw_key = match std::fs::read_to_string(&resolved_key) {
+        Ok(s) => s,
+        Err(e) => {
+            print_error(
+                "update sign",
+                &format!("could not read {}: {e}", resolved_key.display()),
+                None,
+                out,
+            );
+            return exit_code(EXIT_FAIL);
+        }
+    };
+
+    let password = if let Ok(pw) = std::env::var(&password_env) {
+        Some(pw)
+    } else {
+        match rpassword::prompt_password("Updater key password: ") {
+            Ok(pw) => Some(pw),
+            Err(e) => {
+                print_error(
+                    "update sign",
+                    &format!("could not read key password: {e}"),
+                    Some("Set MISTEL_UPDATE_KEY_PASSWORD or pass --password-env <VAR>."),
+                    out,
+                );
+                return exit_code(EXIT_FAIL);
+            }
+        }
+    };
+
+    let signing_key = match load_update_signing_key(&raw_key, password) {
+        Ok(k) => k,
+        Err(e) => {
+            print_error("update sign", &e, None, out);
+            return exit_code(EXIT_FAIL);
+        }
+    };
+
+    match sign_release_dir(&dir, &tag, &repo, &signing_key) {
+        Ok(summary) => {
+            if out.is_machine() || as_json {
+                let target_out = if out.is_machine() {
+                    *out
+                } else {
+                    OutputContext {
+                        format: OutputFormat::Json,
+                        ..*out
+                    }
+                };
+                print_json_value(&json!(summary), &target_out);
+            } else {
+                let rows: Vec<Vec<Cell>> = summary
+                    .signed_files
+                    .iter()
+                    .map(|name| vec![Cell::accent(name), Cell::ok(format!("{name}.sig"))])
+                    .collect();
+                let blocks = vec![
+                    Block::header_with_badge(
+                        "Signed Release Installers",
+                        Some(summary.manifest_path.display().to_string()),
+                        summary.tag,
+                        Tone::Ok,
+                    ),
+                    Block::Table {
+                        columns: vec![
+                            Column::new("Installer"),
+                            Column::new("Signature File").priority(1),
+                        ],
+                        rows,
+                        empty_message: None,
+                    },
+                    Block::Fields(vec![(
+                        "Platforms".to_string(),
+                        Cell::plain(summary.platforms.join(", ")),
+                    )]),
+                ];
+                print_blocks(&blocks, out);
+            }
+            exit_code(EXIT_OK)
+        }
+        Err(e) => {
+            print_error("update sign", &e, None, out);
+            exit_code(EXIT_FAIL)
+        }
+    }
 }
 
 pub fn run_version(out: &OutputContext) -> ExitCode {

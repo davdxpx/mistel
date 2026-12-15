@@ -27,7 +27,7 @@ install -m 755 "$bin_dir/mistel-app" "$stage/usr/bin/mistel-app"
 install -m 755 "$bin_dir/mistel" "$stage/usr/bin/mistel"
 install -m 644 "$here/Mistel.desktop" "$stage/usr/share/applications/Mistel.desktop"
 install -m 644 "$here/mistel.xml" "$stage/usr/share/mime/packages/mistel.xml"
-install -m 644 "$repo_root/app/native/assets/mistel-logo.svg" \
+install -m 644 "$repo_root/app/packaging/icons/mistel-icon.svg" \
   "$stage/usr/share/icons/hicolor/scalable/apps/mistel.svg"
 
 cat > "$stage/DEBIAN/control" <<EOF
@@ -52,6 +52,9 @@ fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
 EOF
 chmod 755 "$stage/DEBIAN/postinst"
 
@@ -63,6 +66,9 @@ if command -v update-mime-database >/dev/null 2>&1; then
 fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
 fi
 EOF
 chmod 755 "$stage/DEBIAN/postrm"

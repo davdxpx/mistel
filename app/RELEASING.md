@@ -41,16 +41,17 @@ python app/scripts/version.py check app-v0.3.0
    git tag -a app-v<version> origin/main -m "Mistel <version>"
    git push origin app-v<version>
    ```
-5. Sign the release installers offline with your maintainer minisign key, generate `latest.json`, and upload signatures + manifest to the draft release:
+5. Sign the release installers offline with the native `mistel update sign` command (no Node, Tauri CLI, or external `minisign` binary needed), generating `.sig` files and `latest.json` directly:
    ```bash
    tag=app-v<version>
    out="$HOME/mistel-$tag"
    GODEBUG=tlsmlkem=0 gh release download "$tag" -R davdxpx/mistel -D "$out" \
-     -p '*-setup.exe' -p '*-portable.zip' -p '*.deb' -p 'Mistel_*linux*.tar.gz'
-   for f in "$out"/*; do minisign -S -s ~/.minisign/mistel-updater.key -m "$f"; done
-   python app/scripts/update_manifest.py "$out" "$tag"
-   GODEBUG=tlsmlkem=0 gh release upload "$tag" -R davdxpx/mistel "$out"/*.sig "$out/latest.json"
+     -p 'Mistel_*_x64-setup.exe' -p 'Mistel_*_x64-portable.zip' \
+     -p 'Mistel_*_amd64.deb' -p 'Mistel_*-linux-x86_64.tar.gz'
+   mistel update sign "$out" --tag "$tag" --key ~/.mistel/updater.key
+   GODEBUG=tlsmlkem=0 gh release upload "$tag" -R davdxpx/mistel --clobber "$out"/*.sig "$out/latest.json"
    ```
+   `mistel update sign` checks `$MISTEL_UPDATE_KEY`, `~/.mistel/updater.key`, and legacy `~/.tauri/mistel-updater.key` automatically, prompts once for the key password (or reads `$MISTEL_UPDATE_KEY_PASSWORD`), signs every installer in pure Rust, and writes `latest.json`.
 6. Publish the release with **Set as the latest release** enabled so `mistel-runtime::updater` resolves `releases/latest/download/latest.json`.
 
 ## In-app updater security

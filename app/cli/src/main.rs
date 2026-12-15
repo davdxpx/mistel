@@ -44,6 +44,17 @@ fn run_mcp_stdio() -> ExitCode {
 }
 
 fn run(args: &[String]) -> ExitCode {
+    if args.is_empty() && mistel_runtime::instance::is_sole_console_process() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let app_exe = dir.join("mistel-app.exe");
+                if app_exe.is_file() && std::process::Command::new(&app_exe).spawn().is_ok() {
+                    return exit_code(EXIT_OK);
+                }
+            }
+        }
+    }
+
     if args.len() == 1 && args[0] == "mcp" {
         return run_mcp_stdio();
     }

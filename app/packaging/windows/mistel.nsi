@@ -21,6 +21,10 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 !define MUI_ABORTWARNING
+!ifdef ICON_FILE
+  !define MUI_ICON "${ICON_FILE}"
+  !define MUI_UNICON "${ICON_FILE}"
+!endif
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -52,11 +56,14 @@ Section "Install"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
+  Delete "$SMPROGRAMS\Mistel.lnk"
   CreateDirectory "$SMPROGRAMS\Mistel"
   CreateShortcut "$SMPROGRAMS\Mistel\Mistel.lnk" "$INSTDIR\mistel-app.exe" "" "$INSTDIR\mistel-app.exe" 0
   CreateShortcut "$SMPROGRAMS\Mistel\Uninstall Mistel.lnk" "$INSTDIR\uninstall.exe"
+  CreateShortcut "$DESKTOP\Mistel.lnk" "$INSTDIR\mistel-app.exe" "" "$INSTDIR\mistel-app.exe" 0
 
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "Mistel"
+  WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\mistel-app.exe,0"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINST_KEY}" "Publisher" "David (davdxpx)"
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
@@ -67,9 +74,12 @@ Section "Install"
   !insertmacro REGISTER_EXT "mncf" "Mistel.mncf" "Mistel Cheat File"
   !insertmacro REGISTER_EXT "mncp" "Mistel.mncp" "Mistel Cheat Pack"
   !insertmacro REGISTER_EXT "pnk" "Mistel.pnk" "Peanuts Native Kit"
+  System::Call 'shell32.dll::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
 SectionEnd
 
 Section "Uninstall"
+  Delete "$DESKTOP\Mistel.lnk"
+  Delete "$SMPROGRAMS\Mistel.lnk"
   Delete "$SMPROGRAMS\Mistel\Mistel.lnk"
   Delete "$SMPROGRAMS\Mistel\Uninstall Mistel.lnk"
   RMDir "$SMPROGRAMS\Mistel"
@@ -84,4 +94,5 @@ Section "Uninstall"
   !insertmacro UNREGISTER_EXT "pnk" "Mistel.pnk"
 
   DeleteRegKey HKCU "${UNINST_KEY}"
+  System::Call 'shell32.dll::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
 SectionEnd

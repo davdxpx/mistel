@@ -113,6 +113,20 @@ $dir = Join-Path $env:LOCALAPPDATA 'Mistel'
 Check (Test-Path "$dir\mistel-app.exe") "mistel-app.exe is in $dir"
 Check (Test-Path "$dir\mistel.exe") "mistel.exe CLI is in $dir"
 Check (Uninstall-Entry 'HKCU:') 'an uninstall entry for the current user'
+
+$startLnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Mistel\Mistel.lnk'
+$desktopLnk = Join-Path $env:USERPROFILE 'Desktop\Mistel.lnk'
+$wsh = New-Object -ComObject WScript.Shell
+Check ((Test-Path $startLnk) -and ($wsh.CreateShortcut($startLnk).TargetPath -eq "$dir\mistel-app.exe")) 'Start Menu shortcut points to mistel-app.exe'
+Check ((Test-Path $desktopLnk) -and ($wsh.CreateShortcut($desktopLnk).TargetPath -eq "$dir\mistel-app.exe")) 'Desktop shortcut points to mistel-app.exe'
+
+$bytes = [IO.File]::ReadAllBytes("$dir\mistel-app.exe")
+$peOff = [BitConverter]::ToInt32($bytes, 0x3c)
+$magic = [BitConverter]::ToUInt16($bytes, $peOff + 24)
+$optOff = $peOff + 24 + $(if ($magic -eq 0x20b) { 112 } else { 96 })
+$rsrcSize = [BitConverter]::ToUInt32($bytes, $optOff + 2 * 8 + 4)
+Check ($rsrcSize -gt 8192) "mistel-app.exe embeds application icon resource ($rsrcSize bytes)"
+
 Check-Types 'HKCU:' $true
 Check-Opens "$dir\mistel-app.exe"
 
@@ -120,6 +134,8 @@ $p = Start-Process "$dir\uninstall.exe" -ArgumentList '/S' -Wait -PassThru
 Check ($p.ExitCode -eq 0) 'uninstall.exe /S ended with 0'
 Start-Sleep 5
 Check (-not (Test-Path $dir)) "$dir is gone"
+Check (-not (Test-Path $startLnk)) 'Start Menu shortcut is gone'
+Check (-not (Test-Path $desktopLnk)) 'Desktop shortcut is gone'
 Check (-not (Uninstall-Entry 'HKCU:')) 'the uninstall entry is gone'
 Check-Types 'HKCU:' $false
 
