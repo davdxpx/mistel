@@ -229,6 +229,7 @@ impl MistelApp {
                         this.state.set_mode(AppMode::Studio);
                         this.state.go_screen(ScreenId::Editor);
                         crate::screens::editor::sync_form_name(this);
+                        this.state.sync_open_tabs_session();
                         cx.notify();
                     }
                 });
@@ -253,6 +254,7 @@ impl MistelApp {
                             this.state.active_input = None;
                         }
                         crate::screens::editor::sync_form_name(this);
+                        this.state.sync_open_tabs_session();
                         cx.notify();
                     }
                 });

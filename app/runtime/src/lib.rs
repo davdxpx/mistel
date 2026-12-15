@@ -7,6 +7,7 @@ pub mod credits;
 pub mod device;
 pub mod editor;
 pub mod engines;
+pub mod instance;
 pub mod library;
 pub mod paths;
 pub mod port;

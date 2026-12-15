@@ -2170,6 +2170,18 @@ fn render_updates(
         }
     };
 
+    let downloaded_path = app.state.settings_ui.downloaded_update_path.clone();
+    let progress_line = app.state.settings_ui.update_progress.map(|(done, total)| {
+        let done_mb = done as f64 / (1024.0 * 1024.0);
+        match total {
+            Some(tot) if tot > 0 => {
+                let tot_mb = tot as f64 / (1024.0 * 1024.0);
+                format!("Downloading: {done_mb:.1} / {tot_mb:.1} MiB")
+            }
+            _ => format!("Downloading: {done_mb:.1} MiB"),
+        }
+    });
+
     let available_box = if let Some(UpdateCheckResult::Available {
         version,
         notes,
@@ -2184,32 +2196,56 @@ fn render_updates(
             .filter(|n| !n.trim().is_empty())
             .unwrap_or("No release notes included for this build.")
             .to_string();
+        let sub_line = match &progress_line {
+            Some(prog) => prog.clone(),
+            None => format!("Platform asset: {platform_key}"),
+        };
+        let mut actions = div().flex().items_center().gap_2().child(btn_icon(
+            "settings-upd-download",
+            Some(Icon::Update),
+            if installing {
+                "Downloading..."
+            } else {
+                "Download & Verify Update"
+            },
+            if downloaded_path.is_some() {
+                BtnVariant::Secondary
+            } else {
+                BtnVariant::Primary
+            },
+            None,
+            !can_download || installing,
+            p,
+            dm,
+            &mono,
+            cx.listener(|this, _, _, cx| {
+                this.trigger_update_download(cx);
+            }),
+        ));
+        if downloaded_path.is_some() {
+            actions = actions.child(btn_icon(
+                "settings-upd-launch",
+                Some(Icon::Play),
+                "Launch Installer",
+                BtnVariant::Primary,
+                None,
+                installing,
+                p,
+                dm,
+                &mono,
+                cx.listener(|this, _, _, cx| {
+                    this.launch_downloaded_update(cx);
+                }),
+            ));
+        }
 
         Some(
             rule_box(p)
                 .child(row_line_icon(
                     Some(Icon::Update),
                     format!("Mistel {version}"),
-                    format!("Platform asset: {platform_key}"),
-                    btn_icon(
-                        "settings-upd-download",
-                        Some(Icon::Update),
-                        if installing {
-                            "Downloading..."
-                        } else {
-                            "Download & Verify Update"
-                        },
-                        BtnVariant::Primary,
-                        None,
-                        !can_download || installing,
-                        p,
-                        dm,
-                        &mono,
-                        cx.listener(|this, _, _, cx| {
-                            this.trigger_update_download(cx);
-                        }),
-                    )
-                    .into_any_element(),
+                    sub_line,
+                    actions.into_any_element(),
                     p,
                     dm,
                 ))

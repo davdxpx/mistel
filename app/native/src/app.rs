@@ -17,8 +17,8 @@ use mistel_runtime::device::{self, Seen};
 use mistel_runtime::library::{self, Config as LibConfig};
 use mistel_runtime::settings::AppMode;
 use mistel_runtime::toolchain;
-use mistel_runtime::updater::{self, UpdateCheckResult};
-use mistel_runtime::AppPaths;
+use mistel_runtime::updater::{self, DownloadProgress, UpdateCheckResult};
+use mistel_runtime::{AppPaths, UpdateSchedule};
 
 use crate::assets::FontSet;
 use crate::components::{icon_segment, kbd_chip, toast_banner, Fit};
@@ -35,10 +35,19 @@ use crate::theme::{DensityMetrics, Palette};
 pub struct MistelApp {
     pub state: MistelState,
     pub focus_handle: FocusHandle,
+    _instance_guard: Option<mistel_runtime::instance::InstanceGuard>,
+    instance_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
 }
 
 impl MistelApp {
-    pub fn new(paths: AppPaths, fonts: FontSet, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        paths: AppPaths,
+        fonts: FontSet,
+        startup_paths: Vec<PathBuf>,
+        instance_guard: Option<mistel_runtime::instance::InstanceGuard>,
+        instance_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut state = MistelState::load(paths, fonts);
         if matches!(state.stage, AppStage::Shell) {
             let cfg = LibConfig {
@@ -58,7 +67,28 @@ impl MistelApp {
                     );
                 }
             }
+
+            let initial_screen = state.screen;
+            let initial_mode = state.settings.app_mode;
+            let saved_tabs = mistel_runtime::instance::load_open_tabs(&state.paths.data_dir);
+            if !saved_tabs.is_empty() {
+                for p in saved_tabs {
+                    state.open_file_in_editor(p);
+                }
+                if startup_paths.is_empty() {
+                    state.set_mode(initial_mode);
+                    state.screen = initial_screen;
+                }
+            }
         }
+        let mut opened_startup = false;
+        for p in startup_paths {
+            if state.open_external_path(p) {
+                opened_startup = true;
+            }
+        }
+        let run_startup_update_check = matches!(state.stage, AppStage::Shell)
+            && state.settings.update_schedule != UpdateSchedule::Manual;
         let focus_handle = cx.focus_handle();
 
         // Background watcher loop: streams console lines (~120ms when active), watches project tree (~1.2s) and ADB (~3.6s).
@@ -229,23 +259,30 @@ impl MistelApp {
         })
         .detach();
 
-        // Lightweight caret blink driver: solid for 530ms on activity, blinks at 530ms when idle.
+        // Lightweight caret blink & single-instance IPC driver.
         cx.spawn(async move |this, cx| {
             let mut last_vis = true;
             loop {
                 let res = this.update(cx, |app, cx| {
                     let focused = app.state.active_input.is_some() || app.state.palette_open;
                     let vis = app.state.caret_visible();
-                    if focused && vis != last_vis {
+                    let ipc_dirty = app.drain_instance_paths();
+                    if ipc_dirty || (focused && vis != last_vis) {
                         cx.notify();
                     }
-                    (focused, vis)
+                    (focused, vis, app.instance_rx.is_some())
                 });
-                let Ok((focused, vis)) = res else {
+                let Ok((focused, vis, has_ipc)) = res else {
                     break;
                 };
                 last_vis = if focused { vis } else { false };
-                let sleep_ms = if focused { 100 } else { 400 };
+                let sleep_ms = if focused {
+                    100
+                } else if has_ipc {
+                    200
+                } else {
+                    400
+                };
                 cx.background_executor()
                     .timer(Duration::from_millis(sleep_ms))
                     .await;
@@ -253,10 +290,48 @@ impl MistelApp {
         })
         .detach();
 
-        Self {
+        if run_startup_update_check {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.trigger_update_check(cx);
+                });
+            })
+            .detach();
+        }
+
+        let mut app = Self {
             state,
             focus_handle,
+            _instance_guard: instance_guard,
+            instance_rx,
+        };
+        if opened_startup && app.state.screen == ScreenId::Editor {
+            crate::screens::editor::sync_form_name(&mut app);
         }
+        app
+    }
+
+    pub fn drain_instance_paths(&mut self) -> bool {
+        let mut incoming = Vec::new();
+        if let Some(rx) = self.instance_rx.as_ref() {
+            while let Ok(batch) = rx.try_recv() {
+                incoming.extend(batch);
+            }
+        }
+        if incoming.is_empty() {
+            return false;
+        }
+        let mut opened = false;
+        for p in incoming {
+            if self.state.open_external_path(p) {
+                opened = true;
+            }
+        }
+        if opened && self.state.screen == ScreenId::Editor {
+            crate::screens::editor::sync_form_name(self);
+        }
+        opened
     }
 
     pub fn palette(&self, window: &Window) -> Palette {
@@ -734,6 +809,8 @@ impl MistelApp {
             return;
         }
         self.state.settings_ui.update_installing = true;
+        self.state.settings_ui.update_progress = Some((0, None));
+        self.state.settings_ui.downloaded_update_path = None;
         self.state
             .settings_ui
             .update_log
@@ -745,31 +822,71 @@ impl MistelApp {
         let guard_ctrl = self.state.update_install_ctrl.clone();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let _guard = guard_ctrl.begin()?;
-                    let bytes = updater::download_and_verify_blocking(
-                        &url,
-                        &pubkey_s,
-                        &signature,
-                        cancel,
-                        &|_| {},
-                    )?;
-                    let updates_dir = data_dir.join("updates");
-                    std::fs::create_dir_all(&updates_dir).map_err(|e| e.to_string())?;
-                    let file_name = url.rsplit('/').next().unwrap_or("mistel-update.bin");
-                    let dest = updates_dir.join(file_name);
-                    std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
-                    Ok::<_, String>(dest)
-                })
-                .await;
+            let (tx, rx) = std::sync::mpsc::channel::<DownloadProgress>();
+            let url_dl = url.clone();
+            let handle = cx.background_executor().spawn(async move {
+                let _guard = guard_ctrl.begin()?;
+                let bytes = updater::download_and_verify_blocking(
+                    &url_dl,
+                    &pubkey_s,
+                    &signature,
+                    cancel,
+                    &|prog| {
+                        let _ = tx.send(prog);
+                    },
+                )?;
+                let updates_dir = data_dir.join("updates");
+                std::fs::create_dir_all(&updates_dir).map_err(|e| e.to_string())?;
+                let candidate = url_dl
+                    .rsplit('/')
+                    .next()
+                    .and_then(|s| s.split('?').next())
+                    .unwrap_or("");
+                let file_name = if updater::is_safe_update_filename(candidate) {
+                    candidate
+                } else {
+                    "mistel-update.bin"
+                };
+                let dest = updates_dir.join(file_name);
+                std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+                Ok::<_, String>(dest)
+            });
 
+            loop {
+                let mut latest: Option<DownloadProgress> = None;
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(p) => latest = Some(p),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if let Some(p) = latest {
+                    let _ = this.update(cx, |app, cx| {
+                        app.state.settings_ui.update_progress = Some((p.done_bytes, p.total_bytes));
+                        cx.notify();
+                    });
+                }
+                if disconnected {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+            }
+
+            let res = handle.await;
             let _ = this.update(cx, |app, cx| {
                 app.state.settings_ui.update_installing = false;
+                app.state.settings_ui.update_progress = None;
                 match res {
                     Ok(dest) => {
-                        let msg = format!("Verified update saved to {}", dest.display());
+                        app.state.settings_ui.downloaded_update_path = Some(dest.clone());
+                        let msg = format!("Verified update ready at {}", dest.display());
                         app.state.settings_ui.update_log.push(msg.clone());
                         app.state.push_activity(Fit::Ok, "updater", msg.clone());
                         app.state.set_toast(Fit::Ok, msg);
@@ -788,6 +905,28 @@ impl MistelApp {
             });
         })
         .detach();
+    }
+
+    pub fn launch_downloaded_update(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.state.settings_ui.downloaded_update_path.clone() else {
+            self.state
+                .set_toast(Fit::Warn, "Download a verified update first.");
+            cx.notify();
+            return;
+        };
+        match updater::launch_verified_update(&path) {
+            Ok(msg) => {
+                self.state.settings_ui.update_log.push(msg.clone());
+                self.state.push_activity(Fit::Ok, "updater", msg.clone());
+                self.state.set_toast(Fit::Ok, msg);
+            }
+            Err(e) => {
+                self.state.settings_ui.update_log.push(e.clone());
+                self.state.push_activity(Fit::Bad, "updater", e.clone());
+                self.state.set_toast(Fit::Bad, e);
+            }
+        }
+        cx.notify();
     }
 
     pub fn run_palette_action(&mut self, id: &str, cx: &mut Context<Self>) {

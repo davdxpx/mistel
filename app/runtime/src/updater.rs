@@ -5,6 +5,8 @@
 //! progress with cancellation support.
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -448,6 +450,78 @@ pub fn download_and_verify_blocking(
     ))
 }
 
+/// Validates that an update filename extracted from a manifest URL has no traversal or control chars.
+pub fn is_safe_update_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.chars().any(char::is_control)
+}
+
+/// Launches a verified update installer or reveals archive bundles in the OS file manager.
+pub fn launch_verified_update(path: &Path) -> Result<String, String> {
+    if !path.is_file() {
+        return Err(format!("Update file not found: {}", path.display()));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("Refusing unsafe update path: {}", path.display()));
+    }
+
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    #[cfg(target_os = "windows")]
+    {
+        if name.ends_with(".exe") {
+            Command::new(path)
+                .spawn()
+                .map_err(|e| format!("Could not launch installer: {e}"))?;
+            return Ok(format!("Launched installer: {}", path.display()));
+        }
+        if name.ends_with(".msi") {
+            Command::new("msiexec")
+                .arg("/i")
+                .arg(path)
+                .spawn()
+                .map_err(|e| format!("Could not launch MSI installer: {e}"))?;
+            return Ok(format!("Launched MSI installer: {}", path.display()));
+        }
+        Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn()
+            .map_err(|e| format!("Could not reveal update archive: {e}"))?;
+        Ok(format!("Revealed update archive: {}", path.display()))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if name.ends_with(".appimage") {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(path)
+                .map_err(|e| e.to_string())?
+                .permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).map_err(|e| e.to_string())?;
+            Command::new(path)
+                .spawn()
+                .map_err(|e| format!("Could not launch AppImage: {e}"))?;
+            return Ok(format!("Launched AppImage: {}", path.display()));
+        }
+        let target_dir = path.parent().unwrap_or(path);
+        match Command::new("xdg-open").arg(target_dir).spawn() {
+            Ok(_) => Ok(format!("Opened update folder: {}", target_dir.display())),
+            Err(e) => Err(format!(
+                "Install the verified package from {} (could not open file manager: {e})",
+                path.display()
+            )),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,5 +599,17 @@ mod tests {
         assert!(g.begin().is_err());
         drop(a);
         assert!(g.begin().is_ok());
+    }
+
+    #[test]
+    fn update_filename_and_launch_guards_work() {
+        assert!(is_safe_update_filename("Mistel_0.3.0_x64-setup.exe"));
+        assert!(!is_safe_update_filename(""));
+        assert!(!is_safe_update_filename(".hidden"));
+        assert!(!is_safe_update_filename("../evil.exe"));
+        assert!(!is_safe_update_filename("dir/file.exe"));
+        assert!(!is_safe_update_filename("dir\\file.exe"));
+        let missing = std::env::temp_dir().join("mistel-nonexistent-installer.exe");
+        assert!(launch_verified_update(&missing).is_err());
     }
 }

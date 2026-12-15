@@ -825,6 +825,8 @@ pub struct SettingsUiState {
     pub toolchain_stage: Option<String>,
     pub toolchain_progress: (u64, u64),
     pub update_installing: bool,
+    pub update_progress: Option<(u64, Option<u64>)>,
+    pub downloaded_update_path: Option<PathBuf>,
     pub update_log: Vec<String>,
 }
 
@@ -841,6 +843,8 @@ impl Default for SettingsUiState {
             toolchain_stage: None,
             toolchain_progress: (0, 0),
             update_installing: false,
+            update_progress: None,
+            downloaded_update_path: None,
             update_log: Vec::new(),
         }
     }
@@ -1563,6 +1567,16 @@ impl MistelState {
         }
     }
 
+    pub fn sync_open_tabs_session(&self) {
+        let paths: Vec<PathBuf> = self
+            .editor_ui
+            .tabs
+            .iter()
+            .filter_map(|t| t.path.clone())
+            .collect();
+        mistel_runtime::instance::save_open_tabs(&self.paths.data_dir, &paths);
+    }
+
     pub fn open_file_in_editor(&mut self, path: PathBuf) {
         if let Some(pos) = self
             .editor_ui
@@ -1599,10 +1613,90 @@ impl MistelState {
                 });
                 self.editor_ui.active_tab = self.editor_ui.tabs.len() - 1;
                 self.editor_ui.last_error = None;
+                self.sync_open_tabs_session();
                 self.set_mode(AppMode::Studio);
                 self.go_screen(ScreenId::Editor);
             }
             Err(e) => self.set_toast(Fit::Bad, format!("Open editor failed: {e}")),
+        }
+    }
+
+    /// Opens an external path supplied via CLI args, OS file association, or single-instance IPC.
+    pub fn open_external_path(&mut self, path: PathBuf) -> bool {
+        if path.is_dir() && path.join("mistel.toml").is_file() {
+            let cfg_dir = self.paths.config_dir.clone();
+            match mistel_runtime::studio::open_project_with_links(&path, &cfg_dir) {
+                Ok(info) => {
+                    self.record_recent_project(path);
+                    self.push_activity(Fit::Ok, "project", format!("Opened {}", info.name));
+                    self.projects_ui.project = Some(info);
+                    self.projects_ui.file_snapshot.clear();
+                    self.projects_ui.release_studio_open = false;
+                    self.reload_project_tree_now();
+                    self.set_mode(AppMode::Studio);
+                    self.go_screen(ScreenId::Projects);
+                    return true;
+                }
+                Err(e) => {
+                    self.set_toast(Fit::Bad, format!("Could not open project: {e}"));
+                    return false;
+                }
+            }
+        }
+        if !path.is_file() {
+            return false;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "mncf" => {
+                self.open_file_in_editor(path);
+                true
+            }
+            "mncp" => {
+                if let Some(idx) = self.library_ui.index.as_ref() {
+                    if let Some(pos) = idx.packs.iter().position(|p| p.path == path) {
+                        self.packs_ui.selected_pack_idx = Some(pos);
+                    }
+                }
+                self.set_toast(
+                    Fit::Ok,
+                    format!(
+                        "Opened pack {}",
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    ),
+                );
+                self.go_screen(if self.settings.app_mode == AppMode::Player {
+                    ScreenId::Packs
+                } else {
+                    ScreenId::Library
+                });
+                true
+            }
+            "pnk" => {
+                self.tools_ui
+                    .verify_path
+                    .set_value(path.display().to_string());
+                self.tools_ui.tab = ToolsTab::Verify;
+                self.set_mode(AppMode::Studio);
+                self.go_screen(ScreenId::Tools);
+                self.set_toast(
+                    Fit::Ok,
+                    format!(
+                        "Loaded kit {} for verification.",
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string())
+                    ),
+                );
+                true
+            }
+            _ => false,
         }
     }
 
