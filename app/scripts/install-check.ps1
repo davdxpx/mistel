@@ -130,6 +130,40 @@ Check ($rsrcSize -gt 8192) "mistel-app.exe embeds application icon resource ($rs
 Check-Types 'HKCU:' $true
 Check-Opens "$dir\mistel-app.exe"
 
+# Installing again while the CLI runs (as an MCP server would): the busy file is renamed, not a write error.
+$psi = [Diagnostics.ProcessStartInfo]::new("$dir\mistel.exe", 'mcp')
+$psi.UseShellExecute = $false; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true
+$cli = [Diagnostics.Process]::Start($psi)
+Start-Sleep 1
+Check (-not $cli.HasExited) 'the CLI runs as an MCP server from the install folder'
+$p = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+Check ($p.ExitCode -eq 0) 'setup.exe /S over a running CLI ended with 0'
+Check ((Test-Path "$dir\mistel.exe") -and (Get-ChildItem $dir -Filter 'mistel.exe.*.old')) 'the running CLI was set aside and replaced'
+$cli.Kill(); $cli.WaitForExit()
+
+# The in-app update: the app starts setup.exe /S /UPDATE=<its pid> /D=<folder> and quits. The installer waits for
+# it, replaces the files without a window, keeps a deleted desktop shortcut deleted and starts Mistel again.
+Remove-Item $desktopLnk
+$app = Start-Process "$dir\mistel-app.exe" -PassThru
+Start-Sleep 3
+$p = Start-Process $setup -ArgumentList '/S', "/UPDATE=$($app.Id)", "/D=$dir" -PassThru
+$null = $p.Handle # keeps the exit code readable
+Start-Sleep 3
+Check (-not $p.HasExited) 'the update waits while the app still runs'
+Stop-Process -Id $app.Id
+Check ($p.WaitForExit(60000) -and $p.ExitCode -eq 0) 'the update ended with 0 once the app quit'
+Check (-not (Get-ChildItem $dir -Filter '*.old')) 'nothing was set aside: the app had quit, the old CLI file is cleaned up'
+Check (-not (Test-Path $desktopLnk)) 'the update did not bring back the deleted desktop shortcut'
+$again = $null
+foreach ($i in 1..20) {
+  $again = Get-CimInstance Win32_Process -Filter "Name='mistel-app.exe'" | Where-Object { $_.ExecutablePath -eq "$dir\mistel-app.exe" }
+  if ($again) { break }
+  Start-Sleep 1
+}
+Check $again 'the update started Mistel again'
+$again | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Start-Sleep 2
+
 $p = Start-Process "$dir\uninstall.exe" -ArgumentList '/S' -Wait -PassThru
 Check ($p.ExitCode -eq 0) 'uninstall.exe /S ended with 0'
 Start-Sleep 5
