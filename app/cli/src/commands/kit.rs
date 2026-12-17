@@ -11,6 +11,10 @@ use mistel_core::kit_cert::{
     parse_revoked_input, parse_root_keys_map, read_secret_seed_file, CertificateInfo,
     DelegationRole, MAX_CERT_FILE,
 };
+use mistel_core::kit_controls::{
+    add_controls, list_controls, remove_control, rename_control, set_default_control,
+    ControlsReport,
+};
 use mistel_core::kit_export::{
     export_signed_peanuts_kit_with_cert, ExportOptions, KitExportReport,
 };
@@ -173,6 +177,77 @@ const SPECS: &[CommandSpec] = &[
             ],
             examples: &["mistel kit compile-profile ./my-kit -o ./out/profile.bin"],
         },
+        CommandSpec {
+            path: &["kit", "controls", "add"],
+            aliases: &[],
+            group: Group::Kit,
+            summary: "Add on-screen controller layouts from a Peanuts .pnc file",
+            description: "Takes the layouts a `.pnc` exported in Peanuts holds for the project's game (its own and its named layouts, else the layout for all games) and the skin it uses into `ux/controls.pnc`. A taken name gets a number.",
+            locality: Locality::Offline,
+            args: &[
+                ArgSpec::required("project-dir", "Path to the Mistel project directory"),
+                ArgSpec::required("file.pnc", "Controller file exported in Peanuts"),
+            ],
+            flags: &[
+                FlagSpec::option("name", None, "name", "Name for the layout when the file holds one"),
+                FlagSpec::flag("json", "Emit JSON output"),
+            ],
+            examples: &["mistel kit controls add ./my-kit ./controls.pnc --name Racing"],
+        },
+        CommandSpec {
+            path: &["kit", "controls", "list"],
+            aliases: &[],
+            group: Group::Kit,
+            summary: "List the project's on-screen controller layouts",
+            description: "Lists the layouts in `ux/controls.pnc`; the first is the game's default layout in the kit.",
+            locality: Locality::Offline,
+            args: &[ArgSpec::required("project-dir", "Path to the Mistel project directory")],
+            flags: &[FlagSpec::flag("json", "Emit JSON output")],
+            examples: &["mistel kit controls list ./my-kit"],
+        },
+        CommandSpec {
+            path: &["kit", "controls", "rename"],
+            aliases: &[],
+            group: Group::Kit,
+            summary: "Rename an on-screen controller layout",
+            description: "Renames a layout in `ux/controls.pnc`; names are unique, case ignored, at most 40 characters.",
+            locality: Locality::Offline,
+            args: &[
+                ArgSpec::required("project-dir", "Path to the Mistel project directory"),
+                ArgSpec::required("name", "The layout's name"),
+                ArgSpec::required("new-name", "Its new name"),
+            ],
+            flags: &[FlagSpec::flag("json", "Emit JSON output")],
+            examples: &["mistel kit controls rename ./my-kit \"Racing 2\" Drift"],
+        },
+        CommandSpec {
+            path: &["kit", "controls", "default"],
+            aliases: &[],
+            group: Group::Kit,
+            summary: "Make an on-screen controller layout the game's default",
+            description: "Moves a layout to the front of `ux/controls.pnc`: the kit gives it as the game's own layout, the others as its named layouts.",
+            locality: Locality::Offline,
+            args: &[
+                ArgSpec::required("project-dir", "Path to the Mistel project directory"),
+                ArgSpec::required("name", "The layout's name"),
+            ],
+            flags: &[FlagSpec::flag("json", "Emit JSON output")],
+            examples: &["mistel kit controls default ./my-kit Drift"],
+        },
+        CommandSpec {
+            path: &["kit", "controls", "remove"],
+            aliases: &[],
+            group: Group::Kit,
+            summary: "Remove an on-screen controller layout",
+            description: "Removes a layout from `ux/controls.pnc`; the file goes when no layout is left.",
+            locality: Locality::Offline,
+            args: &[
+                ArgSpec::required("project-dir", "Path to the Mistel project directory"),
+                ArgSpec::required("name", "The layout's name"),
+            ],
+            flags: &[FlagSpec::flag("json", "Emit JSON output")],
+            examples: &["mistel kit controls remove ./my-kit Drift"],
+        },
     ];
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -201,6 +276,7 @@ pub fn dispatch(
         ["kit", "cert", "inspect"] | ["cert", "inspect"] => Some(handle_cert_inspect(args, out)),
         ["kit", "cert", "issue"] | ["cert", "issue"] => Some(handle_cert_issue(args, out)),
         ["kit", "compile-profile"] | ["compile-profile"] => Some(handle_compile_profile(args, out)),
+        ["kit", "controls", action] => Some(handle_controls(action, args, out)),
         _ => None,
     }
 }
@@ -1667,6 +1743,123 @@ fn render_compile_profile(rep: &CompileProfileReport, out: &OutputContext) {
                 if rep.ok { Tone::Ok } else { Tone::Err },
             ),
             Block::Fields(fields),
+        ],
+        out,
+    );
+}
+
+fn handle_controls(action: &str, args: &[&str], out: &OutputContext) -> ExitCode {
+    let cmd = format!("kit controls {action}");
+    let wanted = match action {
+        "list" => 1,
+        "add" | "default" | "remove" => 2,
+        _ => 3,
+    };
+    let mut pos: Vec<&str> = Vec::new();
+    let mut name: Option<&str> = None;
+    let mut local_json = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--json" {
+            local_json = true;
+            i += 1;
+        } else if arg == "--name" && action == "add" {
+            let Some(&val) = args.get(i + 1) else {
+                return fail_usage(&cmd, "--name requires <name>", None, out);
+            };
+            name = Some(val);
+            i += 2;
+        } else if arg.starts_with('-') || pos.len() == wanted {
+            return fail_usage(&cmd, &format!("unexpected argument {arg:?}"), None, out);
+        } else {
+            pos.push(arg);
+            i += 1;
+        }
+    }
+    let eff = effective_out(out, local_json);
+    if pos.len() < wanted {
+        return fail_usage(
+            &cmd,
+            "missing arguments",
+            Some(&format!("mistel {cmd} --help")),
+            &eff,
+        );
+    }
+    let dir = Path::new(pos[0]);
+    let res = match action {
+        "add" => add_controls(dir, Path::new(pos[1]), name),
+        "list" => list_controls(dir),
+        "default" => set_default_control(dir, pos[1]),
+        "remove" => remove_control(dir, pos[1]),
+        _ => rename_control(dir, pos[1], pos[2]),
+    };
+    match res {
+        Ok(rep) => {
+            if eff.is_machine() {
+                if let Ok(val) = serde_json::to_value(&rep) {
+                    print_json_value(&val, &eff);
+                }
+            } else {
+                render_controls(&rep, &eff);
+            }
+            exit_code(EXIT_OK)
+        }
+        Err(e) => fail_runtime(&cmd, &e.to_string(), None, &eff),
+    }
+}
+
+fn render_controls(rep: &ControlsReport, out: &OutputContext) {
+    let rows = rep
+        .layouts
+        .iter()
+        .map(|l| {
+            vec![
+                Cell::accent(l.name.as_str()),
+                if l.default {
+                    Cell::ok("default")
+                } else {
+                    Cell::muted("named")
+                },
+                Cell::plain(l.screens.join(", ")),
+                if rep.added.contains(&l.name) {
+                    Cell::info("added")
+                } else {
+                    Cell::plain("")
+                },
+            ]
+        })
+        .collect();
+    print_blocks(
+        &[
+            Block::header_with_badge(
+                "Controller Layouts",
+                Some(rep.title_id.clone()),
+                rep.layouts.len().to_string(),
+                Tone::Info,
+            ),
+            Block::Fields(vec![
+                (
+                    "File".to_string(),
+                    Cell::plain(rep.file.as_deref().unwrap_or("(none)")),
+                ),
+                (
+                    "Skin".to_string(),
+                    Cell::plain(rep.skin.as_deref().unwrap_or("(none)")),
+                ),
+            ]),
+            Block::Table {
+                columns: vec![
+                    Column::new("Name"),
+                    Column::new("Role"),
+                    Column::new("Screens").priority(1),
+                    Column::new("").priority(2),
+                ],
+                rows,
+                empty_message: Some(
+                    "No controller layouts. Add one with `mistel kit controls add`.".to_string(),
+                ),
+            },
         ],
         out,
     );

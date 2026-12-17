@@ -22,7 +22,7 @@ app/cli/src/
     render.rs     Adaptive-width tables, narrow-terminal record fallback, ANSI & JSON/NDJSON
   commands/
     project.rs    init, project info|validate|compat, profile show|set|compile, patches
-    kit.rs        targets list, export, verify, verify-kit, diff-kit, kit cert, compile-profile
+    kit.rs        targets list, export, verify, verify-kit, diff-kit, kit cert, compile-profile, kit controls
     recomp.rs     recomp <11 subcommands>, engines list|connect, toolchain status|install
     lab.rs        dump inspect, lab targets|push|pull-seeds|pull-logs|smoke, devices adb-status|list|pair|connect
     content.rs    display plan, content list|preview|apply
@@ -91,6 +91,11 @@ mistel diff-kit <old.pnk> <new.pnk> [--json]
 mistel kit cert inspect <kit.cert> [--root-key <hex|file>] [--revoked <file>] [--date <YYYY-MM-DD>] [--json]
 mistel kit cert issue --root-key-file <file> --subject-pubkey <hex|b64|pubfile> --role <official_catalog|trusted_ci|maintainer> [--scope <tid[,tid...]>] [--valid-from <YYYY-MM-DD>] [--expires-at <YYYY-MM-DD>] -o <kit.cert> [--json]
 mistel kit compile-profile <project-dir> [-o <profile.bin>] [--json]
+mistel kit controls add <project-dir> <file.pnc> [--name <name>] [--json]
+mistel kit controls list <project-dir> [--json]
+mistel kit controls rename <project-dir> <name> <new-name> [--json]
+mistel kit controls default <project-dir> <name> [--json]
+mistel kit controls remove <project-dir> <name> [--json]
 ```
 
 ### Recompilation & Toolchain (`recomp`)
