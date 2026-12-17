@@ -79,6 +79,12 @@ A `.pnk` archive is a strict ZIP container (Store `0` or Deflate `8` only; max `
 3. `compat.toml` SHOULD be third.
 4. Recognized payload directories: `profile/` (`game.tsv`, `runtime.toml`, `patches.toml`, `anchors.toml`), `shaders/` (`base/` and per-build `builds/<build_id>/` using `base`, `base+<dir>`, or `standalone:<dir>` resolution), `seeds/` (`index.toml` and `.seed`), `display/` (`screen.toml`, `ui_ue.toml`, `ui_blyt.toml`, `ui_unity.toml`), `presets/`, `ux/`, `content/`, `mods/`, and `readers/`.
 
+### On-screen controller layouts (`ux/controls.pnc`)
+
+A kit can bring the Peanuts app's on-screen controller layouts for its game in `ux/controls.pnc`, a Peanuts controller file (`peanuts-controls`, version 2, a ZIP with `controls.json` and `skins/<folder>/`). It holds only `games.<title ID>` of the kit's game: `layout` is the default layout and `presets` the other layouts, each with its `name`, plus the skin they use (`games.<title ID>.settings.skin`). It has nothing for other games, no settings for all games, no designs and no editor picture. The app reads every `ux/*.pnc` and offers these layouts on the game's page. The `ux` module has impact `play`, so a changed layout needs no rebuild.
+
+A player exports a `.pnc` in Peanuts (Settings, Controls, Export). `mistel kit controls add <project-dir> <file.pnc>` takes from it the layouts of the project's game (its own layout and its named layouts, else the layout for all games) and its skin; `list`, `rename`, `default` and `remove` keep the list. Every `ux/*.pnc` is checked on export with the app's limits: 64 MB a file, 96 MB unpacked, 1024 entries, 4 MB for `controls.json`, 8 MB a picture, 16 skins, no entry name that leaves the file, a version 2 file at most (a later revision reads), title IDs of 16 hexadecimal digits, layouts with screens and names of their own, at most 33 layouts, and no skin that no layout uses. Studio shows the layouts in the project inspector and adds a file from there.
+
 Every module present in `[modules]` stores a canonical SHA-256 digest computed over its sorted `<file_sha256_lower_hex>  <path>\n` lines and an update impact class (`meta < play < content < shaders < code`, plus optional `code_sha256`).
 
 ## `.mnmf` (`mnmf/1`)

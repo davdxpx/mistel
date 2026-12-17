@@ -83,7 +83,7 @@ Every directory except `kit.toml` and `profile/` is optional.
 ├── presets/                  # Optional: curated device and play-mode presets
 │   └── presets.toml
 ├── ux/                       # Optional: player experience bundle
-│   ├── layouts/*.pnc
+│   ├── controls.pnc          # Peanuts on-screen controller layouts for this game (every *.pnc is read)
 │   ├── cheats/*.mncf
 │   ├── companion.toml
 │   └── saves.toml
