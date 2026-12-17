@@ -1439,6 +1439,19 @@ EXAMPLE_FLAG = 1
         }
         parse_runtime_toml(saved.as_bytes()).unwrap();
 
+        // Tables the file lacks are added under their own headers.
+        let mut doc = load_runtime_profile(&proj).unwrap();
+        doc.spin_budget_us = Some(40);
+        doc.policies_nvn.insert("dirty_block_kb".into(), "64".into());
+        save_runtime_profile(&proj, &doc).unwrap();
+        let saved = std::fs::read_to_string(&rt_path).unwrap();
+        assert!(saved.starts_with("format = \"pnk-runtime/1\"\n"), "{saved}");
+        assert!(saved.contains("[policies.host]\nspin_budget_us = 40\n"), "{saved}");
+        assert!(saved.contains("[policies.nvn]\ndirty_block_kb = 64\n"), "{saved}");
+        assert!(!saved.contains("[policies]\n"), "{saved}");
+        let typed = parse_runtime_toml(saved.as_bytes()).unwrap();
+        assert_eq!((typed.policies.host.spin_budget_us, typed.policies.nvn.dirty_block_kb), (40, 64));
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 
