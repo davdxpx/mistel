@@ -6,8 +6,12 @@ use std::path::Path;
 
 use mncf::module::{module_from_bytes, CodeModule};
 use mncf::write::{key as toml_key, string as toml_string};
+use mncf::{Table, Value};
 use pnk::patches::{parse_patches, PatchSite, TypedPatchOp};
-use pnk::{compile_profile_bin, parse_runtime_config, parse_runtime_toml, verify_profile_bin, RuntimeConfig};
+use pnk::{
+    compile_profile_bin, parse_runtime_config, parse_runtime_toml, serialize_runtime_toml, verify_profile_bin,
+    RuntimeConfig, RuntimeProfile,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{io_error, read, write_atomic, Error, Result};
@@ -164,33 +168,62 @@ pub fn load_runtime_profile(project_dir: &Path) -> Result<RuntimeConfigDoc> {
         });
     }
     let bytes = read(&rt_path)?;
-    let parsed = parse_runtime_config(&bytes).map_err(|e| Error::Value(e.to_string()))?;
+    let parsed = parse_runtime_config(&bytes).map_err(|e| {
+        Error::Value(format!("the Peanuts app would refuse profile/runtime.toml, fix it in the file first: {e}"))
+    })?;
     Ok(from_pnk_runtime(&parsed, baseline, holds))
 }
 
-fn format_scalar_value(raw: &str) -> String {
-    let t = raw.trim();
-    if t == "true" || t == "false" {
-        return t.to_string();
+/// The `[policies]` table of the app's default runtime profile: each known policy key with a value of the
+/// type the app's typed reader wants, so the editor writes `"1"` as text where the app reads text.
+fn typed_policy_defaults() -> Table {
+    let text = serialize_runtime_toml(&RuntimeProfile::default()).unwrap_or_default();
+    match mncf::toml::parse(&text).ok().and_then(|doc| doc.get("policies").cloned()) {
+        Some(Value::Table(t)) => t,
+        _ => Table::new(),
     }
-    if !t.is_empty() && (t.parse::<i64>().is_ok() || (t.contains('.') && t.parse::<f64>().is_ok())) {
-        return t.to_string();
-    }
-    toml_string(t)
 }
 
-fn push_kv_table(out: &mut String, header: &str, entries: &BTreeMap<String, String>) {
+/// Writes one policy value as TOML. A key the app knows keeps the app's type; any other key is a
+/// boolean, a number or else text.
+fn format_scalar_value(raw: &str, typed: Option<&Value>, path: &str) -> Result<String> {
+    let t = raw.trim();
+    match typed {
+        Some(Value::Str(_)) => Ok(toml_string(t)),
+        Some(Value::Bool(_)) if t == "true" || t == "false" => Ok(t.to_string()),
+        Some(Value::Bool(_)) => Err(Error::Value(format!("{path} must be true or false, not {t:?}"))),
+        Some(Value::Int(_)) if t.parse::<i64>().is_ok() => Ok(t.to_string()),
+        Some(Value::Int(_)) => Err(Error::Value(format!("{path} must be a whole number, not {t:?}"))),
+        _ if t == "true" || t == "false" => Ok(t.to_string()),
+        _ if !t.is_empty() && (t.parse::<i64>().is_ok() || (t.contains('.') && t.parse::<f64>().is_ok())) => {
+            Ok(t.to_string())
+        }
+        _ => Ok(toml_string(t)),
+    }
+}
+
+/// Writes one `[policies.<section>]` or `[driver_overrides.<backend>]` table; `typed` holds the keys the app reads with a fixed type.
+fn push_kv_table(
+    out: &mut String,
+    header: &str,
+    entries: &BTreeMap<String, String>,
+    typed: Option<&Table>,
+    path: &str,
+) -> Result<()> {
     let items: Vec<(&String, &String)> =
         entries.iter().filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty()).collect();
     if items.is_empty() {
-        return;
+        return Ok(());
     }
     out.push('\n');
     out.push_str(header);
     out.push('\n');
     for (k, v) in items {
-        out.push_str(&format!("{} = {}\n", toml_key(k.trim()), format_scalar_value(v)));
+        let k = k.trim();
+        let value = format_scalar_value(v, typed.and_then(|t| t.get(k)), &format!("{path}.{k}"))?;
+        out.push_str(&format!("{} = {}\n", toml_key(k), value));
     }
+    Ok(())
 }
 
 /// Renders a canonical LF-only `profile/runtime.toml` (`pnk-runtime/1`) string from [`RuntimeConfigDoc`].
@@ -236,28 +269,26 @@ pub fn format_runtime_toml(doc: &RuntimeConfigDoc) -> Result<String> {
         }
     }
 
-    push_kv_table(&mut out, "[policies.gpu]", &doc.policies_gpu);
-    push_kv_table(&mut out, "[policies.nvn]", &doc.policies_nvn);
-    if !doc.policies_host.is_empty() || doc.spin_budget_us.is_some() {
-        let has_kv = doc.policies_host.iter().any(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty());
-        if has_kv || doc.spin_budget_us.is_some() {
-            out.push_str("\n[policies.host]\n");
-            for (k, v) in &doc.policies_host {
-                if !k.trim().is_empty() && !v.trim().is_empty() {
-                    out.push_str(&format!("{} = {}\n", toml_key(k.trim()), format_scalar_value(v)));
-                }
-            }
-            if let Some(spin) = doc.spin_budget_us {
-                out.push_str(&format!("spin_budget_us = {spin}\n"));
-            }
-        }
+    let typed = typed_policy_defaults();
+    let section = |name: &str| match typed.get(name) {
+        Some(Value::Table(t)) => Some(t),
+        _ => None,
+    };
+    push_kv_table(&mut out, "[policies.gpu]", &doc.policies_gpu, section("gpu"), "policies.gpu")?;
+    push_kv_table(&mut out, "[policies.nvn]", &doc.policies_nvn, section("nvn"), "policies.nvn")?;
+    // `spin_budget_us` has its own field; the loaded host map holds it too, so it is written once.
+    let mut host = doc.policies_host.clone();
+    if let Some(spin) = doc.spin_budget_us {
+        host.insert("spin_budget_us".to_string(), spin.to_string());
     }
-    push_kv_table(&mut out, "[policies.power]", &doc.policies_power);
+    push_kv_table(&mut out, "[policies.host]", &host, section("host"), "policies.host")?;
+    push_kv_table(&mut out, "[policies.power]", &doc.policies_power, section("power"), "policies.power")?;
 
     for (backend, map) in &doc.driver_overrides {
         let trimmed = backend.trim();
         if !trimmed.is_empty() {
-            push_kv_table(&mut out, &format!("[driver_overrides.{}]", toml_key(trimmed)), map);
+            let path = format!("driver_overrides.{trimmed}");
+            push_kv_table(&mut out, &format!("[driver_overrides.{}]", toml_key(trimmed)), map, None, &path)?;
         }
     }
     let legacy_items: Vec<(&String, &String)> =
@@ -269,7 +300,9 @@ pub fn format_runtime_toml(doc: &RuntimeConfigDoc) -> Result<String> {
         }
     }
 
-    parse_runtime_config(out.as_bytes()).map_err(|e| Error::Value(e.to_string()))?;
+    // The same reader the app installs a kit with: what it refuses is never saved.
+    parse_runtime_config(out.as_bytes())
+        .map_err(|e| Error::Value(format!("the Peanuts app would refuse this runtime profile: {e}")))?;
     Ok(out)
 }
 
@@ -1134,6 +1167,42 @@ mod tests {
         assert_eq!(reloaded.driver_overrides["turnip"]["pso_prewarm"], "true");
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn runtime_toml_keeps_the_app_types_and_refuses_what_the_app_refuses() {
+        let mut doc = RuntimeConfigDoc {
+            present: true,
+            engine_family: "ue4".to_string(),
+            spin_budget_us: Some(500),
+            ..RuntimeConfigDoc::default()
+        };
+        doc.policies_gpu.insert("tex_residency".into(), "1".into());
+        doc.policies_gpu.insert("render_cond".into(), "false".into());
+        doc.policies_gpu.insert("tex_soft_mips".into(), "3".into());
+        doc.policies_gpu.insert("custom_knob".into(), "2".into());
+        let text = format_runtime_toml(&doc).unwrap();
+        for line in ["tex_residency = \"1\"\n", "render_cond = false\n", "tex_soft_mips = 3\n", "custom_knob = 2\n"] {
+            assert!(text.contains(line), "{line:?} missing in:\n{text}");
+        }
+        // A loaded file holds spin_budget_us in the host table too; saving it again writes it once.
+        let reloaded = from_pnk_runtime(&parse_runtime_config(text.as_bytes()).unwrap(), None, Vec::new());
+        assert_eq!(format_runtime_toml(&reloaded).unwrap(), text);
+
+        for (key, value, message) in [
+            ("render_cond", "off", "policies.gpu.render_cond must be true or false"),
+            ("tex_soft_mips", "many", "policies.gpu.tex_soft_mips must be a whole number"),
+            ("tex_soft_mips", "300", "the Peanuts app would refuse this runtime profile"),
+        ] {
+            let mut bad = doc.clone();
+            bad.policies_gpu.insert(key.into(), value.into());
+            let err = format_runtime_toml(&bad).unwrap_err().to_string();
+            assert!(err.contains(message), "{key} = {value}: {err}");
+        }
+        let mut bad = doc.clone();
+        bad.spin_budget_us = Some(70_000);
+        let err = format_runtime_toml(&bad).unwrap_err().to_string();
+        assert!(err.contains("the Peanuts app would refuse this runtime profile"), "{err}");
     }
 
     #[test]
