@@ -1001,8 +1001,8 @@ mod tests {
              [abi]\n\
              core_api = 2\n\
              min_app = \"0.3.0\"\n\
-             profile_schema = 7\n\
-             shader_chain = 1\n\n\
+             profile_schema = 8\n\
+             shader_chain = 2\n\n\
              [game]\n\
              program_id = \"0100000000ABC000\"\n\
              engine = \"ue4\"\n\
@@ -1104,7 +1104,7 @@ mod tests {
         let kit = format!(
             "format = \"pnk/1\"\nid = \"peanuts/0100000000abc000\"\ntitle_id = \"0100000000ABC000\"\n\
              name = \"X\"\nversion = \"1.0.0\"\n[abi]\ncore_api = 2\nmin_app = \"0.3.0\"\n\
-             profile_schema = 7\nshader_chain = 1\n[game]\nprogram_id = \"0100000000ABC000\"\nengine = \"ue4\"\n\
+             profile_schema = 8\nshader_chain = 2\n[game]\nprogram_id = \"0100000000ABC000\"\nengine = \"ue4\"\n\
              [capabilities]\nruntime_tuning = true\n[modules]\nprofile = {{ sha256 = \"{profile_sha}\", impact = \"code\" }}\n"
         );
         let with_keys = write_stored(&[("kit.toml", kit.as_bytes()), ("profile/prod.keys", b"secret")]);
@@ -1163,7 +1163,7 @@ render_passes_avg = 14.0
         let kit_toml = format!(
             "format = \"pnk/1\"\nid = \"peanuts/0100000000abc000\"\ntitle_id = \"0100000000ABC000\"\n\
              name = \"Example\"\nversion = \"1.0.2\"\n\
-             [abi]\ncore_api = 2\nmin_app = \"0.3.0\"\nprofile_schema = 7\nshader_chain = 1\nengine_baseline = 14\n\
+             [abi]\ncore_api = 2\nmin_app = \"0.3.0\"\nprofile_schema = 8\nshader_chain = 2\nengine_baseline = 4\n\
              engine_holds = [{{ gate = \"audio_pacing\", reason = \"Wait for host tick stabilization\" }}]\n\
              [game]\nprogram_id = \"0100000000ABC000\"\nengine = \"ue4\"\n\
              [capabilities]\nruntime_tuning = true\ntyped_patches = true\n\
@@ -1178,7 +1178,7 @@ render_passes_avg = 14.0
         ]);
         let report = verify_kit_bytes(&bytes, None, None).unwrap();
         assert!(report.ok, "errors: {:?}", report.errors);
-        assert_eq!(report.abi.engine_baseline, Some(14));
+        assert_eq!(report.abi.engine_baseline, Some(4));
         assert_eq!(report.abi.engine_holds.len(), 1);
         assert_eq!(report.abi.engine_holds[0].gate, "audio_pacing");
         assert!(report.patches.has_runtime_config);
@@ -1221,7 +1221,7 @@ render_passes_avg = 14.0
         let kit_toml = format!(
             "format = \"pnk/1\"\nid = \"peanuts/0100000000abc000\"\ntitle_id = \"0100000000ABC000\"\n\
              name = \"Delegated Kit\"\nversion = \"1.0.0\"\n[abi]\ncore_api = 2\nmin_app = \"0.3.0\"\n\
-             profile_schema = 7\nshader_chain = 1\n[game]\nprogram_id = \"0100000000ABC000\"\nengine = \"ue4\"\n\
+             profile_schema = 8\nshader_chain = 2\n[game]\nprogram_id = \"0100000000ABC000\"\nengine = \"ue4\"\n\
              [capabilities]\ntyped_patches = true\n[modules]\nprofile = {{ sha256 = \"{profile_sha}\", impact = \"code\" }}\n"
         );
         let sig_bytes = sign_kit_toml(&sub_seed, kit_toml.as_bytes());

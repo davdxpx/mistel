@@ -1149,7 +1149,7 @@ mod tests {
             policies_power: BTreeMap::new(),
             driver_overrides,
             legacy_env: BTreeMap::new(),
-            engine_baseline: Some(14),
+            engine_baseline: Some(4),
             engine_holds: vec![EngineHoldSpec { gate: "audio_pacing".into(), reason: "Wait for tick".into() }],
         };
 
@@ -1162,7 +1162,7 @@ mod tests {
         assert_eq!(reloaded.engine_preset.as_deref(), Some("ue4_lean_v1"));
         assert_eq!(reloaded.mem_mode.as_deref(), Some("standard"));
         assert_eq!(reloaded.spin_budget_us, Some(500));
-        assert_eq!(reloaded.engine_baseline, Some(14));
+        assert_eq!(reloaded.engine_baseline, Some(4));
         assert_eq!(reloaded.engine_holds.len(), 1);
         assert_eq!(reloaded.driver_overrides["turnip"]["pso_prewarm"], "true");
 
@@ -1293,7 +1293,7 @@ expect = "00 00 00 00"
             policies_power: BTreeMap::new(),
             driver_overrides,
             legacy_env,
-            engine_baseline: Some(14),
+            engine_baseline: Some(4),
             engine_holds: Vec::new(),
         };
         save_runtime_profile(&proj, &doc).unwrap();
@@ -1318,7 +1318,7 @@ expect = "00 00 00 00"
         let raw_bin = std::fs::read(&bin_out).unwrap();
         let hdr = verify_profile_bin(&raw_bin).unwrap();
         assert_eq!(hdr.version, 1);
-        assert_eq!(hdr.engine_baseline, 14);
+        assert_eq!(hdr.engine_baseline, 4);
         assert_eq!(hdr.title_id, "0100000000ABC000");
         assert_eq!(hdr.engine_preset, "ue4_lean_v1");
 

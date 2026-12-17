@@ -568,8 +568,8 @@ mod tests {
              [abi]\n\
              core_api = 2\n\
              min_app = \"0.3.0\"\n\
-             profile_schema = 7\n\
-             shader_chain = 1\n\n\
+             profile_schema = 8\n\
+             shader_chain = 2\n\n\
              [game]\n\
              program_id = \"0100000000ABC000\"\n\
              engine = \"ue4\"\n\

@@ -898,8 +898,8 @@ anchors = false
 [targets.peanuts]
 core_api = 2
 min_app = "0.3.0"
-profile_schema = 7
-shader_chain = 1
+profile_schema = 8
+shader_chain = 2
 
 [targets.mnmf]
 kinds = ["text"]
@@ -1517,7 +1517,7 @@ expect_format = "json"
             engine_preset: Some("ue4_v1".to_string()),
             mem_mode: Some("standard".to_string()),
             spin_budget_us: Some(30),
-            engine_baseline: Some(12),
+            engine_baseline: Some(4),
             ..RuntimeConfigDoc::default()
         };
         save_runtime_profile(&project, &rt_doc).unwrap();

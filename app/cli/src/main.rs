@@ -433,7 +433,7 @@ mod tests {
             b"format = \"mistel-project/1\"\nid = \"example/0100000000abc000\"\ntitle_id = \"0100000000ABC000\"\n\
               name = \"CLI Cert Test\"\nversion = \"1.0.0\"\n[game]\nplatform = \"switch\"\nengine = \"ue4\"\n\
               [capabilities]\nruntime_tuning = true\n[targets.peanuts]\ncore_api = 2\nmin_app = \"0.3.0\"\n\
-              profile_schema = 7\nshader_chain = 1\nengine_baseline = 14\n",
+              profile_schema = 8\nshader_chain = 2\nengine_baseline = 4\n",
         )
         .unwrap();
         std::fs::write(

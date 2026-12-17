@@ -3059,7 +3059,7 @@ id = \"peanuts/0100000000abc000\"\n\
 title_id = \"0100000000ABC000\"\n\
 name = \"Bad Kit\"\n\
 version = \"1.0.0\"\n\
-[abi]\ncore_api = 2\nmin_app = \"0.3.0\"\nprofile_schema = 7\nshader_chain = 1\n\
+[abi]\ncore_api = 2\nmin_app = \"0.3.0\"\nprofile_schema = 8\nshader_chain = 2\n\
 [game]\nprogram_id = \"0100000000ABC000\"\nengine = \"ue4\"\n\
 [capabilities]\nruntime_tuning = true\n\
 [modules]\nprofile = { sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\", impact = \"code\" }\n",

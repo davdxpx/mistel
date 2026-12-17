@@ -123,9 +123,9 @@ summary = "Synthetic kit for Rust and Java pnk/1 conformance."
 [abi]
 core_api = 2
 min_app = "0.3.0"
-profile_schema = 7
-shader_chain = 1
-engine_baseline = 14
+profile_schema = 8
+shader_chain = 2
+engine_baseline = 4
 engine_holds = [{{ gate = "audio_pacing", reason = "Hold for host tick calibration" }}]
 
 [game]
@@ -380,7 +380,7 @@ try:
     assert_eq("v1.titleId", rust_v1["identity"]["titleId"], java_v1["titleId"])
     assert_eq("v1.version", rust_v1["identity"]["version"], java_v1["version"])
     assert_eq("v1.abi.engineBaseline", rust_v1["abi"]["engineBaseline"], java_v1["abi"]["engineBaseline"])
-    assert_eq("v1.abi.engineBaseline.expected", rust_v1["abi"]["engineBaseline"], 14)
+    assert_eq("v1.abi.engineBaseline.expected", rust_v1["abi"]["engineBaseline"], 4)
     assert_eq("v1.abi.engineHoldsCount", len(rust_v1["abi"]["engineHolds"]), java_v1["abi"]["engineHoldsCount"])
     assert_eq("v1.trustTier", rust_v1["trustTier"], java_v1["trustTier"])
     assert_eq("v1.trustTier==local_unsigned", rust_v1["trustTier"], "local_unsigned")

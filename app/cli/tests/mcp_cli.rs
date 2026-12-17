@@ -77,8 +77,8 @@ fn create_synthetic_project(project: &Path, version: &str) {
          [abi]\n\
          core_api = 2\n\
          min_app = \"0.3.0\"\n\
-         profile_schema = 7\n\
-         shader_chain = 1\n\n\
+         profile_schema = 8\n\
+         shader_chain = 2\n\n\
          [game]\n\
          program_id = \"0100000000ABC000\"\n\
          engine = \"ue4\"\n\
@@ -168,8 +168,8 @@ fn create_tampered_pnk() -> Vec<u8> {
          [abi]\n\
          core_api = 2\n\
          min_app = \"0.3.0\"\n\
-         profile_schema = 7\n\
-         shader_chain = 1\n\
+         profile_schema = 8\n\
+         shader_chain = 2\n\
          [game]\n\
          program_id = \"0100000000ABC000\"\n\
          engine = \"ue4\"\n\
@@ -215,8 +215,8 @@ fn create_universal_project(project: &Path, version: &str) {
          [targets.peanuts]\n\
          core_api = 2\n\
          min_app = \"0.3.0\"\n\
-         profile_schema = 7\n\
-         shader_chain = 1\n\n\
+         profile_schema = 8\n\
+         shader_chain = 2\n\n\
          [targets.mnmf]\n\
          kinds = [\"ui\", \"text\"]\n\
          part_id = \"online-labels\"\n"

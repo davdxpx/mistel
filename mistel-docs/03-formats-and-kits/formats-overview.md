@@ -60,8 +60,9 @@ anchors = true
 [targets.peanuts]
 core_api = 2
 min_app = "0.3.0"
-profile_schema = 7
-shader_chain = 1
+profile_schema = 8
+shader_chain = 2
+engine_baseline = 4
 
 [targets.mnmf]
 kinds = ["msbt", "json"]

@@ -22,6 +22,15 @@ pub const MAX_ENTRIES: usize = 4096;
 /// Maximum UTF-8 byte length of any relative entry path.
 pub const MAX_PATH_BYTES: usize = 512;
 
+/// `[abi].profile_schema` the Peanuts app 0.3 and pnk-crates write for new kits. The app parses it as a positive
+/// integer and compares nothing against it yet.
+pub const PROFILE_SCHEMA: u32 = 8;
+/// `[abi].shader_chain` the Peanuts app 0.3 and pnk-crates write for new kits; parsed, not compared, like `PROFILE_SCHEMA`.
+pub const SHADER_CHAIN: u32 = 2;
+/// `[abi].engine_baseline` for new projects: the app's current behavior epoch `PN_EPOCH_CURRENT`. The app 0.3
+/// accepts baselines in its window `PN_EPOCH_FLOOR = 0 ..= PN_EPOCH_CURRENT = 4`.
+pub const ENGINE_BASELINE: u32 = 4;
+
 /// Canonical module directories recognized inside a Mistel project folder.
 pub const MODULE_DIRS: [&str; 9] =
     ["profile", "shaders", "seeds", "display", "presets", "ux", "content", "mods", "readers"];
@@ -565,8 +574,8 @@ impl MistelProject {
         let p = self.peanuts.as_ref();
         let core_api = p.and_then(|c| c.core_api).unwrap_or(2);
         let min_app = p.and_then(|c| c.min_app.as_deref()).unwrap_or("0.3.0");
-        let profile_schema = p.and_then(|c| c.profile_schema).unwrap_or(7);
-        let shader_chain = p.and_then(|c| c.shader_chain).unwrap_or(1);
+        let profile_schema = p.and_then(|c| c.profile_schema).unwrap_or(PROFILE_SCHEMA);
+        let shader_chain = p.and_then(|c| c.shader_chain).unwrap_or(SHADER_CHAIN);
 
         let engine_baseline = p.and_then(|c| c.engine_baseline);
         let engine_holds = p.map(|c| c.engine_holds.as_slice()).unwrap_or(&[]);
@@ -1009,8 +1018,9 @@ fn scaffold_project(params: ScaffoldParams<'_>) -> Result<ProjectInitReport> {
         mistel_toml.push_str("\n[targets.peanuts]\n");
         mistel_toml.push_str("core_api = 2\n");
         mistel_toml.push_str("min_app = \"0.3.0\"\n");
-        mistel_toml.push_str("profile_schema = 7\n");
-        mistel_toml.push_str("shader_chain = 1\n");
+        mistel_toml.push_str(&format!("profile_schema = {PROFILE_SCHEMA}\n"));
+        mistel_toml.push_str(&format!("shader_chain = {SHADER_CHAIN}\n"));
+        mistel_toml.push_str(&format!("engine_baseline = {ENGINE_BASELINE}\n"));
     }
     if has_mnmf {
         mistel_toml.push_str("\n[targets.mnmf]\n");
@@ -1330,8 +1340,8 @@ native_screen_fill = true
 [targets.peanuts]
 core_api = 2
 min_app = "0.3.0"
-profile_schema = 7
-shader_chain = 1
+profile_schema = 8
+shader_chain = 2
 
 [targets.mnmf]
 kinds = ["ui", "text"]
@@ -1357,8 +1367,8 @@ version = "1.0.0"
 [abi]
 core_api = 2
 min_app = "0.3.0"
-profile_schema = 7
-shader_chain = 1
+profile_schema = 8
+shader_chain = 2
 
 [game]
 program_id = "0100000000ABC000"
@@ -1370,7 +1380,7 @@ runtime_tuning = true
         let legacy = parse_legacy_kit_project_bytes(legacy_kit).unwrap();
         assert_eq!(legacy.source_format, ProjectSourceFormat::LegacyPnk1);
         assert_eq!(legacy.game.platform, "switch");
-        assert_eq!(legacy.peanuts.as_ref().unwrap().profile_schema, Some(7));
+        assert_eq!(legacy.peanuts.as_ref().unwrap().profile_schema, Some(8));
     }
 
     #[test]

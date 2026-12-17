@@ -117,8 +117,9 @@ summary = "Native profile, prewarm seeds, and 20:9 native screen fill."
 [abi]
 core_api = 2
 min_app = "0.3.0"
-profile_schema = 7
-shader_chain = 1
+profile_schema = 8
+shader_chain = 2
+engine_baseline = 4
 
 [game]
 program_id = "0100000000ABC000"
@@ -189,7 +190,7 @@ compat  = { sha256 = "1111111111111111111111111111111111111111111111111111111111
 
 Optional Core v2 baseline fields in `[abi]`:
 
-- `engine_baseline`: optional positive integer (monotonic Core behavior epoch pinned across runtime and packer subsystems within the host app epoch window `[F .. E]`).
+- `engine_baseline`: optional positive integer (monotonic Core behavior epoch pinned across runtime and packer subsystems within the host app epoch window `[F .. E]`). The Peanuts app 0.3 has `F = 0` and `E = 4`; a kit above `E` gets only the gates up to `E`.
 - `engine_holds`: optional array of `{ gate = "...", reason = "..." }` tables pinning specific gates while staying on an updated `engine_baseline`.
 
 `[game]` requires:
