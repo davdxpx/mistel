@@ -18,6 +18,7 @@ pub mod error;
 pub mod keys;
 pub mod keystore;
 pub mod kit_cert;
+pub mod kit_controls;
 pub mod kit_export;
 pub mod kit_verify;
 pub mod lab;
