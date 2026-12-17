@@ -56,6 +56,18 @@ python app/scripts/version.py check app-v0.3.0
    `mistel update sign` checks `$MISTEL_UPDATE_KEY`, `~/.mistel/updater.key`, and legacy `~/.tauri/mistel-updater.key` automatically, prompts once for the key password (or reads `$MISTEL_UPDATE_KEY_PASSWORD`), signs every installer in pure Rust, and writes `latest.json`.
 6. Publish the release with **Set as the latest release** enabled so `mistel-runtime::updater` resolves `releases/latest/download/latest.json`.
 
+## How an update reaches a player
+
+Players run the setup once. After that Mistel updates itself on Windows:
+
+1. At start (Settings, Updates: on start or daily) Mistel reads `latest.json`. A newer version is downloaded and its signature checked in the background; nothing runs before the check passes.
+2. The status bar shows `v<version>, update ready` and a toast says so. **Restart to Update** (in the version popover and in Settings, Updates) refuses while files have unsaved changes.
+3. Mistel starts the verified `setup.exe /S /UPDATE=<its pid> /D=<install folder>` and quits. The installer waits for that process to end, replaces the files without a window, and starts Mistel again.
+
+The setup itself handles files in use: run by hand while Mistel is open, it asks to close Mistel and retry; a running `mistel.exe` (an MCP server, for example) is renamed to `mistel.exe.<n>.old` so the new file can take its place, and the next install or the uninstaller removes it. `app/scripts/install-check.ps1` tests both cases and the update mode in the release workflow.
+
+Portable copies (no `uninstall.exe` beside `mistel-app.exe`) and Linux keep the manual way: **Open Installer** starts the setup wizard or opens the folder with the verified package.
+
 ## In-app updater security
 
 Mistel embeds the offline maintainer minisign public key (`mistel_runtime::updater::DEFAULT_UPDATE_PUBKEY`). Before saving or offering to launch any update binary, `mistel-runtime` enforces HTTPS (`rustls`), verifies strictly newer semantic versioning, validates safe filenames, and checks the cryptographic minisign signature. Private signing keys never enter GitHub Actions secrets.

@@ -485,6 +485,60 @@ pub fn is_safe_update_filename(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+/// Returns the folder of an installed Mistel (`exe`'s folder when the Windows installer put an `uninstall.exe`
+/// beside it), where an update can replace the files in place. Portable and Linux copies return `None`.
+pub fn installed_dir(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    dir.join("uninstall.exe")
+        .is_file()
+        .then(|| dir.to_path_buf())
+}
+
+/// Whether `path` is the NSIS setup.exe that knows the silent in-place update mode.
+pub fn is_setup_exe(path: &Path) -> bool {
+    path.file_name()
+        .map(|n| {
+            n.to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with("-setup.exe")
+        })
+        .unwrap_or(false)
+}
+
+/// Installer arguments for an in-place update: no window, wait for `pid` (the running app) to quit, install into
+/// `dir`, start Mistel again. NSIS wants `/D=` last and unquoted, even with spaces, so the whole line is passed raw.
+pub fn silent_update_args(pid: u32, dir: &Path) -> std::ffi::OsString {
+    let mut args = std::ffi::OsString::from(format!("/S /UPDATE={pid} /D="));
+    args.push(dir.as_os_str());
+    args
+}
+
+/// Starts the verified `installer` in silent update mode for the installed copy in `dir`. The caller quits right
+/// after, so the installer can replace the program files and start the new version.
+pub fn start_silent_update(installer: &Path, dir: &Path, pid: u32) -> Result<(), String> {
+    if !installer.is_file() || !is_setup_exe(installer) {
+        return Err(format!("Not a Mistel setup.exe: {}", installer.display()));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // The installer must outlive the app that starts it.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        Command::new(installer)
+            .raw_arg(silent_update_args(pid, dir))
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not start the update: {e}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (dir, pid);
+        Err("In-place updates use the Windows installer".into())
+    }
+}
+
 /// Launches a verified update installer or reveals archive bundles in the OS file manager.
 pub fn launch_verified_update(path: &Path) -> Result<String, String> {
     if !path.is_file() {
@@ -905,6 +959,41 @@ mod tests {
         assert!(!is_safe_update_filename("dir\\file.exe"));
         let missing = std::env::temp_dir().join("mistel-nonexistent-installer.exe");
         assert!(launch_verified_update(&missing).is_err());
+    }
+
+    #[test]
+    fn in_place_update_needs_an_installed_copy_and_the_setup_exe() {
+        let root = std::env::temp_dir().join(format!("mistel-inplace-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("Some User").join("Mistel");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("mistel-app.exe");
+        std::fs::write(&exe, b"app").unwrap();
+        assert_eq!(
+            installed_dir(&exe),
+            None,
+            "portable copy without uninstall.exe"
+        );
+        std::fs::write(dir.join("uninstall.exe"), b"uninstaller").unwrap();
+        assert_eq!(installed_dir(&exe), Some(dir.clone()));
+
+        assert!(is_setup_exe(Path::new("Mistel_0.3.2_x64-setup.exe")));
+        assert!(is_setup_exe(Path::new("MISTEL_0.3.2_X64-SETUP.EXE")));
+        assert!(!is_setup_exe(Path::new("Mistel_0.3.2_x64-portable.zip")));
+        assert!(!is_setup_exe(Path::new("Mistel_0.3.2_amd64.deb")));
+
+        // /D= comes last and unquoted, spaces included, as NSIS reads it.
+        let args = silent_update_args(4242, &dir);
+        let args = args.to_string_lossy();
+        assert!(args.starts_with("/S /UPDATE=4242 /D="), "{args}");
+        assert!(args.ends_with(&*dir.to_string_lossy()), "{args}");
+        assert!(!args.contains('"'), "{args}");
+
+        let portable = dir.join("Mistel_0.3.2_x64-portable.zip");
+        std::fs::write(&portable, b"zip").unwrap();
+        assert!(start_silent_update(&portable, &dir, 1).is_err());
+        assert!(start_silent_update(&dir.join("Mistel_9_x64-setup.exe"), &dir, 1).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

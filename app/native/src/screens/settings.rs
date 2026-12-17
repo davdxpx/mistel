@@ -2226,7 +2226,7 @@ fn render_updates(
             actions = actions.child(btn_icon(
                 "settings-upd-launch",
                 Some(Icon::Play),
-                "Launch Installer",
+                crate::app::update_restart_label(),
                 BtnVariant::Primary,
                 None,
                 installing,

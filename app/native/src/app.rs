@@ -768,6 +768,14 @@ impl MistelApp {
                 app.state.update_checking = false;
                 match res {
                     Ok(r) => {
+                        let signed = matches!(
+                            r,
+                            UpdateCheckResult::Available {
+                                url: Some(_),
+                                signature: Some(_),
+                                ..
+                            }
+                        );
                         if let UpdateCheckResult::Available { ref version, .. } = r {
                             app.state.push_activity(
                                 Fit::Ok,
@@ -777,6 +785,10 @@ impl MistelApp {
                         }
                         app.state.update_result = Some(r);
                         app.state.update_error = None;
+                        // Fetch and verify it right away, so the update is one restart away.
+                        if signed && app.state.settings_ui.downloaded_update_path.is_none() {
+                            app.trigger_update_download(cx);
+                        }
                     }
                     Err(e) => {
                         app.state.update_error = Some(e);
@@ -836,6 +848,7 @@ impl MistelApp {
                     },
                 )?;
                 let updates_dir = data_dir.join("updates");
+                let _ = std::fs::remove_dir_all(&updates_dir);
                 std::fs::create_dir_all(&updates_dir).map_err(|e| e.to_string())?;
                 let candidate = url_dl
                     .rsplit('/')
@@ -888,8 +901,11 @@ impl MistelApp {
                         app.state.settings_ui.downloaded_update_path = Some(dest.clone());
                         let msg = format!("Verified update ready at {}", dest.display());
                         app.state.settings_ui.update_log.push(msg.clone());
-                        app.state.push_activity(Fit::Ok, "updater", msg.clone());
-                        app.state.set_toast(Fit::Ok, msg);
+                        app.state.push_activity(Fit::Ok, "updater", msg);
+                        app.state.set_toast(
+                            Fit::Ok,
+                            format!("Mistel {version} is ready: click the version in the status bar to restart and update."),
+                        );
                     }
                     Err(e) => {
                         app.state.settings_ui.update_log.push(e.clone());
@@ -914,6 +930,27 @@ impl MistelApp {
             cx.notify();
             return;
         };
+        if let Some(dir) = in_place_install_dir().filter(|_| updater::is_setup_exe(&path)) {
+            if self.has_unsaved_work() {
+                self.state.set_toast(
+                    Fit::Warn,
+                    "Save your open files first, then restart to update.",
+                );
+                cx.notify();
+                return;
+            }
+            match updater::start_silent_update(&path, &dir, std::process::id()) {
+                // The installer waits for this process to end, replaces the files and starts Mistel again.
+                Ok(()) => cx.quit(),
+                Err(e) => {
+                    self.state.settings_ui.update_log.push(e.clone());
+                    self.state.push_activity(Fit::Bad, "updater", e.clone());
+                    self.state.set_toast(Fit::Bad, e);
+                    cx.notify();
+                }
+            }
+            return;
+        }
         match updater::launch_verified_update(&path) {
             Ok(msg) => {
                 self.state.settings_ui.update_log.push(msg.clone());
@@ -1648,6 +1685,7 @@ impl MistelApp {
             self.state.update_result,
             Some(UpdateCheckResult::Available { .. })
         );
+        let update_ready = self.state.settings_ui.downloaded_update_path.is_some();
         let log_count = self.state.activity_log.len();
         let active_pop = self.state.status_popover;
         let drawer_open = self.state.drawer_open;
@@ -1789,8 +1827,16 @@ impl MistelApp {
                     .when(update_avail, |d| {
                         d.child(div().size(px(7.0)).rounded(px(4.0)).bg(p.cell_ok))
                     })
-                    .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                    .child(if update_ready {
+                        format!("v{}, update ready", env!("CARGO_PKG_VERSION"))
+                    } else {
+                        format!("v{}", env!("CARGO_PKG_VERSION"))
+                    }),
             )
+    }
+
+    fn has_unsaved_work(&self) -> bool {
+        self.state.projects_ui.file_dirty || self.state.editor_ui.tabs.iter().any(|t| t.dirty)
     }
 
     pub fn update_status_text(&self) -> String {
@@ -2002,5 +2048,22 @@ impl Render for MistelApp {
         let _ = mistel_mark;
 
         root
+    }
+}
+
+/// Folder of the installed Mistel this process runs from, where an update installs in place (`None` for portable
+/// and Linux copies, which keep the manual installer).
+pub fn in_place_install_dir() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| updater::installed_dir(&exe))
+}
+
+/// Label of the button that applies a downloaded update.
+pub fn update_restart_label() -> &'static str {
+    if in_place_install_dir().is_some() {
+        "Restart to Update"
+    } else {
+        "Open Installer"
     }
 }

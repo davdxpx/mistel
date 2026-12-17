@@ -20,7 +20,7 @@ use mistel_runtime::device::install as adb_install;
 use mistel_runtime::settings::AppMode;
 use mistel_runtime::studio;
 
-use crate::app::MistelApp;
+use crate::app::{update_restart_label, MistelApp};
 use crate::components::{
     btn_icon, btn_icon_spin, copy_btn, kbd_chip, modal_dialog, resize_handle_h, row_line_icon,
     rule_box, segment, state_badge, status_popover, tab_strip, tag_chip, toggle_switch, BtnVariant,
@@ -1309,11 +1309,29 @@ impl MistelApp {
             StatusPopover::Version => {
                 let status = self.update_status_text();
                 let checking = self.state.update_checking;
+                let update_ready = self.state.settings_ui.downloaded_update_path.is_some();
                 let body = div()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .child(div().text_xs().text_color(p.ink).child(status))
+                    .when(update_ready, |d| {
+                        d.child(btn_icon(
+                            "pop-upd-restart",
+                            Some(Icon::Update),
+                            update_restart_label(),
+                            BtnVariant::Primary,
+                            None,
+                            false,
+                            p,
+                            &dm,
+                            &mono,
+                            cx.listener(|this, _, _, cx| {
+                                this.state.close_popover();
+                                this.launch_downloaded_update(cx);
+                            }),
+                        ))
+                    })
                     .child(
                         div()
                             .flex()
