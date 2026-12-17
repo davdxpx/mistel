@@ -3269,7 +3269,8 @@ dependencies = [
  "keyring",
  "miniz_oxide 0.8.9",
  "mncf",
- "pnk",
+ "pnk 0.1.0",
+ "pnk 0.1.0 (git+https://github.com/davdxpx/pnk-crates?rev=0ccfd2b31b1886152734e9aca6d62d6abdc0dbfd)",
  "proptest",
  "serde",
  "serde_json",
@@ -4146,6 +4147,20 @@ dependencies = [
  "pnk-patchops",
  "pnk-profile",
  "pnk-readers",
+]
+
+[[package]]
+name = "pnk"
+version = "0.1.0"
+source = "git+https://github.com/davdxpx/pnk-crates?rev=0ccfd2b31b1886152734e9aca6d62d6abdc0dbfd#0ccfd2b31b1886152734e9aca6d62d6abdc0dbfd"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "pnk-format",
+ "pnk-patchops",
+ "pnk-profile",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

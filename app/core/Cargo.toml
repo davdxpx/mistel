@@ -22,3 +22,5 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
+# The loader the Peanuts app installs kits with: tests send exported kits through it.
+pnk-app = { package = "pnk", git = "https://github.com/davdxpx/pnk-crates", rev = "0ccfd2b31b1886152734e9aca6d62d6abdc0dbfd" }

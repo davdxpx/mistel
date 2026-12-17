@@ -718,6 +718,48 @@ mod tests {
     }
 
     #[test]
+    fn a_new_project_exports_a_kit_the_app_installs_within_its_epoch_window() {
+        use crate::profile_edit::{load_runtime_profile, save_runtime_profile};
+        use crate::project::{init_blank, ProjectInitOptions, ENGINE_BASELINE};
+        use pnk_app::pnk_format::{BaselineWindow, TrustPolicy};
+
+        let root = temp_dir("app-probe");
+        let project = root.join("proj");
+        let opts = ProjectInitOptions {
+            title_id: Some("0100000000ABC000".into()),
+            targets: vec!["peanuts".into()],
+            ..ProjectInitOptions::default()
+        };
+        init_blank(&project, &opts).unwrap();
+
+        // Values the editor holds as text; the app reads tex_residency as text and render_cond as a switch.
+        let mut doc = load_runtime_profile(&project).unwrap();
+        assert_eq!(doc.engine_baseline, Some(ENGINE_BASELINE));
+        doc.present = true;
+        doc.engine_family = "ue4".into();
+        doc.spin_budget_us = Some(500);
+        doc.policies_gpu.insert("tex_residency".into(), "1".into());
+        doc.policies_gpu.insert("render_cond".into(), "false".into());
+        doc.legacy_env.insert("EXAMPLE_FLAG".into(), "1".into());
+        save_runtime_profile(&project, &doc).unwrap();
+
+        let (bytes, _, report) = build_peanuts_kit_bytes(&project).unwrap();
+        assert!(report.ok, "errors: {:?}", report.errors);
+
+        // The app's window: PN_EPOCH_FLOOR and PN_EPOCH_CURRENT in its rt-config epochs.rs.
+        let window = BaselineWindow { floor: 0, current: 4 };
+        let probe = pnk_app::probe_kit_bytes(&bytes, &TrustPolicy::default(), Some(window)).unwrap();
+        assert!(probe.has_runtime_profile);
+        assert_eq!(probe.engine_baseline, ENGINE_BASELINE);
+        assert_eq!(probe.baseline_status.as_deref(), Some("in_window"));
+        let kit = pnk_app::load(&bytes, &TrustPolicy::default()).unwrap();
+        assert_eq!(kit.manifest.abi.profile_schema, crate::project::PROFILE_SCHEMA);
+        assert_eq!(kit.manifest.abi.shader_chain, crate::project::SHADER_CHAIN);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn refuses_zero_game_data_violations_during_export() {
         for bad_rel in ["profile/main.nso", "seeds/prod.keys", "evil.keys", "content/game.nsp"] {
             let root = temp_dir("zero-game-data");
