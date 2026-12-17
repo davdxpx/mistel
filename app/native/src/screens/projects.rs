@@ -1712,6 +1712,7 @@ fn render_project_inspector(
     let w = app.state.inspector_width;
     let cfg_dir = app.state.paths.config_dir.clone();
     let pdir = PathBuf::from(&proj.project_dir);
+    let controls_dir = pdir.clone();
     let guide = load_recomp_env(&cfg_dir)
         .ok()
         .map(|env| recomp_next(&env, Some(&pdir), None));
@@ -1782,6 +1783,62 @@ fn render_project_inspector(
                                     Ok(info) => {
                                         app.state.projects_ui.project = Some(info);
                                         app.state.set_toast(Fit::Ok, "Linked game dump.");
+                                    }
+                                    Err(e) => app.state.set_toast(Fit::Bad, e.to_string()),
+                                },
+                            );
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(section_head_icon(
+                        Some(Icon::Devices),
+                        "Controller Layouts",
+                        None,
+                        p,
+                    ))
+                    .when(proj.controller_layouts.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.ink2)
+                                .child("None yet. Add a .pnc exported in Peanuts."),
+                        )
+                    })
+                    .children(proj.controller_layouts.iter().enumerate().map(|(i, n)| {
+                        kv_row(n.clone(), if i == 0 { "default" } else { "named" }, mono, p)
+                    }))
+                    .child(btn_icon(
+                        "proj-insp-add-controls",
+                        Some(Icon::Plus),
+                        "Add Layout File...",
+                        BtnVariant::Secondary,
+                        None,
+                        false,
+                        p,
+                        dm,
+                        mono,
+                        cx.listener(move |this, _, _, cx| {
+                            let proj_dir = controls_dir.clone();
+                            this.spawn_pick_file(
+                                "Choose a controller file exported in Peanuts",
+                                "Peanuts controller",
+                                &["pnc"],
+                                cx,
+                                move |app, file, _cx| match mistel_core::kit_controls::add_controls(
+                                    &proj_dir, &file, None,
+                                ) {
+                                    Ok(rep) => {
+                                        if let Some(info) = app.state.projects_ui.project.as_mut() {
+                                            info.controller_layouts =
+                                                rep.layouts.into_iter().map(|l| l.name).collect();
+                                        }
+                                        let msg = format!("Added {}.", rep.added.join(", "));
+                                        app.state.set_toast(Fit::Ok, msg);
                                     }
                                     Err(e) => app.state.set_toast(Fit::Bad, e.to_string()),
                                 },

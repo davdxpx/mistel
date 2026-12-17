@@ -64,6 +64,8 @@ pub struct StudioProjectInfo {
     pub content_recipes: Vec<String>,
     /// The project's dump on this computer, checked on open (never stored in the project).
     pub dump: DumpLink,
+    /// Names of the on-screen controller layouts in `ux/controls.pnc`, the default first.
+    pub controller_layouts: Vec<String>,
 }
 
 /// ADB availability reported to the Studio UI (`found`, resolved path, managed vs system, searched paths).
@@ -429,7 +431,15 @@ pub fn open_studio_project_with_dump(
         seeds_dir: project_dir.join("seeds").display().to_string(),
         content_recipes,
         dump: check_dump_link(&proj, dump_dir),
+        controller_layouts: controller_layout_names(project_dir, &proj.title_id),
     })
+}
+
+/// The project's controller layout names; a file that cannot be read shows none here and fails the export.
+pub fn controller_layout_names(project_dir: &Path, title_id: &str) -> Vec<String> {
+    mistel_core::kit_controls::project_layouts(project_dir, title_id)
+        .map(|ls| ls.into_iter().map(|l| l.name).collect())
+        .unwrap_or_default()
 }
 
 fn read_checked_cert_bytes(path: &Path) -> CoreResult<Vec<u8>> {
