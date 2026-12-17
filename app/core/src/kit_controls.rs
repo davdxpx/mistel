@@ -217,7 +217,8 @@ fn picture(name: &str) -> bool {
 }
 
 /// A layout (ControlsDoc): its format and version, and screens of a size each with a list of controls.
-// shortcut: each control is checked for an id once per screen only; the app checks kinds, presses and ranges on install.
+// shortcut: a control is checked for a known id once per screen only; the app checks kinds, presses and ranges on
+// install. Port ControlsDoc.controls when hand-made kit files become common.
 fn check_layout(l: &Value) -> Result<()> {
     let m = l
         .as_object()
@@ -244,12 +245,27 @@ fn check_layout(l: &Value) -> Result<()> {
                 .get("id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| refused(format!("screen {shape} has something that is not a control")))?;
+            if !known_control(id) {
+                return Err(refused(format!("it has a control this version does not know ({id})")));
+            }
             if !ids.insert(id) {
                 return Err(refused(format!("control {id} is there twice on screen {shape}")));
             }
         }
     }
     Ok(())
+}
+
+/// ControlsDoc.kindOf is not null: one of its IDS, or extra1 to extra99.
+fn known_control(id: &str) -> bool {
+    const IDS: [&str; 17] = [
+        "zl", "l", "zr", "r", "minus", "plus", "stick_l", "dpad", "l3", "a", "b", "x", "y", "stick_r", "r3", "home",
+        "capture",
+    ];
+    let extra = id
+        .strip_prefix("extra")
+        .is_some_and(|n| (1..=2).contains(&n.len()) && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()));
+    IDS.contains(&id) || extra
 }
 
 /// ControlsDoc's screen shape: 1 to 4 digits, "x", 1 to 4 digits.
@@ -353,7 +369,7 @@ impl Kept {
 
     fn find(&self, wanted: &str) -> Result<usize> {
         let wanted = clean(wanted);
-        self.layouts.iter().position(|l| name(l).eq_ignore_ascii_case(&wanted)).ok_or_else(|| {
+        self.layouts.iter().position(|l| clean(name(l)).eq_ignore_ascii_case(&wanted)).ok_or_else(|| {
             Error::coded("controls.unknown", format!("the project has no controller layout named {wanted:?}"))
         })
     }
@@ -429,11 +445,19 @@ fn open(project_dir: &Path) -> Result<ProjectControls> {
 
 fn read_kept(project_dir: &Path, title_id: &str) -> Result<Kept> {
     let path = project_dir.join(KIT_FILE);
-    match std::fs::read(&path) {
-        Ok(bytes) => kept(&bytes, title_id).map_err(|e| Error::Value(format!("{KIT_FILE}: {e}"))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Kept::default()),
-        Err(e) => Err(io_error(&path, &e)),
+    if !path.exists() {
+        return Ok(Kept::default());
     }
+    kept(&read_capped(&path)?, title_id).map_err(|e| Error::Value(format!("{KIT_FILE}: {e}")))
+}
+
+/// A whole file, refused before it is read when it is larger than a .pnc may be.
+fn read_capped(path: &Path) -> Result<Vec<u8>> {
+    let size = std::fs::metadata(path).map_err(|e| io_error(path, &e))?.len();
+    if size > MAX_FILE as u64 {
+        return Err(refused(format!("it is larger than {} MB", MAX_FILE >> 20)));
+    }
+    std::fs::read(path).map_err(|e| io_error(path, &e))
 }
 
 /// The layouts of a project whose title ID is known, read from `ux/controls.pnc` alone (for a window that has the
@@ -491,12 +515,7 @@ pub fn list_controls(project_dir: &Path) -> Result<ControlsReport> {
 /// already gets a number. A skin the game uses in the file replaces the project's skin.
 pub fn add_controls(project_dir: &Path, file: &Path, rename: Option<&str>) -> Result<ControlsReport> {
     let mut pc = open(project_dir)?;
-    let size = std::fs::metadata(file).map_err(|e| io_error(file, &e))?.len();
-    if size > MAX_FILE as u64 {
-        return Err(refused(format!("it is larger than {} MB", MAX_FILE >> 20)));
-    }
-    let bytes = std::fs::read(file).map_err(|e| io_error(file, &e))?;
-    let src = read(&bytes)?;
+    let src = read(&read_capped(file)?)?;
     let mut layouts = layouts_for(&src, &pc.title_id);
     if layouts.is_empty() {
         return Err(Error::coded(
@@ -782,6 +801,9 @@ mod tests {
             d["layout"]["screens"]["wide"] = s;
         });
         assert!(shape.unwrap_err().to_string().contains("no size"));
+        let unknown = with(&|d| d["layout"]["screens"]["20x9"]["controls"][0]["id"] = json!("turbo"));
+        assert!(unknown.unwrap_err().to_string().contains("does not know (turbo)"));
+        assert!(with(&|d| d["layout"]["screens"]["20x9"]["controls"][0]["id"] = json!("extra12")).is_ok());
 
         let ok = serde_json::to_vec(&two_games()).unwrap();
         for bad in ["../evil.png", "skins/../../evil.png", "/abs.png", "C:evil.png", "skins\\neon\\a.png"] {
