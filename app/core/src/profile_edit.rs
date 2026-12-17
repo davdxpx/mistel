@@ -13,6 +13,7 @@ use pnk::{
     RuntimeConfig, RuntimeProfile,
 };
 use serde::{Deserialize, Serialize};
+use toml_edit as te;
 
 use crate::error::{io_error, read, write_atomic, Error, Result};
 use crate::project::{
@@ -312,6 +313,117 @@ pub fn format_runtime_toml(doc: &RuntimeConfigDoc) -> Result<String> {
     Ok(out)
 }
 
+/// A scalar as the app's readers render it as text (`1`, `true`, `"1"` and `0x01` all read `1`); `None` for anything else.
+fn scalar_text(v: &te::Value) -> Option<String> {
+    match v {
+        te::Value::String(s) => Some(s.value().clone()),
+        te::Value::Integer(i) => Some(i.value().to_string()),
+        te::Value::Boolean(b) => Some(b.value().to_string()),
+        te::Value::Float(f) => Some(f.value().to_string()),
+        _ => None,
+    }
+}
+
+/// Makes the keys of `dst` that the editor owns (`keys`, or every key when `None`) hold what `src` holds.
+/// Other keys, comments and layout stay, and so does a value the editor reads the same as before.
+fn sync_keys(dst: &mut dyn te::TableLike, src: Option<&dyn te::TableLike>, keys: Option<&[&str]>) {
+    let owned = |k: &str| keys.is_none_or(|ks| ks.contains(&k));
+    let stale: Vec<String> =
+        dst.iter().map(|(k, _)| k.to_string()).filter(|k| owned(k) && src.and_then(|s| s.get(k)).is_none()).collect();
+    for k in stale {
+        dst.remove(&k);
+    }
+    let Some(src) = src else {
+        return;
+    };
+    for (k, item) in src.iter() {
+        let Some(new) = item.as_value().filter(|_| owned(k)) else {
+            continue;
+        };
+        match dst.get_mut(k).and_then(|i| i.as_value_mut()) {
+            Some(old) if scalar_text(old).is_some() && scalar_text(old) == scalar_text(new) => {}
+            Some(old) => {
+                let decor = old.decor().clone();
+                *old = new.clone();
+                *old.decor_mut() = decor;
+            }
+            None => {
+                dst.insert(k, te::Item::Value(new.clone()));
+            }
+        }
+    }
+}
+
+/// Syncs the table at `path` of `out` with the one in `new`, creating it when `new` has keys there. A table the
+/// editor owns whole (`keys` is `None`) that ends up empty is removed.
+fn sync_table(out: &mut te::Table, new: &te::Table, path: &[&str], keys: Option<&[&str]>) {
+    let src = path.iter().try_fold(new as &dyn te::TableLike, |t, k| t.get(k)?.as_table_like());
+    let create = src.is_some_and(|s| !s.is_empty());
+    let (leaf, parents) = path.split_last().expect("a table path is never empty");
+    let mut parent: &mut dyn te::TableLike = out;
+    for k in parents {
+        if !parent.contains_key(k) {
+            if !create {
+                return;
+            }
+            let mut t = te::Table::new();
+            t.set_implicit(true);
+            parent.insert(k, te::Item::Table(t));
+        }
+        match parent.get_mut(k).and_then(|i| i.as_table_like_mut()) {
+            Some(t) => parent = t,
+            None => return,
+        }
+    }
+    if !parent.contains_key(leaf) {
+        if !create {
+            return;
+        }
+        parent.insert(leaf, te::Item::Table(te::Table::new()));
+    }
+    let Some(dst) = parent.get_mut(leaf).and_then(|i| i.as_table_like_mut()) else {
+        return;
+    };
+    sync_keys(dst, src, keys);
+    if keys.is_none() && dst.is_empty() {
+        parent.remove(leaf);
+    }
+}
+
+/// Writes the editor's tables of `fresh` into the `profile/runtime.toml` text `existing`. What the editor does not
+/// show stays as it was: `[pacing]`, `[display_defaults]`, `[metadata]`, `[[options]]`, `[[driver_rules]]`, other
+/// `[engine]` and `[memory]` keys, comments and layout.
+fn merge_runtime_toml(existing: &str, fresh: &str) -> Result<String> {
+    let bad = |e: te::TomlError| Error::Value(format!("profile/runtime.toml is not valid TOML: {e}"));
+    let mut out: te::DocumentMut = existing.parse().map_err(bad)?;
+    let new: te::DocumentMut = fresh.parse().map_err(bad)?;
+    let (out_root, new_root) = (out.as_table_mut(), new.as_table());
+
+    sync_table(out_root, new_root, &["engine"], Some(&["family", "preset"]));
+    sync_table(
+        out_root,
+        new_root,
+        &["memory"],
+        Some(&["app_pool_bytes", "heap_size_bytes", "stack_size_kb", "mem_mode"]),
+    );
+    for section in ["gpu", "nvn", "host", "power"] {
+        sync_table(out_root, new_root, &["policies", section], None);
+    }
+    let backend_names = |t: &te::Table| -> Vec<String> {
+        t.get("driver_overrides")
+            .and_then(|i| i.as_table_like())
+            .map(|d| d.iter().map(|(k, _)| k.to_string()).collect())
+            .unwrap_or_default()
+    };
+    let mut backends = backend_names(out_root);
+    backends.extend(backend_names(new_root));
+    for backend in &backends {
+        sync_table(out_root, new_root, &["driver_overrides", backend], None);
+    }
+    sync_table(out_root, new_root, &["legacy_env"], None);
+    Ok(out.to_string())
+}
+
 fn remove_key_in_table(t: &mut Text, head: &str, k: &str) {
     let Some(h) = t.find_header(head) else {
         return;
@@ -328,7 +440,16 @@ fn remove_key_in_table(t: &mut Text, head: &str, k: &str) {
 /// Validates and atomically saves `profile/runtime.toml` plus `engine_baseline`/`engine_holds`.
 pub fn save_runtime_profile(project_dir: &Path, doc: &RuntimeConfigDoc) -> Result<RuntimeSaveReport> {
     let project = load_project(project_dir)?;
-    let toml_text = format_runtime_toml(doc)?;
+    let rt_path = project_dir.join("profile").join("runtime.toml");
+    let fresh = format_runtime_toml(doc)?;
+    let toml_text = if rt_path.is_file() {
+        let merged = merge_runtime_toml(&mncf::decode(&read(&rt_path)?)?, &fresh)?;
+        parse_runtime_config(merged.as_bytes())
+            .map_err(|e| Error::Value(format!("the Peanuts app would refuse this runtime profile: {e}")))?;
+        merged
+    } else {
+        fresh
+    };
 
     for (idx, hold) in doc.engine_holds.iter().enumerate() {
         if hold.gate.trim().is_empty() {
@@ -382,7 +503,6 @@ pub fn save_runtime_profile(project_dir: &Path, doc: &RuntimeConfigDoc) -> Resul
         }
     }
 
-    let rt_path = project_dir.join("profile").join("runtime.toml");
     write_atomic(&rt_path, toml_text.as_bytes())?;
 
     let manifest_updated = new_manifest_bytes != old_manifest.as_slice();
@@ -1216,6 +1336,110 @@ mod tests {
         bad.spin_budget_us = Some(70_000);
         let err = format_runtime_toml(&bad).unwrap_err().to_string();
         assert!(err.contains("the Peanuts app would refuse this runtime profile"), "{err}");
+    }
+
+    #[test]
+    fn saving_keeps_what_the_editor_does_not_show() {
+        let root = temp_dir("keep-sections");
+        let proj = root.join("proj");
+        let opts = ProjectInitOptions {
+            title_id: Some("0100000000ABC000".into()),
+            targets: vec!["peanuts".into()],
+            ..ProjectInitOptions::default()
+        };
+        crate::project::init_blank(&proj, &opts).unwrap();
+        let original = r#"format = "pnk-runtime/1"
+# Tuned on a test handheld.
+
+[engine]
+family = "ue4"
+preset = "ue4_lean_v1" # in step with the packer
+
+[memory]
+mem_reserve = 0x100000000
+mem_mode = "standard"
+
+[pacing]
+fps_limit = 60
+fps_modes = [30, 60]
+
+[display_defaults]
+screen_mode = "native_fill"
+avc_low_latency = false
+
+[metadata]
+title_id = "0100000000ABC000"
+builds = ["1.0.0"]
+
+[[options]]
+id = "fps60"
+label = "60 FPS"
+description = "Unlocks 60 FPS."
+default = true
+
+[[driver_rules]]
+recommend = "turnip"
+[driver_rules.when]
+any = true
+
+[policies.gpu]
+# The app reads tex_residency as text.
+tex_residency = "1"
+render_cond = false
+custom_knob = "2"
+
+[policies.host]
+spin_budget_us = 0x20
+
+[driver_overrides.turnip]
+pso_prewarm = true
+
+[legacy_env]
+EXAMPLE_FLAG = 1
+"#;
+        let rt_path = proj.join("profile").join("runtime.toml");
+        std::fs::write(&rt_path, original).unwrap();
+
+        // One value changed in the editor: only that line changes.
+        let mut doc = load_runtime_profile(&proj).unwrap();
+        doc.policies_gpu.insert("render_cond".into(), "true".into());
+        save_runtime_profile(&proj, &doc).unwrap();
+        let saved = std::fs::read_to_string(&rt_path).unwrap();
+        assert_eq!(saved, original.replace("render_cond = false", "render_cond = true"));
+        let typed = parse_runtime_toml(saved.as_bytes()).unwrap();
+        assert!(typed.policies.gpu.render_cond);
+        assert_eq!(typed.pacing.fps_modes, vec![30, 60]);
+        assert_eq!(typed.options.len(), 1);
+        assert_eq!(typed.driver_rules.len(), 1);
+
+        // Keys and tables the editor removes go; the rest stays.
+        let mut doc = load_runtime_profile(&proj).unwrap();
+        doc.spin_budget_us = None;
+        doc.policies_host.clear();
+        doc.driver_overrides.clear();
+        doc.mem_mode = None;
+        save_runtime_profile(&proj, &doc).unwrap();
+        let saved = std::fs::read_to_string(&rt_path).unwrap();
+        for gone in ["spin_budget_us", "[policies.host]", "[driver_overrides.turnip]", "mem_mode"] {
+            assert!(!saved.contains(gone), "{gone} still in:\n{saved}");
+        }
+        for kept in [
+            "# Tuned on a test handheld.",
+            "# in step with the packer",
+            "mem_reserve = 0x100000000",
+            "[pacing]",
+            "[display_defaults]",
+            "[metadata]",
+            "[[options]]",
+            "[driver_rules.when]",
+            "# The app reads",
+            "EXAMPLE_FLAG = 1",
+        ] {
+            assert!(saved.contains(kept), "{kept} missing in:\n{saved}");
+        }
+        parse_runtime_toml(saved.as_bytes()).unwrap();
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
