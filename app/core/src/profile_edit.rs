@@ -276,8 +276,9 @@ pub fn format_runtime_toml(doc: &RuntimeConfigDoc) -> Result<String> {
     };
     push_kv_table(&mut out, "[policies.gpu]", &doc.policies_gpu, section("gpu"), "policies.gpu")?;
     push_kv_table(&mut out, "[policies.nvn]", &doc.policies_nvn, section("nvn"), "policies.nvn")?;
-    // `spin_budget_us` has its own field; the loaded host map holds it too, so it is written once.
+    // `spin_budget_us` has its own field and it decides; the loaded host map holds the key too.
     let mut host = doc.policies_host.clone();
+    host.retain(|k, _| k.trim() != "spin_budget_us");
     if let Some(spin) = doc.spin_budget_us {
         host.insert("spin_budget_us".to_string(), spin.to_string());
     }
@@ -288,7 +289,12 @@ pub fn format_runtime_toml(doc: &RuntimeConfigDoc) -> Result<String> {
         let trimmed = backend.trim();
         if !trimmed.is_empty() {
             let path = format!("driver_overrides.{trimmed}");
-            push_kv_table(&mut out, &format!("[driver_overrides.{}]", toml_key(trimmed)), map, None, &path)?;
+            // The app reads every override value as text, so text is written as is.
+            let mut text = Table::new();
+            for k in map.keys() {
+                text.insert(k.trim(), Value::Str(String::new()));
+            }
+            push_kv_table(&mut out, &format!("[driver_overrides.{}]", toml_key(trimmed)), map, Some(&text), &path)?;
         }
     }
     let legacy_items: Vec<(&String, &String)> =
@@ -1188,6 +1194,13 @@ mod tests {
         // A loaded file holds spin_budget_us in the host table too; saving it again writes it once.
         let reloaded = from_pnk_runtime(&parse_runtime_config(text.as_bytes()).unwrap(), None, Vec::new());
         assert_eq!(format_runtime_toml(&reloaded).unwrap(), text);
+        // Clearing the field clears the key, also when the loaded host table still holds it.
+        let cleared = RuntimeConfigDoc { spin_budget_us: None, ..reloaded };
+        assert!(!format_runtime_toml(&cleared).unwrap().contains("spin_budget_us"));
+        // Override values stay text: "1.50" is not turned into the number 1.5.
+        let mut overrides = doc.clone();
+        overrides.driver_overrides.insert("turnip".into(), BTreeMap::from([("lod_bias".into(), "1.50".into())]));
+        assert!(format_runtime_toml(&overrides).unwrap().contains("lod_bias = \"1.50\"\n"));
 
         for (key, value, message) in [
             ("render_cond", "off", "policies.gpu.render_cond must be true or false"),
