@@ -1,8 +1,8 @@
 name: App release
 
 # A tag app-v<version> builds the native GPUI Mistel app (mistel-app) and mistel CLI installers and
-# archives on Windows and Linux, runs checks and install verification, and creates a draft GitHub Release
-# with SHA256SUMS and (when offline-signed) latest.json. See app/RELEASING.md.
+# archives on Windows and Linux, runs checks and install verification, and uploads them with SHA256SUMS into the
+# draft GitHub Release the maintainer created for the tag (it never creates a release itself). See app/RELEASING.md.
 
 on:
   push:
@@ -125,7 +125,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: The draft release
+    name: Files into the draft release
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: release
     runs-on: ubuntu-latest
@@ -139,18 +139,15 @@ jobs:
         with:
           name: release-files
           path: dist
-      - name: Draft release with PR notes since last app release
+      - name: Upload into the maintainer's draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # The maintainer creates the draft release (author, title, notes) before pushing the tag; this job only
+          # uploads the files into it. It never creates a release, so a release is never authored by the bot.
           tag="$GITHUB_REF_NAME"
-          version="${tag#app-v}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" --clobber dist/*
-          else
-            set -- --draft --verify-tag --title "Mistel $version" --generate-notes
-            prev=$(sh app/scripts/notes-start.sh "$tag")
-            if [ -n "$prev" ]; then set -- "$@" --notes-start-tag "$prev"; fi
-            case "$version" in *-*) set -- "$@" --prerelease ;; esac
-            gh release create "$tag" "$@" dist/*
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::No release $tag yet. Create the draft release yourself first (app/RELEASING.md, step 4), then re-run this job. The files are kept as the release-files artifact."
+            exit 1
           fi
+          gh release upload "$tag" --clobber dist/*

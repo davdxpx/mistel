@@ -4,7 +4,7 @@ How a release of the native GPUI Mistel desktop app (`mistel-app`) and `mistel` 
 
 ## What a release contains
 
-A tag `app-v<version>` pushed to `main` triggers [App release](../.github/workflows/app-release.yml). It checks formatting, Clippy, tests, and version consistency across the workspace, builds native release binaries (`mistel-app` + `mistel`) on Windows and Linux, verifies installation and single-instance file handoff (`app/scripts/install-check.ps1` and `app/scripts/install-check.sh`), and opens a **draft** GitHub Release with:
+A tag `app-v<version>` pushed to `main` triggers [App release](../.github/workflows/app-release.yml). It checks formatting, Clippy, tests, and version consistency across the workspace, builds native release binaries (`mistel-app` + `mistel`) on Windows and Linux, verifies installation and single-instance file handoff (`app/scripts/install-check.ps1` and `app/scripts/install-check.sh`), and uploads into the **draft** GitHub Release the maintainer created for the tag:
 
 | Artifact | Purpose |
 |---|---|
@@ -35,12 +35,14 @@ python app/scripts/version.py check app-v0.3.0
 1. Verify everything targetable for release is merged onto `main` and CI checks are green.
 2. Run a manual `App release` workflow dry run and verify installer smoke checks pass.
 3. Bump version if needed (`python app/scripts/version.py set <version>`), commit, and merge to `main`.
-4. Tag the release commit on `main` and push the tag:
+4. Create the draft release yourself, so the release is yours (author, title, notes), then tag the release commit on `main` and push the tag. The workflow only uploads the files into this draft; without it the upload job stops and keeps the files as the `release-files` artifact (re-run the job after creating the draft):
    ```bash
    git fetch origin
    git tag -a app-v<version> origin/main -m "Mistel <version>"
    git push origin app-v<version>
+   gh release create app-v<version> -R davdxpx/mistel --draft --verify-tag --title "Mistel <version>" --notes-file notes.md
    ```
+   Write `notes.md` for players: what gets better and why, then which file to take (see the 0.3.0 and 0.3.1 releases). Create the draft right after pushing the tag; the build takes about 15 minutes before it uploads.
 5. Sign the release installers offline with the native `mistel update sign` command (no Node, Tauri CLI, or external `minisign` binary needed), generating `.sig` files and `latest.json` directly:
    ```bash
    tag=app-v<version>
