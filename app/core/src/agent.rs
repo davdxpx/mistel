@@ -814,6 +814,64 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "display.edit_preview".to_string(),
+            description: "Validate and preview display/screen.toml (pnk-display/1) edits using round-trip-preserving TOML editing without writing.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Path to Mistel project directory." },
+                    "config": { "type": "object", "description": "ScreenConfigDoc JSON payload." },
+                    "aspect": { "type": "string", "description": "Optional preview aspect ratio (default 20:9)." },
+                    "mode": { "type": "string", "enum": ["handheld", "docked"], "description": "Optional operation mode." }
+                },
+                "required": ["project_dir", "config"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "display.edit_save".to_string(),
+            description: "Validate and atomically save display/screen.toml, optional [display_defaults], and capabilities.native_screen_fill.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Path to Mistel project directory." },
+                    "config": { "type": "object", "description": "ScreenConfigDoc JSON payload." },
+                    "aspect": { "type": "string", "description": "Optional preview aspect ratio (default 20:9)." },
+                    "mode": { "type": "string", "enum": ["handheld", "docked"], "description": "Optional operation mode." }
+                },
+                "required": ["project_dir", "config"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "display.aspect_patch_preview".to_string(),
+            description: "Validate and preview a Build-ID-bound aspect_float patch op with alignment, original-word, and overlap checks.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Path to Mistel project directory." },
+                    "draft": { "type": "object", "description": "AspectPatchDraft JSON payload." },
+                    "dump_dir": { "type": "string", "description": "Optional local Switch dump directory." }
+                },
+                "required": ["project_dir", "draft"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "display.aspect_patch_save".to_string(),
+            description: "Validate and atomically upsert a Build-ID-bound aspect_float patch op into profile/patches.toml.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Path to Mistel project directory." },
+                    "draft": { "type": "object", "description": "AspectPatchDraft JSON payload." },
+                    "dump_dir": { "type": "string", "description": "Optional local Switch dump directory." }
+                },
+                "required": ["project_dir", "draft"],
+                "additionalProperties": false
+            }),
+        },
     ];
     debug_assert!(tools.iter().all(|t| !is_forbidden_tool_name(&t.name)));
     tools
@@ -1604,6 +1662,66 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
                 kit_workflows::derive_compat_features(&proj_dir).map_err(|e| ToolError::Execution(e.to_string()))?;
             serde_json::to_value(rep).map_err(|e| ToolError::Execution(e.to_string()))
         }
+        "display.edit_preview" => {
+            let proj_dir = PathBuf::from(required_string(&args, "project_dir")?);
+            let cfg_val = args
+                .get("config")
+                .cloned()
+                .ok_or_else(|| ToolError::InvalidArguments("missing required object 'config'".into()))?;
+            let cfg: kit_workflows::ScreenConfigDoc = serde_json::from_value(cfg_val)
+                .map_err(|e| ToolError::InvalidArguments(format!("invalid 'config': {e}")))?;
+            let aspect = optional_string(&args, "aspect")?;
+            let mode = match optional_string(&args, "mode")? {
+                Some(m) => OperationMode::parse(m).map_err(|e| ToolError::InvalidArguments(e.to_string()))?,
+                None => OperationMode::Handheld,
+            };
+            let rep = kit_workflows::preview_screen_config(&proj_dir, &cfg, aspect, mode)
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "display.edit_save" => {
+            let proj_dir = PathBuf::from(required_string(&args, "project_dir")?);
+            let cfg_val = args
+                .get("config")
+                .cloned()
+                .ok_or_else(|| ToolError::InvalidArguments("missing required object 'config'".into()))?;
+            let cfg: kit_workflows::ScreenConfigDoc = serde_json::from_value(cfg_val)
+                .map_err(|e| ToolError::InvalidArguments(format!("invalid 'config': {e}")))?;
+            let aspect = optional_string(&args, "aspect")?;
+            let mode = match optional_string(&args, "mode")? {
+                Some(m) => OperationMode::parse(m).map_err(|e| ToolError::InvalidArguments(e.to_string()))?,
+                None => OperationMode::Handheld,
+            };
+            let rep = kit_workflows::save_screen_config(&proj_dir, &cfg, aspect, mode)
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "display.aspect_patch_preview" => {
+            let proj_dir = PathBuf::from(required_string(&args, "project_dir")?);
+            let draft_val = args
+                .get("draft")
+                .cloned()
+                .ok_or_else(|| ToolError::InvalidArguments("missing required object 'draft'".into()))?;
+            let draft: kit_workflows::AspectPatchDraft = serde_json::from_value(draft_val)
+                .map_err(|e| ToolError::InvalidArguments(format!("invalid 'draft': {e}")))?;
+            let dump_dir = optional_string(&args, "dump_dir")?.map(PathBuf::from);
+            let rep = kit_workflows::preview_aspect_patch(&proj_dir, &draft, dump_dir.as_deref())
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "display.aspect_patch_save" => {
+            let proj_dir = PathBuf::from(required_string(&args, "project_dir")?);
+            let draft_val = args
+                .get("draft")
+                .cloned()
+                .ok_or_else(|| ToolError::InvalidArguments("missing required object 'draft'".into()))?;
+            let draft: kit_workflows::AspectPatchDraft = serde_json::from_value(draft_val)
+                .map_err(|e| ToolError::InvalidArguments(format!("invalid 'draft': {e}")))?;
+            let dump_dir = optional_string(&args, "dump_dir")?.map(PathBuf::from);
+            let rep = kit_workflows::save_aspect_patch(&proj_dir, &draft, dump_dir.as_deref())
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| ToolError::Execution(e.to_string()))
+        }
         _ => Err(ToolError::UnknownTool(format!("unknown tool {name:?}"))),
     }
 }
@@ -1659,6 +1777,10 @@ mod tests {
                 "kit.options_preview",
                 "kit.options_save",
                 "kit.compat_features",
+                "display.edit_preview",
+                "display.edit_save",
+                "display.aspect_patch_preview",
+                "display.aspect_patch_save",
             ]
         );
         for name in &names {

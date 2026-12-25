@@ -17,6 +17,9 @@ use pnk::{
 use serde::{Deserialize, Serialize};
 use toml_edit as te;
 
+use crate::display_plan::{
+    parse_aspect_with_half, plan_display_from_config, DisplayPlanReport, OperationMode, SafeInsets,
+};
 use crate::error::{io_error, read, write_atomic, Error, Result};
 use crate::profile_edit::{
     check_patches_bytes_against_dump, preview_typed_patch_op, upsert_typed_patch_op, PatchOpDraft, PatchesCheckReport,
@@ -940,6 +943,537 @@ pub fn derive_compat_features(project_dir: &Path) -> Result<DerivedCompatFeature
     Ok(DerivedCompatFeatures { derived, current, mismatches, signals })
 }
 
+const VALID_SCREEN_GRADES: [&str; 3] = ["full", "pillarbox-ui", "3d-only"];
+const VALID_ASPECT_FORMULAS: [&str; 4] = ["ratio", "inv_ratio", "width_px", "height_px"];
+
+/// Editable `display/screen.toml` (`pnk-display/1`) and optional `profile/runtime.toml`
+/// `[display_defaults]` document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenConfigDoc {
+    pub min_aspect: f64,
+    pub max_aspect: f64,
+    #[serde(default)]
+    pub modes: Vec<String>,
+    pub grade: String,
+    #[serde(default = "default_true")]
+    pub respect_safe_insets: bool,
+    #[serde(default)]
+    pub half_aspect: bool,
+    #[serde(default)]
+    pub resolution_strategy: Option<String>,
+    #[serde(default = "default_handheld")]
+    pub base_handheld: [u32; 2],
+    #[serde(default = "default_docked")]
+    pub base_docked: [u32; 2],
+    #[serde(default = "default_align")]
+    pub align: u32,
+    #[serde(default)]
+    pub resolution_anchor: Option<String>,
+    #[serde(default)]
+    pub wider_fov_mode: Option<String>,
+    #[serde(default)]
+    pub taller_fov_mode: Option<String>,
+    #[serde(default = "default_true")]
+    pub unconstrain_aspect: bool,
+    #[serde(default)]
+    pub movies: Option<String>,
+    #[serde(default)]
+    pub ui_mode: Option<String>,
+    #[serde(default)]
+    pub engine_rules: Option<String>,
+    #[serde(default)]
+    pub safe_area_margin_pct: f64,
+    /// Optional `[display_defaults]` keys to sync into `profile/runtime.toml` on save.
+    #[serde(default)]
+    pub screen_mode: Option<String>,
+    #[serde(default)]
+    pub screen_mode_free: Option<bool>,
+    #[serde(default)]
+    pub screen_mode_handheld: Option<String>,
+    #[serde(default)]
+    pub screen_mode_note: Option<String>,
+    #[serde(default)]
+    pub render_base: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_handheld() -> [u32; 2] {
+    [1280, 720]
+}
+
+fn default_docked() -> [u32; 2] {
+    [1920, 1080]
+}
+
+fn default_align() -> u32 {
+    8
+}
+
+impl Default for ScreenConfigDoc {
+    fn default() -> Self {
+        Self {
+            min_aspect: 1.0,
+            max_aspect: 2.4,
+            modes: vec!["native_fill".to_string(), "16:9".to_string()],
+            grade: "full".to_string(),
+            respect_safe_insets: true,
+            half_aspect: false,
+            resolution_strategy: Some("hor_plus_vert_plus".to_string()),
+            base_handheld: default_handheld(),
+            base_docked: default_docked(),
+            align: default_align(),
+            resolution_anchor: None,
+            wider_fov_mode: Some("maintain_y_fov".to_string()),
+            taller_fov_mode: Some("maintain_x_fov".to_string()),
+            unconstrain_aspect: true,
+            movies: Some("aspect_fit".to_string()),
+            ui_mode: Some("reanchor".to_string()),
+            engine_rules: None,
+            safe_area_margin_pct: 0.0,
+            screen_mode: None,
+            screen_mode_free: None,
+            screen_mode_handheld: None,
+            screen_mode_note: None,
+            render_base: None,
+        }
+    }
+}
+
+/// Preview / save report for editing `display/screen.toml` and `[display_defaults]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenWorkflowReport {
+    pub ok: bool,
+    pub written: bool,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub preview_toml: String,
+    pub plan: Option<DisplayPlanReport>,
+    pub manifest_updated: bool,
+}
+
+/// Guided draft for an `aspect_float` typed patch entry bound to Build IDs and dump bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AspectPatchDraft {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default = "default_main_module")]
+    pub module: String,
+    pub offset: u64,
+    #[serde(default = "default_ratio_formula")]
+    pub formula: String,
+    #[serde(default)]
+    pub builds: Vec<String>,
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub expect_hex: Option<String>,
+}
+
+fn default_main_module() -> String {
+    "main".to_string()
+}
+
+fn default_ratio_formula() -> String {
+    "ratio".to_string()
+}
+
+/// Preview / save report for guided `aspect_float` patch editing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AspectPatchReport {
+    pub ok: bool,
+    pub written: bool,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub preview_toml: String,
+    pub patch_check: Option<PatchesCheckReport>,
+}
+
+fn screen_grade_wire(grade: ScreenFillGrade) -> &'static str {
+    match grade {
+        ScreenFillGrade::Full => "full",
+        ScreenFillGrade::PillarboxUi => "pillarbox-ui",
+        ScreenFillGrade::ThreeDOnly => "3d-only",
+    }
+}
+
+/// Reads `display/screen.toml` and optional `profile/runtime.toml` `[display_defaults]` into a `ScreenConfigDoc`.
+pub fn load_screen_config_doc(project_dir: &Path) -> Result<ScreenConfigDoc> {
+    let _project = load_project(project_dir)?;
+    let mut doc = ScreenConfigDoc::default();
+    let screen_path = project_dir.join("display").join("screen.toml");
+    if screen_path.is_file() {
+        let cfg = parse_screen_config(&read(&screen_path)?).map_err(|e| Error::Value(e.to_string()))?;
+        doc.min_aspect = cfg.min_aspect;
+        doc.max_aspect = cfg.max_aspect;
+        doc.modes = cfg.modes;
+        doc.grade = screen_grade_wire(cfg.grade).to_string();
+        doc.respect_safe_insets = cfg.respect_safe_insets;
+        doc.half_aspect = cfg.half_aspect;
+        doc.resolution_strategy = cfg.resolution_strategy;
+        doc.base_handheld = cfg.base_handheld;
+        doc.base_docked = cfg.base_docked;
+        doc.align = cfg.align;
+        doc.resolution_anchor = cfg.resolution_anchor;
+        doc.wider_fov_mode = cfg.wider_fov_mode;
+        doc.taller_fov_mode = cfg.taller_fov_mode;
+        doc.unconstrain_aspect = cfg.unconstrain_aspect;
+        doc.movies = cfg.movies;
+        doc.ui_mode = cfg.ui_mode;
+        doc.engine_rules = cfg.engine_rules;
+        doc.safe_area_margin_pct = cfg.safe_area_margin_pct;
+    }
+
+    let rt_path = project_dir.join("profile").join("runtime.toml");
+    if rt_path.is_file() {
+        if let Ok(rt) = parse_runtime_toml(&read(&rt_path)?) {
+            doc.screen_mode = Some(rt.display_defaults.screen_mode);
+            doc.screen_mode_free = Some(rt.display_defaults.screen_mode_free);
+            doc.screen_mode_handheld = rt.display_defaults.screen_mode_handheld;
+            doc.screen_mode_note = rt.display_defaults.screen_mode_note;
+            doc.render_base = rt.display_defaults.render_base;
+        }
+    }
+    Ok(doc)
+}
+
+fn apply_screen_to_doc(existing: &str, doc: &ScreenConfigDoc) -> Result<String> {
+    let mut parsed = parse_doc(existing)?;
+    if !parsed.contains_key("format") {
+        parsed.insert("format", te::Item::Value(te::Value::from("pnk-display/1")));
+    }
+
+    let sup = ensure_table(&mut parsed, "support")?;
+    set_or_remove_value(sup, "min_aspect", Some(te::Value::from(doc.min_aspect)));
+    set_or_remove_value(sup, "max_aspect", Some(te::Value::from(doc.max_aspect)));
+    if doc.modes.is_empty() {
+        set_or_remove_value(sup, "modes", None);
+    } else {
+        let mut arr = te::Array::new();
+        for m in &doc.modes {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() {
+                arr.push(trimmed);
+            }
+        }
+        set_or_remove_value(sup, "modes", Some(te::Value::Array(arr)));
+    }
+    set_or_remove_str(sup, "grade", Some(doc.grade.trim()));
+    set_or_remove_bool(sup, "respect_safe_insets", Some(doc.respect_safe_insets));
+    if doc.half_aspect {
+        set_or_remove_bool(sup, "half_aspect", Some(true));
+    } else if sup.contains_key("half_aspect") {
+        set_or_remove_bool(sup, "half_aspect", Some(false));
+    }
+
+    let res = ensure_table(&mut parsed, "resolution")?;
+    set_or_remove_str(res, "strategy", doc.resolution_strategy.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    let mut hh = te::Array::new();
+    hh.push(i64::from(doc.base_handheld[0]));
+    hh.push(i64::from(doc.base_handheld[1]));
+    set_or_remove_value(res, "base_handheld", Some(te::Value::Array(hh)));
+    let mut dk = te::Array::new();
+    dk.push(i64::from(doc.base_docked[0]));
+    dk.push(i64::from(doc.base_docked[1]));
+    set_or_remove_value(res, "base_docked", Some(te::Value::Array(dk)));
+    set_or_remove_int(res, "align", Some(i64::from(doc.align)));
+    set_or_remove_str(res, "anchor", doc.resolution_anchor.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+
+    let cam = ensure_table(&mut parsed, "camera")?;
+    set_or_remove_str(cam, "wider_fov_mode", doc.wider_fov_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    set_or_remove_str(cam, "taller_fov_mode", doc.taller_fov_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    set_or_remove_bool(cam, "unconstrain_aspect", Some(doc.unconstrain_aspect));
+    set_or_remove_str(cam, "movies", doc.movies.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+
+    let ui = ensure_table(&mut parsed, "ui")?;
+    set_or_remove_str(ui, "mode", doc.ui_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    set_or_remove_str(ui, "engine_rules", doc.engine_rules.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    set_or_remove_value(ui, "safe_area_margin_pct", Some(te::Value::from(doc.safe_area_margin_pct)));
+
+    Ok(render_doc(&parsed))
+}
+
+/// Validates and previews a `display/screen.toml` edit without modifying any file on disk.
+pub fn preview_screen_config(
+    project_dir: &Path,
+    doc: &ScreenConfigDoc,
+    target_aspect: Option<&str>,
+    mode: OperationMode,
+) -> Result<ScreenWorkflowReport> {
+    let _project = load_project(project_dir)?;
+    let screen_path = project_dir.join("display").join("screen.toml");
+    let existing = if screen_path.is_file() {
+        mncf::decode(&read(&screen_path)?)?
+    } else {
+        "format = \"pnk-display/1\"\n".to_string()
+    };
+
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+
+    if !doc.min_aspect.is_finite()
+        || !doc.max_aspect.is_finite()
+        || doc.min_aspect <= 0.0
+        || doc.min_aspect > doc.max_aspect
+    {
+        errors.push("require finite 0.0 < min_aspect <= max_aspect".to_string());
+    }
+    let grade = doc.grade.trim();
+    if !VALID_SCREEN_GRADES.contains(&grade) {
+        errors.push(format!("unknown support.grade {grade:?} (expected one of: {})", VALID_SCREEN_GRADES.join(", ")));
+    }
+    if !(1..=256).contains(&doc.align) {
+        errors.push(format!("resolution.align ({}) must be in 1..=256", doc.align));
+    }
+    if !(0.0..=25.0).contains(&doc.safe_area_margin_pct) {
+        errors.push(format!("ui.safe_area_margin_pct ({}) must be in 0.0..=25.0", doc.safe_area_margin_pct));
+    }
+
+    let preview_toml = apply_screen_to_doc(&existing, doc)?;
+    let plan = match parse_screen_config(preview_toml.as_bytes()) {
+        Ok(cfg) => {
+            let aspect_str = target_aspect.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("20:9");
+            match parse_aspect_with_half(aspect_str, doc.half_aspect) {
+                Ok(target) => match plan_display_from_config(&cfg, &target, mode, SafeInsets::default(), None) {
+                    Ok(p) => {
+                        warnings.extend(p.warnings.clone());
+                        Some(p)
+                    }
+                    Err(e) => {
+                        errors.push(format!("display plan preview failed: {e}"));
+                        None
+                    }
+                },
+                Err(e) => {
+                    errors.push(format!("invalid preview aspect {aspect_str:?}: {e}"));
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            errors.push(format!("display/screen.toml rejected: {e}"));
+            None
+        }
+    };
+
+    Ok(ScreenWorkflowReport {
+        ok: errors.is_empty(),
+        written: false,
+        errors,
+        warnings,
+        preview_toml,
+        plan,
+        manifest_updated: false,
+    })
+}
+
+/// Validates and atomically saves `display/screen.toml`, optionally updates `[display_defaults]`
+/// in `profile/runtime.toml`, and enables `capabilities.native_screen_fill = true` in the manifest.
+pub fn save_screen_config(
+    project_dir: &Path,
+    doc: &ScreenConfigDoc,
+    target_aspect: Option<&str>,
+    mode: OperationMode,
+) -> Result<ScreenWorkflowReport> {
+    let mut report = preview_screen_config(project_dir, doc, target_aspect, mode)?;
+    if !report.ok {
+        return Err(Error::Value(format!("display screen validation failed: {}", report.errors.join("; "))));
+    }
+
+    let screen_path = project_dir.join("display").join("screen.toml");
+    if let Some(parent) = screen_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| io_error(parent, &e))?;
+    }
+    write_atomic(&screen_path, report.preview_toml.as_bytes())?;
+    report.written = true;
+
+    let has_rt_defaults = doc.screen_mode.is_some()
+        || doc.screen_mode_free.is_some()
+        || doc.screen_mode_handheld.is_some()
+        || doc.screen_mode_note.is_some()
+        || doc.render_base.is_some();
+    if has_rt_defaults {
+        let (rt_path, existing_rt) = ensure_runtime_text(project_dir)?;
+        let mut parsed = parse_doc(&existing_rt)?;
+        if !parsed.contains_key("format") {
+            parsed.insert("format", te::Item::Value(te::Value::from("pnk-runtime/1")));
+        }
+        let dd = ensure_table(&mut parsed, "display_defaults")?;
+        if let Some(ref s) = doc.screen_mode {
+            set_or_remove_str(dd, "screen_mode", Some(s.trim()).filter(|v| !v.is_empty()));
+        }
+        if let Some(b) = doc.screen_mode_free {
+            set_or_remove_bool(dd, "screen_mode_free", Some(b));
+        }
+        if let Some(ref s) = doc.screen_mode_handheld {
+            set_or_remove_str(dd, "screen_mode_handheld", Some(s.trim()).filter(|v| !v.is_empty()));
+        }
+        if let Some(ref s) = doc.screen_mode_note {
+            set_or_remove_str(dd, "screen_mode_note", Some(s.trim()).filter(|v| !v.is_empty()));
+        }
+        if let Some(ref s) = doc.render_base {
+            set_or_remove_str(dd, "render_base", Some(s.trim()).filter(|v| !v.is_empty()));
+        }
+        let rendered_rt = render_doc(&parsed);
+        if let Err(e) = parse_runtime_config(rendered_rt.as_bytes()) {
+            return Err(Error::Value(format!("runtime display_defaults rejected: {e}")));
+        }
+        if let Some(parent) = rt_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| io_error(parent, &e))?;
+        }
+        write_atomic(&rt_path, rendered_rt.as_bytes())?;
+    }
+
+    let manifest_path = if project_dir.join("mistel.toml").is_file() {
+        project_dir.join("mistel.toml")
+    } else {
+        project_dir.join("kit.toml")
+    };
+    if manifest_path.is_file() {
+        let mut mf = parse_doc(&mncf::decode(&read(&manifest_path)?)?)?;
+        let caps = ensure_table(&mut mf, "capabilities")?;
+        let prev = caps.get("native_screen_fill").and_then(te::Item::as_value).and_then(te::Value::as_bool);
+        if prev != Some(true) {
+            set_or_remove_bool(caps, "native_screen_fill", Some(true));
+            write_atomic(&manifest_path, render_doc(&mf).as_bytes())?;
+            report.manifest_updated = true;
+        }
+    }
+
+    Ok(report)
+}
+
+fn is_build_id_hex(raw: &str) -> bool {
+    (16..=64).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validates and previews a Build-ID-bound `aspect_float` patch entry against `profile/patches.toml`
+/// and an optional linked Switch dump without writing to disk.
+pub fn preview_aspect_patch(
+    project_dir: &Path,
+    draft: &AspectPatchDraft,
+    dump_dir: Option<&Path>,
+) -> Result<AspectPatchReport> {
+    let project = load_project(project_dir)?;
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+
+    let formula = draft.formula.trim();
+    if !VALID_ASPECT_FORMULAS.contains(&formula) {
+        errors.push(format!(
+            "unknown aspect_float formula {formula:?} (expected one of: {})",
+            VALID_ASPECT_FORMULAS.join(", ")
+        ));
+    }
+    if draft.offset % 4 != 0 {
+        errors.push(format!("ARM64 aspect patch offset 0x{:X} must be 4-byte aligned", draft.offset));
+    }
+
+    let clean_builds: Vec<String> =
+        draft.builds.iter().map(|b| b.trim().to_string()).filter(|b| !b.is_empty()).collect();
+    if clean_builds.is_empty() {
+        errors.push("aspect_float patch must be bound to at least one Build ID in `builds`".to_string());
+    } else if !project.builds.is_empty() {
+        for b in &clean_builds {
+            let known = project.builds.contains_key(b)
+                || project.builds.values().any(|pb| {
+                    pb.version == *b
+                        || pb.main.eq_ignore_ascii_case(b)
+                        || (pb.main.len() >= 16
+                            && b.len() >= 16
+                            && pb.main.to_ascii_lowercase().starts_with(&b.to_ascii_lowercase()))
+                });
+            if !known {
+                errors.push(format!("build binding {b:?} does not match any build in [builds]"));
+            }
+        }
+    } else {
+        for b in &clean_builds {
+            if !is_build_id_hex(b) {
+                errors.push(format!("build binding {b:?} must be a 16..=64 hex Build ID when [builds] is empty"));
+            }
+        }
+    }
+
+    let patch_draft = PatchOpDraft {
+        id: draft.id.clone(),
+        op: "aspect_float".to_string(),
+        module: if draft.module.trim().is_empty() { "main".to_string() } else { draft.module.trim().to_string() },
+        offset: draft.offset,
+        builds: clean_builds,
+        when: draft.when.clone(),
+        expect_hex: draft.expect_hex.clone(),
+        params: BTreeMap::from([("formula".to_string(), formula.to_string())]),
+    };
+
+    let (preview_toml, patch_check) = match preview_typed_patch_op(project_dir, &patch_draft, dump_dir) {
+        Ok((rendered, check)) => {
+            if check.conflict_count > 0 {
+                errors.push(format!("aspect_float patch introduces {} conflict(s)", check.conflict_count));
+            }
+            for item in &check.items {
+                if matches!(
+                    item.status.as_str(),
+                    "expect_mismatch"
+                        | "unaligned"
+                        | "out_of_bounds"
+                        | "pattern_not_found"
+                        | "pattern_ambiguous"
+                        | "module_missing"
+                        | "missing_expect"
+                        | "unsupported_site"
+                ) {
+                    errors.push(format!("patch check failed ({}): {}", item.status, item.detail));
+                }
+            }
+            if dump_dir.is_none() {
+                warnings.push("no dump linked; original 4-byte word could not be verified against binary".into());
+            }
+            (rendered, Some(check))
+        }
+        Err(e) => {
+            errors.push(format!("aspect_float patch invalid: {e}"));
+            (String::new(), None)
+        }
+    };
+
+    Ok(AspectPatchReport { ok: errors.is_empty(), written: false, errors, warnings, preview_toml, patch_check })
+}
+
+/// Validates and atomically upserts a Build-ID-bound `aspect_float` entry into `profile/patches.toml`.
+pub fn save_aspect_patch(
+    project_dir: &Path,
+    draft: &AspectPatchDraft,
+    dump_dir: Option<&Path>,
+) -> Result<AspectPatchReport> {
+    let mut report = preview_aspect_patch(project_dir, draft, dump_dir)?;
+    if !report.ok {
+        return Err(Error::Value(format!("aspect patch validation failed: {}", report.errors.join("; "))));
+    }
+    let clean_builds: Vec<String> =
+        draft.builds.iter().map(|b| b.trim().to_string()).filter(|b| !b.is_empty()).collect();
+    let patch_draft = PatchOpDraft {
+        id: draft.id.clone(),
+        op: "aspect_float".to_string(),
+        module: if draft.module.trim().is_empty() { "main".to_string() } else { draft.module.trim().to_string() },
+        offset: draft.offset,
+        builds: clean_builds,
+        when: draft.when.clone(),
+        expect_hex: draft.expect_hex.clone(),
+        params: BTreeMap::from([("formula".to_string(), draft.formula.trim().to_string())]),
+    };
+    let check = upsert_typed_patch_op(project_dir, &patch_draft, dump_dir)?;
+    report.patch_check = Some(check);
+    report.written = true;
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1118,6 +1652,119 @@ mod tests {
         let bad_fps_rep = preview_fps_config(&proj, &bad_fps, None).unwrap();
         assert!(!bad_fps_rep.ok);
         assert!(bad_fps_rep.errors.iter().any(|e| e.contains("patch draft invalid")));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn synthetic_nso_with_word(build_id: [u8; 16], code: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x100 + code.len()];
+        buf[0..4].copy_from_slice(b"NSO0");
+        buf[0x10..0x14].copy_from_slice(&0x100u32.to_le_bytes());
+        buf[0x18..0x1C].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        let end = 0x100 + code.len();
+        buf[0x20..0x24].copy_from_slice(&(end as u32).to_le_bytes());
+        buf[0x24..0x28].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        buf[0x30..0x34].copy_from_slice(&(end as u32).to_le_bytes());
+        buf[0x34..0x38].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        buf[0x40..0x50].copy_from_slice(&build_id);
+        buf[0x100..].copy_from_slice(code);
+        buf
+    }
+
+    #[test]
+    fn screen_and_aspect_patch_workflows_enforce_safety_and_roundtrip() {
+        let root = temp_dir("aspect");
+        let dump = root.join("dump").join("0100000000ABC000");
+        std::fs::create_dir_all(dump.join("exefs")).unwrap();
+        std::fs::create_dir_all(dump.join("romfs")).unwrap();
+        let bid = [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00];
+        let mut code = vec![0x1F, 0x20, 0x03, 0xD5, 0x00, 0x10, 0x2E, 0x1E];
+        code.resize(0x40, 0x00);
+        std::fs::write(dump.join("exefs").join("main"), synthetic_nso_with_word(bid, &code)).unwrap();
+
+        let proj = root.join("proj");
+        crate::project::init_from_dump(&dump, &proj, &ProjectInitOptions::default()).unwrap();
+        let screen_path = proj.join("display").join("screen.toml");
+        std::fs::create_dir_all(screen_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &screen_path,
+            "format = \"pnk-display/1\"\n# Keep screen comment\n\n[support]\nmin_aspect = 1.0\nmax_aspect = 2.4\nmodes = [\"native_fill\"]\ngrade = \"full\"\n",
+        )
+        .unwrap();
+
+        let sc_doc = ScreenConfigDoc {
+            half_aspect: true,
+            modes: vec!["native_fill".into(), "half_aspect".into()],
+            screen_mode: Some("free".into()),
+            screen_mode_free: Some(true),
+            ..ScreenConfigDoc::default()
+        };
+        let sc_saved = save_screen_config(&proj, &sc_doc, Some("20:9"), OperationMode::Handheld).unwrap();
+        assert!(sc_saved.ok && sc_saved.written);
+        assert!(sc_saved.plan.as_ref().unwrap().half_aspect);
+        assert!(std::fs::read_to_string(&screen_path).unwrap().contains("# Keep screen comment"));
+        assert!(load_screen_config_doc(&proj).unwrap().half_aspect);
+
+        let build_id_hex = "A1B2C3D4E5F6071899AABBCCDDEEFF00".to_string();
+
+        // Reject missing Build ID binding.
+        let no_build = AspectPatchDraft {
+            id: Some("aspect-main".into()),
+            offset: 0x04,
+            formula: "ratio".into(),
+            expect_hex: Some("00 10 2E 1E".into()),
+            ..AspectPatchDraft::default()
+        };
+        assert!(!preview_aspect_patch(&proj, &no_build, Some(&dump)).unwrap().ok);
+
+        // Reject unaligned offset.
+        let unaligned = AspectPatchDraft {
+            id: Some("aspect-main".into()),
+            offset: 0x06,
+            formula: "ratio".into(),
+            builds: vec![build_id_hex.clone()],
+            expect_hex: Some("00 10 2E 1E".into()),
+            ..AspectPatchDraft::default()
+        };
+        assert!(!preview_aspect_patch(&proj, &unaligned, Some(&dump)).unwrap().ok);
+
+        // Reject wrong original 4-byte word against linked dump.
+        let bad_word = AspectPatchDraft {
+            id: Some("aspect-main".into()),
+            offset: 0x04,
+            formula: "ratio".into(),
+            builds: vec![build_id_hex.clone()],
+            expect_hex: Some("FF FF FF FF".into()),
+            ..AspectPatchDraft::default()
+        };
+        let bad_word_rep = preview_aspect_patch(&proj, &bad_word, Some(&dump)).unwrap();
+        assert!(!bad_word_rep.ok);
+        assert!(bad_word_rep.errors.iter().any(|e| e.contains("mismatch")));
+
+        // Save valid Build-ID-bound aspect_float patch.
+        let good = AspectPatchDraft {
+            id: Some("aspect-main".into()),
+            offset: 0x04,
+            formula: "ratio".into(),
+            builds: vec![build_id_hex.clone()],
+            expect_hex: Some("00 10 2E 1E".into()),
+            ..AspectPatchDraft::default()
+        };
+        let saved = save_aspect_patch(&proj, &good, Some(&dump)).unwrap();
+        assert!(saved.ok && saved.written);
+
+        // Reject overlapping conflict with existing patch.
+        let overlap = AspectPatchDraft {
+            id: Some("aspect-dup".into()),
+            offset: 0x04,
+            formula: "inv_ratio".into(),
+            builds: vec![build_id_hex],
+            expect_hex: Some("00 10 2E 1E".into()),
+            ..AspectPatchDraft::default()
+        };
+        let overlap_rep = preview_aspect_patch(&proj, &overlap, Some(&dump)).unwrap();
+        assert!(!overlap_rep.ok);
+        assert!(overlap_rep.errors.iter().any(|e| e.contains("conflict")));
 
         std::fs::remove_dir_all(&root).unwrap();
     }

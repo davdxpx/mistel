@@ -82,6 +82,7 @@ public final class ScreenConfig {
     private final List<String> modes;
     private final Grade grade;
     private final boolean respectSafeInsets;
+    private final boolean halfAspect;
     private final String resolutionStrategy;
     private final int[] baseHandheld;
     private final int[] baseDocked;
@@ -110,11 +111,23 @@ public final class ScreenConfig {
             int align, String resolutionAnchor, String widerFovMode, String tallerFovMode,
             boolean unconstrainAspect, String movies, String uiMode, String engineRules,
             double safeAreaMarginPct, List<ReplayRule> replayRules) {
+        this(minAspect, maxAspect, modes, grade, respectSafeInsets, false, resolutionStrategy,
+                baseHandheld, baseDocked, align, resolutionAnchor, widerFovMode, tallerFovMode,
+                unconstrainAspect, movies, uiMode, engineRules, safeAreaMarginPct, replayRules);
+    }
+
+    public ScreenConfig(double minAspect, double maxAspect, List<String> modes, Grade grade,
+            boolean respectSafeInsets, boolean halfAspect, String resolutionStrategy,
+            int[] baseHandheld, int[] baseDocked, int align, String resolutionAnchor,
+            String widerFovMode, String tallerFovMode, boolean unconstrainAspect, String movies,
+            String uiMode, String engineRules, double safeAreaMarginPct,
+            List<ReplayRule> replayRules) {
         this.minAspect = minAspect;
         this.maxAspect = maxAspect;
         this.modes = Collections.unmodifiableList(new ArrayList<>(modes));
         this.grade = Objects.requireNonNull(grade, "grade");
         this.respectSafeInsets = respectSafeInsets;
+        this.halfAspect = halfAspect;
         this.resolutionStrategy = resolutionStrategy;
         this.baseHandheld = baseHandheld.clone();
         this.baseDocked = baseDocked.clone();
@@ -203,6 +216,7 @@ public final class ScreenConfig {
             throw new PnkException("schema:support.grade", "unknown display grade: " + gradeStr);
         }
         boolean respectSafeInsets = PnkUtf8.optBool(sup, "respect_safe_insets", true, "support");
+        boolean halfAspect = PnkUtf8.optBool(sup, "half_aspect", false, "support");
 
         Map<String, Object> resTbl = PnkUtf8.optTable(doc, "resolution", "display");
         String resolutionStrategy = resTbl == null ? null : PnkUtf8.optStr(resTbl, "strategy", "resolution");
@@ -272,7 +286,7 @@ public final class ScreenConfig {
             }
         }
 
-        return new ScreenConfig(minAspect, maxAspect, modes, grade, respectSafeInsets,
+        return new ScreenConfig(minAspect, maxAspect, modes, grade, respectSafeInsets, halfAspect,
                 resolutionStrategy, baseHandheld, baseDocked, align, resolutionAnchor,
                 widerFovMode, tallerFovMode, unconstrainAspect, movies, uiMode, engineRules,
                 safeAreaMarginPct, replayRules);
@@ -296,6 +310,10 @@ public final class ScreenConfig {
 
     public boolean respectSafeInsets() {
         return respectSafeInsets;
+    }
+
+    public boolean halfAspect() {
+        return halfAspect;
     }
 
     public String resolutionStrategy() {
@@ -364,6 +382,7 @@ public final class ScreenConfig {
                 && modes.equals(that.modes)
                 && grade == that.grade
                 && respectSafeInsets == that.respectSafeInsets
+                && halfAspect == that.halfAspect
                 && Objects.equals(resolutionStrategy, that.resolutionStrategy)
                 && Arrays.equals(baseHandheld, that.baseHandheld)
                 && Arrays.equals(baseDocked, that.baseDocked)
@@ -381,7 +400,7 @@ public final class ScreenConfig {
 
     @Override
     public int hashCode() {
-        return Objects.hash(minAspect, maxAspect, modes, grade, respectSafeInsets,
+        return Objects.hash(minAspect, maxAspect, modes, grade, respectSafeInsets, halfAspect,
                 resolutionStrategy, Arrays.hashCode(baseHandheld), Arrays.hashCode(baseDocked),
                 align, resolutionAnchor, widerFovMode, tallerFovMode, unconstrainAspect,
                 movies, uiMode, engineRules, safeAreaMarginPct, replayRules);

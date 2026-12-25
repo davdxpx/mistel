@@ -59,10 +59,18 @@ fn resolve_screen_toml_path(proj: &studio::StudioProjectInfo) -> PathBuf {
 /// Evaluates `display/screen.toml` against the active aspect ratio, mode, and optional cutout insets.
 pub fn run_display_plan(app: &mut MistelApp, proj: &studio::StudioProjectInfo) {
     let aspect_raw = app.state.projects_ui.display_aspect.value.trim();
-    let aspect = if aspect_raw.is_empty() {
+    let base_aspect = if aspect_raw.is_empty() {
         "21:9".to_string()
     } else {
         aspect_raw.to_string()
+    };
+    let aspect = if app.state.projects_ui.display_half_aspect
+        && !base_aspect.starts_with("half:")
+        && !base_aspect.starts_with("HALF:")
+    {
+        format!("half:{base_aspect}")
+    } else {
+        base_aspect
     };
 
     let mode = if app
@@ -88,14 +96,23 @@ pub fn run_display_plan(app: &mut MistelApp, proj: &studio::StudioProjectInfo) {
             bottom: SIM_SAFE_INSET_V,
         }));
 
+    let layout_raw = app.state.projects_ui.display_layout_path.value.trim();
+    let (panes_path, blyt_path) = if layout_raw.is_empty() {
+        (None, None)
+    } else if layout_raw.to_ascii_lowercase().ends_with(".json") {
+        (Some(PathBuf::from(layout_raw)), None)
+    } else {
+        (None, Some(PathBuf::from(layout_raw)))
+    };
+
     let screen_path = resolve_screen_toml_path(proj);
     match studio::plan_display(
         &screen_path,
         &aspect,
         Some(mode),
         insets.as_ref(),
-        None,
-        None,
+        panes_path.as_deref(),
+        blyt_path.as_deref(),
     ) {
         Ok(rep) => {
             app.state.projects_ui.display_plan = Some(rep);
@@ -175,8 +192,10 @@ pub fn render_tab_display(
 
     let proj_mode = proj.clone();
     let proj_insets = proj.clone();
+    let proj_half = proj.clone();
     let proj_plan = proj.clone();
     let proj_edit = proj.clone();
+    let half_aspect_on = app.state.projects_ui.display_half_aspect;
 
     let controls_row = div()
         .flex()
@@ -240,6 +259,44 @@ pub fn render_tab_display(
                         .child("Cutout Safe Insets"),
                 ),
         )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(p.rule)
+                .bg(p.paper)
+                .child(toggle_switch(
+                    "disp-half-aspect-toggle",
+                    half_aspect_on,
+                    p,
+                    motion_mode,
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.projects_ui.display_half_aspect =
+                            !this.state.projects_ui.display_half_aspect;
+                        if proj_half.has_display_config
+                            || this.state.projects_ui.display_plan.is_some()
+                        {
+                            run_display_plan(this, &proj_half);
+                        }
+                        cx.notify();
+                    }),
+                ))
+                .child(div().text_xs().text_color(p.ink2).child("Half-Aspect")),
+        )
+        .child(div().w(px(260.0)).child(render_text_field(
+            "proj-display-layout-fld",
+            &app.state.projects_ui.display_layout_path,
+            app.state.active_input == Some(InputId::ProjectsDisplayLayout),
+            Some(mono),
+            None,
+            p,
+            focus_input(cx, InputId::ProjectsDisplayLayout),
+        )))
         .child(btn_icon(
             "proj-plan-disp",
             Some(Icon::Eye),

@@ -102,15 +102,28 @@ impl SafeInsets {
 pub struct TargetAspect {
     pub spec: String,
     pub ratio: f64,
+    #[serde(default)]
+    pub half_aspect: bool,
 }
 
-/// Parses an aspect ratio string such as `"16:9"`, `"19.5:9"`, `"20:9"`, `"4:3"`, `"1:1"`, or `"2.222"`.
+/// Parses an aspect ratio string such as `"16:9"`, `"19.5:9"`, `"20:9"`, `"4:3"`, `"1:1"`, `"2.222"`,
+/// or a half-width target prefixed with `"half:"` (for example `"half:20:9"` -> `10:9`).
 pub fn parse_aspect(raw: &str) -> Result<TargetAspect> {
+    parse_aspect_with_half(raw, false)
+}
+
+/// Parses an aspect ratio string and optionally halves its horizontal ratio for split/half-aspect layouts.
+pub fn parse_aspect_with_half(raw: &str, half_aspect: bool) -> Result<TargetAspect> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(Error::Value("aspect ratio must not be empty".into()));
     }
-    let ratio = if let Some((w_str, h_str)) = trimmed.split_once(':') {
+    let (body, prefixed_half) = match trimmed.strip_prefix("half:").or_else(|| trimmed.strip_prefix("HALF:")) {
+        Some(rest) => (rest.trim(), true),
+        None => (trimmed, false),
+    };
+    let effective_half = half_aspect || prefixed_half;
+    let base_ratio = if let Some((w_str, h_str)) = body.split_once(':') {
         if h_str.contains(':') {
             return Err(Error::Value(format!("invalid aspect ratio {trimmed:?}")));
         }
@@ -121,19 +134,20 @@ pub fn parse_aspect(raw: &str) -> Result<TargetAspect> {
         }
         w / h
     } else {
-        let val: f64 =
-            trimmed.parse().map_err(|_| Error::Value(format!("invalid decimal aspect ratio {trimmed:?}")))?;
+        let val: f64 = body.parse().map_err(|_| Error::Value(format!("invalid decimal aspect ratio {trimmed:?}")))?;
         if !val.is_finite() || val <= 0.0 {
             return Err(Error::Value(format!("aspect ratio must be a positive finite number: {trimmed:?}")));
         }
         val
     };
+    let ratio = if effective_half { base_ratio / 2.0 } else { base_ratio };
     if !(MIN_ALLOWED_ASPECT..=MAX_ALLOWED_ASPECT).contains(&ratio) {
         return Err(Error::Value(format!(
             "aspect ratio {ratio:.4} is outside the supported range {MIN_ALLOWED_ASPECT}..={MAX_ALLOWED_ASPECT}"
         )));
     }
-    Ok(TargetAspect { spec: trimmed.to_string(), ratio })
+    let spec = if effective_half && !prefixed_half { format!("half:{trimmed}") } else { trimmed.to_string() };
+    Ok(TargetAspect { spec, ratio, half_aspect: effective_half })
 }
 
 /// One UI pane/widget described on the 16:9 design frame.
@@ -276,6 +290,8 @@ pub struct DisplayPlanReport {
     pub ok: bool,
     pub grade: String,
     pub respect_safe_insets: bool,
+    #[serde(default)]
+    pub half_aspect: bool,
     pub safe_area_margin_pct: f64,
     pub target_spec: String,
     pub input_insets: SafeInsets,
@@ -321,13 +337,16 @@ fn round_rect(r: Rect) -> Rect {
     Rect { x: round3(r.x), y: round3(r.y), w: round3(r.w), h: round3(r.h) }
 }
 
-fn mode_allows_target(modes: &[String], requested_aspect: f64) -> bool {
+fn mode_allows_target(modes: &[String], requested_aspect: f64, half_aspect: bool, config_half_aspect: bool) -> bool {
     if modes.is_empty() {
         return true;
     }
     for m in modes {
         let lower = m.trim().to_ascii_lowercase();
         if lower == "native_fill" || lower == "native" {
+            return true;
+        }
+        if half_aspect && (lower == "half_aspect" || lower == "half_width" || config_half_aspect) {
             return true;
         }
         if let Ok(parsed) = parse_aspect(&lower) {
@@ -762,27 +781,29 @@ pub fn plan_display_from_config(
     let mut clamped = false;
     let mut fallback_to_16_9 = false;
 
-    let mut effective_aspect = if !mode_allows_target(&config.modes, target.ratio) {
-        fallback_to_16_9 = true;
-        warnings.push(format!("target aspect {} is not permitted by support.modes; falling back to 16:9", target.spec));
-        BASE_ASPECT
-    } else if target.ratio < config.min_aspect {
-        clamped = true;
-        warnings.push(format!(
-            "target aspect {:.4} is below support.min_aspect {:.4}; clamped",
-            target.ratio, config.min_aspect
-        ));
-        config.min_aspect
-    } else if target.ratio > config.max_aspect {
-        clamped = true;
-        warnings.push(format!(
-            "target aspect {:.4} exceeds support.max_aspect {:.4}; clamped",
-            target.ratio, config.max_aspect
-        ));
-        config.max_aspect
-    } else {
-        target.ratio
-    };
+    let mut effective_aspect =
+        if !mode_allows_target(&config.modes, target.ratio, target.half_aspect, config.half_aspect) {
+            fallback_to_16_9 = true;
+            warnings
+                .push(format!("target aspect {} is not permitted by support.modes; falling back to 16:9", target.spec));
+            BASE_ASPECT
+        } else if target.ratio < config.min_aspect {
+            clamped = true;
+            warnings.push(format!(
+                "target aspect {:.4} is below support.min_aspect {:.4}; clamped",
+                target.ratio, config.min_aspect
+            ));
+            config.min_aspect
+        } else if target.ratio > config.max_aspect {
+            clamped = true;
+            warnings.push(format!(
+                "target aspect {:.4} exceeds support.max_aspect {:.4}; clamped",
+                target.ratio, config.max_aspect
+            ));
+            config.max_aspect
+        } else {
+            target.ratio
+        };
 
     if strategy == "hor_plus_only" && effective_aspect < BASE_ASPECT - ASPECT_EPSILON {
         fallback_to_16_9 = true;
@@ -825,6 +846,19 @@ pub fn plan_display_from_config(
         None => None,
     };
 
+    if target.half_aspect
+        && !config.half_aspect
+        && !config.modes.iter().any(|m| {
+            let l = m.trim().to_ascii_lowercase();
+            l == "half_aspect" || l == "half_width"
+        })
+    {
+        warnings.push(
+            "half-aspect requested, but display/screen.toml does not set support.half_aspect = true or include half_aspect in support.modes"
+                .into(),
+        );
+    }
+
     if !config.respect_safe_insets
         && (insets.left > 0.0 || insets.top > 0.0 || insets.right > 0.0 || insets.bottom > 0.0)
     {
@@ -835,6 +869,7 @@ pub fn plan_display_from_config(
         ok: true,
         grade: grade_str(config.grade).to_string(),
         respect_safe_insets: config.respect_safe_insets,
+        half_aspect: target.half_aspect,
         safe_area_margin_pct: config.safe_area_margin_pct,
         target_spec: target.spec.clone(),
         input_insets: insets,
@@ -869,21 +904,22 @@ pub fn plan_display_from_config(
 }
 
 /// Loads `display/screen.toml` (and optional panes JSON or Nintendo `.bflyt` layout) from disk
-/// and computes a Native Screen Fill plan.
-pub fn plan_display_from_files(
+/// and computes a Native Screen Fill plan, optionally halving the horizontal aspect ratio.
+pub fn plan_display_from_files_with_options(
     screen_toml_path: &Path,
     aspect_spec: &str,
     mode: OperationMode,
     insets: SafeInsets,
     panes_json_path: Option<&Path>,
     blyt_path: Option<&Path>,
+    half_aspect: bool,
 ) -> Result<DisplayPlanReport> {
     if panes_json_path.is_some() && blyt_path.is_some() {
         return Err(Error::Value("specify either panes_json_path or blyt_path, not both".into()));
     }
     let screen_bytes = read(screen_toml_path)?;
     let config = parse_screen_config(&screen_bytes)?;
-    let target = parse_aspect(aspect_spec)?;
+    let target = parse_aspect_with_half(aspect_spec, half_aspect)?;
     let layout = match (panes_json_path, blyt_path) {
         (Some(p), None) => {
             let bytes = read(p)?;
@@ -894,6 +930,19 @@ pub fn plan_display_from_files(
         (Some(_), Some(_)) => unreachable!(),
     };
     plan_display_from_config(&config, &target, mode, insets, layout.as_ref())
+}
+
+/// Loads `display/screen.toml` (and optional panes JSON or Nintendo `.bflyt` layout) from disk
+/// and computes a Native Screen Fill plan.
+pub fn plan_display_from_files(
+    screen_toml_path: &Path,
+    aspect_spec: &str,
+    mode: OperationMode,
+    insets: SafeInsets,
+    panes_json_path: Option<&Path>,
+    blyt_path: Option<&Path>,
+) -> Result<DisplayPlanReport> {
+    plan_display_from_files_with_options(screen_toml_path, aspect_spec, mode, insets, panes_json_path, blyt_path, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1785,5 +1834,33 @@ grade = "pillarbox-ui"
         assert!(parse_blyt_bytes(b"FLYT\xFF\xFE\x14\x00").is_err());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn half_aspect_halves_target_and_honors_screen_config_flag() {
+        let half = parse_aspect("half:20:9").unwrap();
+        assert!(half.half_aspect);
+        assert!(approx(half.ratio, 10.0 / 9.0));
+
+        let raw = br#"format = "pnk-display/1"
+
+[support]
+min_aspect = 1.0
+max_aspect = 2.4
+modes = ["native_fill", "half_aspect"]
+grade = "full"
+half_aspect = true
+"#;
+        let cfg = parse_screen_config(raw).unwrap();
+        assert!(cfg.half_aspect);
+        let plan = plan_display_from_config(&cfg, &half, OperationMode::Handheld, SafeInsets::default(), None).unwrap();
+        assert!(plan.half_aspect);
+        assert!(approx(plan.resolution.requested_aspect, 1.1111));
+        assert_eq!(plan.resolution.orientation, "taller_vert_plus");
+        assert!(plan.warnings.is_empty());
+
+        let half_2 = parse_aspect_with_half("20:9", true).unwrap();
+        assert_eq!(half_2.spec, "half:20:9");
+        assert!(approx(half_2.ratio, 10.0 / 9.0));
     }
 }

@@ -222,6 +222,7 @@ pub enum InputId {
     ProjectsWorkDir,
     ProjectsRecipePath,
     ProjectsDisplayAspect,
+    ProjectsDisplayLayout,
     ProjectsSmokeArgs,
     ProjectsPackUpdateVersion,
     ProjectsExportPath,
@@ -694,6 +695,7 @@ pub struct ProjectsUiState {
     pub selected_patch_idx: Option<usize>,
     pub display_mode: String,
     pub display_safe_insets: bool,
+    pub display_half_aspect: bool,
     pub content_create_open: bool,
     pub content_layer: String,
     pub content_kind: String,
@@ -721,6 +723,7 @@ pub struct ProjectsUiState {
     pub work_dir: TextField,
     pub recipe_path: TextField,
     pub display_aspect: TextField,
+    pub display_layout_path: TextField,
     pub smoke_args: TextField,
 }
 
@@ -782,6 +785,7 @@ impl Default for ProjectsUiState {
             selected_patch_idx: None,
             display_mode: "handheld".to_string(),
             display_safe_insets: false,
+            display_half_aspect: false,
             content_create_open: false,
             content_layer: "kit_content".to_string(),
             content_kind: "msbt".to_string(),
@@ -809,6 +813,7 @@ impl Default for ProjectsUiState {
             work_dir: TextField::new("Recompilation workspace dir"),
             recipe_path: TextField::new("Path to content recipe or target file"),
             display_aspect: TextField::new("21:9 or 16:10").with_value("21:9"),
+            display_layout_path: TextField::new("Optional panes.json or .bflyt/.szs!layout.bflyt"),
             smoke_args: TextField::new("Smoke duration in seconds").with_value("20"),
         }
     }
@@ -1358,6 +1363,7 @@ impl MistelState {
             InputId::ProjectsWorkDir => &mut self.projects_ui.work_dir,
             InputId::ProjectsRecipePath => &mut self.projects_ui.recipe_path,
             InputId::ProjectsDisplayAspect => &mut self.projects_ui.display_aspect,
+            InputId::ProjectsDisplayLayout => &mut self.projects_ui.display_layout_path,
             InputId::ProjectsSmokeArgs => &mut self.projects_ui.smoke_args,
             InputId::ProjectsPackUpdateVersion => &mut self.projects_ui.pack_update_version,
             InputId::ProjectsExportPath => &mut self.projects_ui.export_out_path,
