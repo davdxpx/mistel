@@ -510,7 +510,12 @@ fn mcp_stdio_roundtrip_and_guardrails() {
             "project.compat_add_report",
             "profile.show",
             "profile.set",
-            "patches.add_op"
+            "patches.add_op",
+            "kit.fps_preview",
+            "kit.fps_save",
+            "kit.options_preview",
+            "kit.options_save",
+            "kit.compat_features"
         ]
     );
     for name in &names {
@@ -2024,6 +2029,57 @@ fn mcp_lab_run_smoke_dry_run_over_stdio() {
         (
             8,
             "project.validate",
+            json!({ "project_dir": mcp_proj.to_string_lossy() }),
+        ),
+        (
+            9,
+            "kit.fps_save",
+            json!({
+                "project_dir": mcp_proj.to_string_lossy(),
+                "config": {
+                    "fpsLimit": 60,
+                    "fpsLimitMax": 120,
+                    "fpsLimitMin": 30,
+                    "fpsTarget": 60,
+                    "fpsModes": [30, 60, 120],
+                    "presentInterval": "display",
+                    "fpsLimitPresent": true,
+                    "fpsHold": true,
+                    "fpsDecouple": "delta",
+                    "fpsOwnedDefault": false,
+                    "fpsStepElapsed": true,
+                    "audioClock": "wall",
+                    "audioFeederRing": true,
+                    "fpslockerPlan": [],
+                    "patchDraft": null
+                }
+            }),
+        ),
+        (
+            10,
+            "kit.options_save",
+            json!({
+                "project_dir": mcp_proj.to_string_lossy(),
+                "config": {
+                    "options": [{
+                        "id": "sharp_ui",
+                        "label": "Sharp UI",
+                        "description": "Enable sharp UI scaling",
+                        "default": true,
+                        "scope": "live",
+                        "implies": null,
+                        "needs": null,
+                        "group": "visuals",
+                        "bindPatchSet": null
+                    }],
+                    "driverRules": [],
+                    "displayPolicies": {}
+                }
+            }),
+        ),
+        (
+            11,
+            "kit.compat_features",
             json!({ "project_dir": mcp_proj.to_string_lossy() }),
         ),
     ] {

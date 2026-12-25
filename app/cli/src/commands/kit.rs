@@ -22,6 +22,11 @@ use mistel_core::kit_verify::{
     load_trust_list_file, verify_kit_file_with_options, KitDiffReport, KitVerifyReport,
     VerifyOptions,
 };
+use mistel_core::kit_workflows::{
+    derive_compat_features, load_fps_config, load_options_workflow, preview_fps_config,
+    preview_options_workflow, save_fps_config, DerivedCompatFeatures, FpsWorkflowReport,
+    OptionsWorkflowReport,
+};
 use mistel_core::profile_edit::{compile_runtime_profile, CompileProfileReport};
 use mistel_core::targets::peanuts::PeanutsTarget;
 use mistel_core::targets::{
@@ -248,6 +253,59 @@ const SPECS: &[CommandSpec] = &[
             flags: &[FlagSpec::flag("json", "Emit JSON output")],
             examples: &["mistel kit controls remove ./my-kit Drift"],
         },
+        CommandSpec {
+            path: &["kit", "fps"],
+            aliases: &[],
+            group: Group::Kit,
+            summary: "Inspect, preview, or update Custom FPS settings in profile/runtime.toml",
+            description: "Reads [pacing] and [policies.host] FPS settings, optionally applies edits via round-trip-safe toml_edit when --apply is set, and checks profile/patches.toml.",
+            locality: Locality::Offline,
+            args: &[ArgSpec::required("project-dir", "Path to the Mistel project directory")],
+            flags: &[
+                FlagSpec::option("set-limit", None, "fps", "Set fps_limit"),
+                FlagSpec::option("set-max", None, "fps", "Set fps_limit_max"),
+                FlagSpec::option("set-min", None, "fps", "Set fps_limit_min"),
+                FlagSpec::option("set-target", None, "fps", "Set fps_target"),
+                FlagSpec::option("set-modes", None, "csv", "Set ascending fps_modes list (for example 30,60,120)"),
+                FlagSpec::option("present-interval", None, "game|display", "Set present_interval"),
+                FlagSpec::option("audio-clock", None, "frames|wall|hybrid", "Set policies.host.audio_clock"),
+                FlagSpec::option("dump", None, "dir", "Optional local Switch dump directory"),
+                FlagSpec::flag("apply", "Write validated changes atomically (dry-run preview otherwise)"),
+                FlagSpec::flag("json", "Emit JSON output"),
+            ],
+            examples: &[
+                "mistel kit fps ./my-kit --json",
+                "mistel kit fps ./my-kit --set-limit 60 --set-max 120 --set-modes 30,60,120 --apply",
+            ],
+        },
+        CommandSpec {
+            path: &["kit", "options"],
+            aliases: &[],
+            group: Group::Kit,
+            summary: "Inspect options, driver rules, display schema, and GPU rule matches",
+            description: "Loads [[options]], [[driver_rules]], and GPU policies from profile/runtime.toml, validates display/screen.toml, and optionally evaluates rule matches for a GPU/driver.",
+            locality: Locality::Offline,
+            args: &[ArgSpec::required("project-dir", "Path to the Mistel project directory")],
+            flags: &[
+                FlagSpec::option("gpu", None, "name", "Target GPU name for rule match preview"),
+                FlagSpec::option("driver", None, "name", "Target driver name for rule match preview"),
+                FlagSpec::flag("json", "Emit JSON output"),
+            ],
+            examples: &[
+                "mistel kit options ./my-kit --gpu \"Adreno (TM) 740\" --driver \"Turnip 25.0.0\"",
+            ],
+        },
+        CommandSpec {
+            path: &["kit", "compat-features"],
+            aliases: &[],
+            group: Group::Kit,
+            summary: "Derive recommended CompatFeatures and audit compat.toml drift",
+            description: "Computes implied CompatFeatures values from profile/runtime.toml, profile/patches.toml, and display/screen.toml and reports mismatches against compat.toml.",
+            locality: Locality::Offline,
+            args: &[ArgSpec::required("project-dir", "Path to the Mistel project directory")],
+            flags: &[FlagSpec::flag("json", "Emit JSON output")],
+            examples: &["mistel kit compat-features ./my-kit --json"],
+        },
     ];
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -277,6 +335,9 @@ pub fn dispatch(
         ["kit", "cert", "issue"] | ["cert", "issue"] => Some(handle_cert_issue(args, out)),
         ["kit", "compile-profile"] | ["compile-profile"] => Some(handle_compile_profile(args, out)),
         ["kit", "controls", action] => Some(handle_controls(action, args, out)),
+        ["kit", "fps"] => Some(handle_fps(args, out)),
+        ["kit", "options"] => Some(handle_options(args, out)),
+        ["kit", "compat-features"] => Some(handle_compat_features(args, out)),
         _ => None,
     }
 }
@@ -1863,4 +1924,391 @@ fn render_controls(rep: &ControlsReport, out: &OutputContext) {
         ],
         out,
     );
+}
+
+fn parse_u16_flag(cmd: &str, flag: &str, raw: &str, out: &OutputContext) -> Result<u16, ExitCode> {
+    raw.trim().parse::<u16>().map_err(|_| {
+        fail_usage(
+            cmd,
+            &format!("{flag} requires a u16 integer, got {raw:?}"),
+            None,
+            out,
+        )
+    })
+}
+
+fn handle_fps(args: &[&str], out: &OutputContext) -> ExitCode {
+    let cmd = "kit fps";
+    let mut project_dir: Option<&str> = None;
+    let mut set_limit: Option<&str> = None;
+    let mut set_max: Option<&str> = None;
+    let mut set_min: Option<&str> = None;
+    let mut set_target: Option<&str> = None;
+    let mut set_modes: Option<&str> = None;
+    let mut present_interval: Option<&str> = None;
+    let mut audio_clock: Option<&str> = None;
+    let mut dump: Option<&str> = None;
+    let mut apply = false;
+    let mut local_json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--json" {
+            local_json = true;
+            i += 1;
+        } else if arg == "--apply" {
+            apply = true;
+            i += 1;
+        } else if matches!(
+            arg,
+            "--set-limit"
+                | "--set-max"
+                | "--set-min"
+                | "--set-target"
+                | "--set-modes"
+                | "--present-interval"
+                | "--audio-clock"
+                | "--dump"
+        ) {
+            let Some(&val) = args.get(i + 1) else {
+                return fail_usage(cmd, &format!("{arg} requires a value"), None, out);
+            };
+            match arg {
+                "--set-limit" => set_limit = Some(val),
+                "--set-max" => set_max = Some(val),
+                "--set-min" => set_min = Some(val),
+                "--set-target" => set_target = Some(val),
+                "--set-modes" => set_modes = Some(val),
+                "--present-interval" => present_interval = Some(val),
+                "--audio-clock" => audio_clock = Some(val),
+                "--dump" => dump = Some(val),
+                _ => {}
+            }
+            i += 2;
+        } else if arg.starts_with('-') || project_dir.is_some() {
+            return fail_usage(cmd, &format!("unexpected argument {arg:?}"), None, out);
+        } else {
+            project_dir = Some(arg);
+            i += 1;
+        }
+    }
+
+    let eff = effective_out(out, local_json);
+    let Some(project_dir) = project_dir else {
+        return fail_usage(cmd, "missing <project-dir>", None, &eff);
+    };
+    let pdir = Path::new(project_dir);
+    let mut doc = match load_fps_config(pdir) {
+        Ok(d) => d,
+        Err(e) => return fail_runtime(cmd, &e.to_string(), None, &eff),
+    };
+    if let Some(v) = set_limit {
+        match parse_u16_flag(cmd, "--set-limit", v, &eff) {
+            Ok(n) => doc.fps_limit = n,
+            Err(code) => return code,
+        }
+    }
+    if let Some(v) = set_max {
+        match parse_u16_flag(cmd, "--set-max", v, &eff) {
+            Ok(n) => doc.fps_limit_max = n,
+            Err(code) => return code,
+        }
+    }
+    if let Some(v) = set_min {
+        match parse_u16_flag(cmd, "--set-min", v, &eff) {
+            Ok(n) => doc.fps_limit_min = n,
+            Err(code) => return code,
+        }
+    }
+    if let Some(v) = set_target {
+        match parse_u16_flag(cmd, "--set-target", v, &eff) {
+            Ok(n) => doc.fps_target = n,
+            Err(code) => return code,
+        }
+    }
+    if let Some(csv) = set_modes {
+        let mut modes = Vec::new();
+        for tok in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match tok.parse::<u16>() {
+                Ok(m) => modes.push(m),
+                Err(_) => {
+                    return fail_usage(
+                        cmd,
+                        &format!("invalid mode {tok:?} in --set-modes"),
+                        None,
+                        &eff,
+                    );
+                }
+            }
+        }
+        doc.fps_modes = modes;
+    }
+    if let Some(pi) = present_interval {
+        doc.present_interval = pi.to_string();
+    }
+    if let Some(ac) = audio_clock {
+        doc.audio_clock = ac.to_string();
+    }
+
+    let dump_path = dump.map(Path::new);
+    let res = if apply {
+        save_fps_config(pdir, &doc, dump_path)
+    } else {
+        preview_fps_config(pdir, &doc, dump_path)
+    };
+    match res {
+        Ok(rep) => {
+            if eff.is_machine() {
+                if let Ok(val) = serde_json::to_value(&rep) {
+                    print_json_value(&val, &eff);
+                }
+            } else {
+                render_fps_report(&rep, &eff);
+            }
+            exit_code(if rep.ok { EXIT_OK } else { EXIT_FAIL })
+        }
+        Err(e) => fail_runtime(cmd, &e.to_string(), None, &eff),
+    }
+}
+
+fn render_fps_report(rep: &FpsWorkflowReport, out: &OutputContext) {
+    let badge = if rep.ok {
+        if rep.written {
+            "SAVED"
+        } else {
+            "VALID"
+        }
+    } else {
+        "INVALID"
+    };
+    let tone = if rep.ok { Tone::Ok } else { Tone::Err };
+    let mut blocks = vec![
+        Block::header_with_badge("FPS Workflow", None, badge, tone),
+        Block::Fields(vec![
+            (
+                "Written".to_string(),
+                Cell::plain(if rep.written { "yes" } else { "no (preview)" }),
+            ),
+            (
+                "Errors".to_string(),
+                Cell::plain(rep.errors.len().to_string()),
+            ),
+            (
+                "Warnings".to_string(),
+                Cell::plain(rep.warnings.len().to_string()),
+            ),
+        ]),
+    ];
+    if !rep.errors.is_empty() {
+        blocks.push(Block::List {
+            title: Some("Errors".to_string()),
+            items: rep.errors.iter().map(|e| Cell::err(e.as_str())).collect(),
+        });
+    }
+    if !rep.warnings.is_empty() {
+        blocks.push(Block::List {
+            title: Some("Warnings".to_string()),
+            items: rep
+                .warnings
+                .iter()
+                .map(|w| Cell::warn(w.as_str()))
+                .collect(),
+        });
+    }
+    print_blocks(&blocks, out);
+}
+
+fn handle_options(args: &[&str], out: &OutputContext) -> ExitCode {
+    let cmd = "kit options";
+    let mut project_dir: Option<&str> = None;
+    let mut gpu: Option<&str> = None;
+    let mut driver: Option<&str> = None;
+    let mut local_json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--json" {
+            local_json = true;
+            i += 1;
+        } else if matches!(arg, "--gpu" | "--driver") {
+            let Some(&val) = args.get(i + 1) else {
+                return fail_usage(cmd, &format!("{arg} requires a value"), None, out);
+            };
+            if arg == "--gpu" {
+                gpu = Some(val);
+            } else {
+                driver = Some(val);
+            }
+            i += 2;
+        } else if arg.starts_with('-') || project_dir.is_some() {
+            return fail_usage(cmd, &format!("unexpected argument {arg:?}"), None, out);
+        } else {
+            project_dir = Some(arg);
+            i += 1;
+        }
+    }
+
+    let eff = effective_out(out, local_json);
+    let Some(project_dir) = project_dir else {
+        return fail_usage(cmd, "missing <project-dir>", None, &eff);
+    };
+    let pdir = Path::new(project_dir);
+    let doc = match load_options_workflow(pdir) {
+        Ok(d) => d,
+        Err(e) => return fail_runtime(cmd, &e.to_string(), None, &eff),
+    };
+    match preview_options_workflow(pdir, &doc, gpu, driver) {
+        Ok(rep) => {
+            if eff.is_machine() {
+                if let Ok(val) = serde_json::to_value(&rep) {
+                    print_json_value(&val, &eff);
+                }
+            } else {
+                render_options_report(&rep, &eff);
+            }
+            exit_code(if rep.ok { EXIT_OK } else { EXIT_FAIL })
+        }
+        Err(e) => fail_runtime(cmd, &e.to_string(), None, &eff),
+    }
+}
+
+fn render_options_report(rep: &OptionsWorkflowReport, out: &OutputContext) {
+    let badge = if rep.ok { "VALID" } else { "INVALID" };
+    let tone = if rep.ok { Tone::Ok } else { Tone::Err };
+    let mut blocks = vec![
+        Block::header_with_badge("Options Workflow", None, badge, tone),
+        Block::Fields(vec![
+            (
+                "Display Schema".to_string(),
+                if rep.display_schema_ok {
+                    Cell::ok("ok")
+                } else {
+                    Cell::err("invalid")
+                },
+            ),
+            (
+                "GPU Group".to_string(),
+                Cell::plain(rep.gpu_group.as_deref().unwrap_or("(none)")),
+            ),
+            (
+                "Driver Kind".to_string(),
+                Cell::plain(rep.driver_kind.as_deref().unwrap_or("(none)")),
+            ),
+            (
+                "Rule Matches".to_string(),
+                Cell::plain(
+                    rep.rule_matches
+                        .iter()
+                        .filter(|m| m.matched)
+                        .count()
+                        .to_string(),
+                ),
+            ),
+        ]),
+    ];
+    if !rep.errors.is_empty() {
+        blocks.push(Block::List {
+            title: Some("Errors".to_string()),
+            items: rep.errors.iter().map(|e| Cell::err(e.as_str())).collect(),
+        });
+    }
+    if !rep.warnings.is_empty() {
+        blocks.push(Block::List {
+            title: Some("Warnings".to_string()),
+            items: rep
+                .warnings
+                .iter()
+                .map(|w| Cell::warn(w.as_str()))
+                .collect(),
+        });
+    }
+    print_blocks(&blocks, out);
+}
+
+fn handle_compat_features(args: &[&str], out: &OutputContext) -> ExitCode {
+    let cmd = "kit compat-features";
+    let mut project_dir: Option<&str> = None;
+    let mut local_json = false;
+
+    for &arg in args {
+        if arg == "--json" {
+            local_json = true;
+        } else if arg.starts_with('-') || project_dir.is_some() {
+            return fail_usage(cmd, &format!("unexpected argument {arg:?}"), None, out);
+        } else {
+            project_dir = Some(arg);
+        }
+    }
+
+    let eff = effective_out(out, local_json);
+    let Some(project_dir) = project_dir else {
+        return fail_usage(cmd, "missing <project-dir>", None, &eff);
+    };
+    match derive_compat_features(Path::new(project_dir)) {
+        Ok(rep) => {
+            if eff.is_machine() {
+                if let Ok(val) = serde_json::to_value(&rep) {
+                    print_json_value(&val, &eff);
+                }
+            } else {
+                render_compat_features(&rep, &eff);
+            }
+            exit_code(EXIT_OK)
+        }
+        Err(e) => fail_runtime(cmd, &e.to_string(), None, &eff),
+    }
+}
+
+fn render_compat_features(rep: &DerivedCompatFeatures, out: &OutputContext) {
+    let rows = rep
+        .derived
+        .iter()
+        .map(|(k, v)| {
+            let cur = rep
+                .current
+                .get(k)
+                .map(String::as_str)
+                .unwrap_or("(missing)");
+            vec![
+                Cell::accent(k.as_str()),
+                Cell::ok(v.as_str()),
+                Cell::plain(cur),
+            ]
+        })
+        .collect();
+    let badge = if rep.mismatches.is_empty() {
+        "ALIGNED"
+    } else {
+        "DRIFT"
+    };
+    let tone = if rep.mismatches.is_empty() {
+        Tone::Ok
+    } else {
+        Tone::Warn
+    };
+    let mut blocks = vec![
+        Block::header_with_badge("Compat Features", None, badge, tone),
+        Block::Table {
+            columns: vec![
+                Column::new("Feature"),
+                Column::new("Derived"),
+                Column::new("compat.toml"),
+            ],
+            rows,
+            empty_message: Some("No compat feature signals detected.".to_string()),
+        },
+    ];
+    if !rep.mismatches.is_empty() {
+        blocks.push(Block::List {
+            title: Some("Mismatches".to_string()),
+            items: rep
+                .mismatches
+                .iter()
+                .map(|m| Cell::warn(m.as_str()))
+                .collect(),
+        });
+    }
+    print_blocks(&blocks, out);
 }

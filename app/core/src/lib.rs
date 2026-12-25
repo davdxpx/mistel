@@ -21,6 +21,7 @@ pub mod kit_cert;
 pub mod kit_controls;
 pub mod kit_export;
 pub mod kit_verify;
+pub mod kit_workflows;
 pub mod lab;
 pub mod library;
 pub mod pack;

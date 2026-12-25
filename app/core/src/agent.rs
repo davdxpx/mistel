@@ -23,6 +23,7 @@ use crate::dump;
 use crate::error::read as core_read;
 use crate::kit_export::{self, ExportOptions};
 use crate::kit_verify;
+use crate::kit_workflows;
 use crate::lab::{LabRegistry, SmokeOptions};
 use crate::profile_edit;
 use crate::project::{self, DeviceReportDraft, ProjectInitOptions};
@@ -742,6 +743,74 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "dump_dir": { "type": "string", "description": "Optional local Switch dump directory to verify against." }
                 },
                 "required": ["project_dir", "name", "offset", "bytes"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "kit.fps_preview".to_string(),
+            description: "Validate and preview Custom FPS settings ([pacing] and [policies.host]) for a Mistel project without writing.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Path to Mistel project directory." },
+                    "config": { "type": "object", "description": "FpsConfigDoc JSON payload." },
+                    "dump_dir": { "type": "string", "description": "Optional local Switch dump directory to check patches against." }
+                },
+                "required": ["project_dir", "config"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "kit.fps_save".to_string(),
+            description: "Validate and save Custom FPS settings atomically using round-trip-preserving TOML editing.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Path to Mistel project directory." },
+                    "config": { "type": "object", "description": "FpsConfigDoc JSON payload." },
+                    "dump_dir": { "type": "string", "description": "Optional local Switch dump directory to check patches against." }
+                },
+                "required": ["project_dir", "config"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "kit.options_preview".to_string(),
+            description: "Validate and preview player options, driver rules, display policies, and optional GPU/driver rule matches.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Path to Mistel project directory." },
+                    "config": { "type": "object", "description": "OptionsWorkflowDoc JSON payload." },
+                    "gpu": { "type": "string", "description": "Optional target GPU name for driver rule preview." },
+                    "driver": { "type": "string", "description": "Optional target driver name for driver rule preview." }
+                },
+                "required": ["project_dir", "config"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "kit.options_save".to_string(),
+            description: "Validate and save [[options]], [[driver_rules]], and GPU policy settings atomically.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Path to Mistel project directory." },
+                    "config": { "type": "object", "description": "OptionsWorkflowDoc JSON payload." }
+                },
+                "required": ["project_dir", "config"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "kit.compat_features".to_string(),
+            description: "Derive recommended CompatFeatures values from a kit project and report mismatches against compat.toml.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string", "description": "Path to Mistel project directory." }
+                },
+                "required": ["project_dir"],
                 "additionalProperties": false
             }),
         },
@@ -1477,6 +1546,64 @@ pub fn call_tool(ctx: &AgentContext, name: &str, args: Value) -> std::result::Re
             .map_err(|e| ToolError::Execution(e.to_string()))?;
             serde_json::to_value(report).map_err(|e| ToolError::Execution(e.to_string()))
         }
+        "kit.fps_preview" => {
+            let proj_dir = PathBuf::from(required_string(&args, "project_dir")?);
+            let cfg_val = args
+                .get("config")
+                .cloned()
+                .ok_or_else(|| ToolError::InvalidArguments("missing required object 'config'".into()))?;
+            let cfg: kit_workflows::FpsConfigDoc = serde_json::from_value(cfg_val)
+                .map_err(|e| ToolError::InvalidArguments(format!("invalid 'config': {e}")))?;
+            let dump_dir = optional_string(&args, "dump_dir")?.map(PathBuf::from);
+            let rep = kit_workflows::preview_fps_config(&proj_dir, &cfg, dump_dir.as_deref())
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "kit.fps_save" => {
+            let proj_dir = PathBuf::from(required_string(&args, "project_dir")?);
+            let cfg_val = args
+                .get("config")
+                .cloned()
+                .ok_or_else(|| ToolError::InvalidArguments("missing required object 'config'".into()))?;
+            let cfg: kit_workflows::FpsConfigDoc = serde_json::from_value(cfg_val)
+                .map_err(|e| ToolError::InvalidArguments(format!("invalid 'config': {e}")))?;
+            let dump_dir = optional_string(&args, "dump_dir")?.map(PathBuf::from);
+            let rep = kit_workflows::save_fps_config(&proj_dir, &cfg, dump_dir.as_deref())
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "kit.options_preview" => {
+            let proj_dir = PathBuf::from(required_string(&args, "project_dir")?);
+            let cfg_val = args
+                .get("config")
+                .cloned()
+                .ok_or_else(|| ToolError::InvalidArguments("missing required object 'config'".into()))?;
+            let cfg: kit_workflows::OptionsWorkflowDoc = serde_json::from_value(cfg_val)
+                .map_err(|e| ToolError::InvalidArguments(format!("invalid 'config': {e}")))?;
+            let gpu = optional_string(&args, "gpu")?;
+            let driver = optional_string(&args, "driver")?;
+            let rep = kit_workflows::preview_options_workflow(&proj_dir, &cfg, gpu, driver)
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "kit.options_save" => {
+            let proj_dir = PathBuf::from(required_string(&args, "project_dir")?);
+            let cfg_val = args
+                .get("config")
+                .cloned()
+                .ok_or_else(|| ToolError::InvalidArguments("missing required object 'config'".into()))?;
+            let cfg: kit_workflows::OptionsWorkflowDoc = serde_json::from_value(cfg_val)
+                .map_err(|e| ToolError::InvalidArguments(format!("invalid 'config': {e}")))?;
+            let rep = kit_workflows::save_options_workflow(&proj_dir, &cfg)
+                .map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| ToolError::Execution(e.to_string()))
+        }
+        "kit.compat_features" => {
+            let proj_dir = PathBuf::from(required_string(&args, "project_dir")?);
+            let rep =
+                kit_workflows::derive_compat_features(&proj_dir).map_err(|e| ToolError::Execution(e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| ToolError::Execution(e.to_string()))
+        }
         _ => Err(ToolError::UnknownTool(format!("unknown tool {name:?}"))),
     }
 }
@@ -1527,6 +1654,11 @@ mod tests {
                 "profile.show",
                 "profile.set",
                 "patches.add_op",
+                "kit.fps_preview",
+                "kit.fps_save",
+                "kit.options_preview",
+                "kit.options_save",
+                "kit.compat_features",
             ]
         );
         for name in &names {

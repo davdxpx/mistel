@@ -1316,7 +1316,7 @@ pub fn set_runtime_doc_key(doc: &mut RuntimeConfigDoc, key_path: &str, value: &s
 
 /// Structured draft for upserting a typed `[[op]]` entry into `profile/patches.toml`
 /// without disturbing unrelated entries or comments.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchOpDraft {
     pub id: Option<String>,
@@ -1347,11 +1347,12 @@ fn parse_clean_hex_bytes(raw: &str, field: &str) -> Result<Vec<u8>> {
 /// Inserts or updates a typed `[[op]]` entry using `toml_edit`, enforcing ARM64 alignment,
 /// real original `expect` bytes (auto-read from `dump_dir` when omitted, never fabricated as zeros),
 /// and zero dead `bytes` field on `[[op]]`.
-pub fn upsert_typed_patch_op(
+/// Renders and validates a typed `[[op]]` upsert into `profile/patches.toml` without writing to disk.
+pub fn preview_typed_patch_op(
     project_dir: &Path,
     draft: &PatchOpDraft,
     dump_dir: Option<&Path>,
-) -> Result<PatchesCheckReport> {
+) -> Result<(String, PatchesCheckReport)> {
     const VALID_OPS: [&str; 11] = [
         "nop",
         "ret_const",
@@ -1408,10 +1409,8 @@ pub fn upsert_typed_patch_op(
         }
     };
 
-    let _project = load_project(project_dir)?;
-    let profile_dir = project_dir.join("profile");
-    std::fs::create_dir_all(&profile_dir).map_err(|e| io_error(&profile_dir, &e))?;
-    let patches_path = profile_dir.join("patches.toml");
+    let proj = load_project(project_dir)?;
+    let patches_path = project_dir.join("profile").join("patches.toml");
     let existing = if patches_path.is_file() {
         mncf::decode(&read(&patches_path)?)?
     } else {
@@ -1509,13 +1508,23 @@ pub fn upsert_typed_patch_op(
     }
 
     let rendered = render_doc(&doc);
-    let proj = load_project(project_dir)?;
     let check = check_patches_bytes_against_dump(rendered.as_bytes(), &proj.builds, dump_dir);
+    Ok((rendered, check))
+}
+
+pub fn upsert_typed_patch_op(
+    project_dir: &Path,
+    draft: &PatchOpDraft,
+    dump_dir: Option<&Path>,
+) -> Result<PatchesCheckReport> {
+    let (rendered, check) = preview_typed_patch_op(project_dir, draft, dump_dir)?;
     if check.conflict_count > 0 {
         let details: Vec<String> =
             check.items.iter().filter(|i| i.status == "conflict").map(|i| i.detail.clone()).collect();
         return Err(Error::Value(format!("patch conflict detected: {}", details.join("; "))));
     }
+    let profile_dir = project_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).map_err(|e| io_error(&profile_dir, &e))?;
     save_patches_toml(project_dir, &rendered, dump_dir)
 }
 
