@@ -1,9 +1,9 @@
 //! Parser and validator for `display/screen.toml` (`pnk-display/1`).
 
-use pnk_format::container::is_valid_entry_path;
-use pnk_format::manifest::{opt_bool, opt_f64, opt_str, opt_str_list, opt_table, req_str, req_table};
-use pnk_format::{parse_strict_toml, validate_zero_game_data, PnkError};
+use pnk_format::{is_valid_entry_path, validate_zero_game_data, PnkError};
 use toml::Table;
+
+use crate::toml_util::{opt_bool, opt_f64, opt_str, opt_str_list, opt_table, parse_strict_toml, req_str, req_table};
 
 /// Native screen fill grade in `display/screen.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

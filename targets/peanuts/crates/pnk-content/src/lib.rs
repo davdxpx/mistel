@@ -4,6 +4,7 @@
 
 pub mod display;
 pub mod recipe;
+pub(crate) mod toml_util;
 
 pub use display::{parse_screen_config, ReplayRule, ScreenConfig, ScreenFillGrade};
 pub use recipe::{

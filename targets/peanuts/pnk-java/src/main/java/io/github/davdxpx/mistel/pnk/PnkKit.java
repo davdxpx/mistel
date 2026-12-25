@@ -53,7 +53,7 @@ public final class PnkKit {
                 TrustEvaluator.verify(kitToml, kitSig, manifest.signers(), policy);
 
         verifyModules(archive, manifest);
-        enforceModuleCapabilities(archive, manifest);
+        enforceModuleCapabilities(archive, manifest, verification.tier());
 
         byte[] compatBytes = archive.internalEntries().get("compat.toml");
         CompatReport compat = compatBytes == null ? null : CompatReport.parse(compatBytes);
@@ -65,24 +65,56 @@ public final class PnkKit {
                 throw new PnkException("capability",
                         "archive contains profile/runtime.toml but capabilities.runtime_tuning is false");
             }
-            runtime = RuntimeConfig.parse(runtimeBytes);
+            try {
+                runtime = RuntimeConfig.parse(runtimeBytes);
+            } catch (PnkException e) {
+                throw maybeNeedsNewerApp(e, manifest.abi());
+            }
         }
 
         byte[] patchesBytes = archive.internalEntries().get("profile/patches.toml");
-        PatchSet patches = patchesBytes == null ? null : PatchSet.parse(patchesBytes, manifest.capabilities());
+        PatchSet patches = null;
+        if (patchesBytes != null) {
+            try {
+                patches = PatchSet.parse(patchesBytes, manifest.capabilities());
+            } catch (PnkException e) {
+                throw maybeNeedsNewerApp(e, manifest.abi());
+            }
+        }
 
         byte[] anchorsBytes = archive.internalEntries().get("profile/anchors.toml");
-        AnchorsManifest anchors = anchorsBytes == null ? null
-                : AnchorsManifest.parse(anchorsBytes, manifest.capabilities());
+        AnchorsManifest anchors = null;
+        if (anchorsBytes != null) {
+            if (!manifest.capabilities().anchors()) {
+                throw new PnkException("capability",
+                        "archive contains profile/anchors.toml but capabilities.anchors is false");
+            }
+            try {
+                anchors = AnchorsManifest.parse(anchorsBytes, manifest.capabilities());
+            } catch (PnkException e) {
+                throw maybeNeedsNewerApp(e, manifest.abi());
+            }
+        }
 
         byte[] screenBytes = archive.internalEntries().get("display/screen.toml");
-        ScreenConfig screen = screenBytes == null ? null : ScreenConfig.parse(screenBytes);
+        ScreenConfig screen = null;
+        if (screenBytes != null) {
+            try {
+                screen = ScreenConfig.parse(screenBytes);
+            } catch (PnkException e) {
+                throw maybeNeedsNewerApp(e, manifest.abi());
+            }
+        }
 
         List<ContentRecipe> contentRecipes = new ArrayList<>();
         for (Map.Entry<String, byte[]> entry : archive.internalEntries().entrySet()) {
             String path = entry.getKey();
             if (path.startsWith("content/") && path.endsWith(".toml")) {
-                contentRecipes.add(ContentRecipe.parse(path, entry.getValue()));
+                try {
+                    contentRecipes.add(ContentRecipe.parse(path, entry.getValue()));
+                } catch (PnkException e) {
+                    throw maybeNeedsNewerApp(e, manifest.abi());
+                }
             }
         }
 
@@ -116,7 +148,30 @@ public final class PnkKit {
         }
     }
 
-    private static void enforceModuleCapabilities(PnkArchive archive, KitManifest manifest) throws PnkException {
+    private static PnkException maybeNeedsNewerApp(PnkException e, AbiSpec abi) {
+        if (abi.needs().isEmpty()) {
+            return e;
+        }
+        String code = e.code();
+        if (code != null && (code.startsWith("schema:") || "format".equals(code))) {
+            String msg = e.detail() == null ? "" : e.detail();
+            if (msg.contains("unknown ")) {
+                StringBuilder needs = new StringBuilder();
+                for (int i = 0; i < abi.needs().size(); i++) {
+                    if (i > 0) {
+                        needs.append(", ");
+                    }
+                    needs.append(abi.needs().get(i));
+                }
+                return new PnkException("needs_newer_app",
+                        "the kit needs a newer app, " + abi.minApp() + " or later (" + needs + "): " + msg);
+            }
+        }
+        return e;
+    }
+
+    private static void enforceModuleCapabilities(PnkArchive archive, KitManifest manifest, TrustTier tier)
+            throws PnkException {
         Capabilities caps = manifest.capabilities();
         for (String path : archive.internalEntries().keySet()) {
             if (!caps.contentRecipes() && path.startsWith("content/")) {
@@ -130,6 +185,11 @@ public final class PnkKit {
             if (!caps.customReaders() && path.startsWith("readers/")) {
                 throw new PnkException("capability",
                         "archive contains readers/ but capabilities.custom_readers is false");
+            }
+            if (tier != TrustTier.OFFICIAL && path.startsWith("readers/")
+                    && path.toLowerCase(java.util.Locale.ROOT).endsWith(".wasm")) {
+                throw new PnkException("capability",
+                        "readers/*.wasm requires OFFICIAL signature");
             }
         }
     }

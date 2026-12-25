@@ -751,7 +751,7 @@ mod tests {
         assert!(report.ok, "errors: {:?}", report.errors);
 
         // The app's window: PN_EPOCH_FLOOR and PN_EPOCH_CURRENT in its rt-config epochs.rs.
-        let window = BaselineWindow { floor: 0, current: 4 };
+        let window = BaselineWindow::new(0, 4);
         let probe = pnk_app::probe_kit_bytes(&bytes, &TrustPolicy::default(), Some(window)).unwrap();
         assert!(probe.has_runtime_profile);
         assert_eq!(probe.engine_baseline, ENGINE_BASELINE);

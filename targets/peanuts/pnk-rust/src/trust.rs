@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 pub use mncf::signature::{key_id, public_key, read_trust_list, sign, verify, TrustList, PREFIX};
 use mncf::SignatureResult;
-pub use pnk_format::trust::{
+pub use pnk_format::{
     evaluate_capabilities, kit_toml_digest, sign_kit_toml, CapabilityDecision, CapabilityGateState, SignatureState,
     TrustTier,
 };
@@ -40,32 +40,27 @@ impl TrustPolicy {
 
     /// Converts Mistel's `mncf::TrustList`-backed policy into `pnk_format::TrustPolicy`.
     pub fn to_core_policy(&self) -> pnk_format::TrustPolicy {
-        let mut official_keys = HashMap::new();
+        let mut core = pnk_format::TrustPolicy::default();
         for (kid, entries) in self.official.iter_keys() {
             if let Some((_, pk)) = entries.first() {
-                official_keys.insert(kid.to_string(), *pk);
+                core.official_keys.insert(kid.to_string(), *pk);
             }
         }
-        let mut trusted_creator_keys = HashMap::new();
         for (kid, entries) in self.trusted.iter_keys() {
             if let Some((_, pk)) = entries.first() {
-                trusted_creator_keys.insert(kid.to_string(), *pk);
+                core.trusted_creator_keys.insert(kid.to_string(), *pk);
             }
         }
-        let mut revoked_key_ids = self.revoked_key_ids.clone();
+        core.root_keys = self.root_keys.clone();
+        core.revoked_key_ids = self.revoked_key_ids.clone();
         for kid in &self.official.revoked {
-            revoked_key_ids.insert(kid.clone());
+            core.revoked_key_ids.insert(kid.clone());
         }
         for kid in &self.trusted.revoked {
-            revoked_key_ids.insert(kid.clone());
+            core.revoked_key_ids.insert(kid.clone());
         }
-        pnk_format::TrustPolicy {
-            official_keys,
-            trusted_creator_keys,
-            root_keys: self.root_keys.clone(),
-            revoked_key_ids,
-            now_utc_date: self.now_utc_date.clone(),
-        }
+        core.now_utc_date = self.now_utc_date.clone();
+        core
     }
 }
 
@@ -85,6 +80,7 @@ fn state_str(state: SignatureState) -> &'static str {
         SignatureState::UnknownKey => "unknown-key",
         SignatureState::Revoked => "revoked",
         SignatureState::Invalid => "invalid",
+        _ => "invalid",
     }
 }
 

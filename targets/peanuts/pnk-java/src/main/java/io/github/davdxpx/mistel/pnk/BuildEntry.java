@@ -9,7 +9,8 @@ public final class BuildEntry {
         VERIFIED("verified"),
         SUPPORTED("supported"),
         EXPERIMENTAL("experimental"),
-        UNTESTED("untested");
+        UNTESTED("untested"),
+        BROKEN("broken");
 
         private final String wireName;
 

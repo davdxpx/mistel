@@ -335,6 +335,14 @@ public final class PatchSet {
         if (bytes == null) {
             throw new PnkException("schema:" + scope + ".bytes", "invalid hex byte string in `bytes`");
         }
+        if (bytes.length % 4 != 0) {
+            throw new PnkException("schema:" + scope + ".bytes",
+                    "raw_cut `bytes` length must be a multiple of 4 bytes");
+        }
+        if (bytes.length != expect.length) {
+            throw new PnkException("schema:" + scope + ".bytes",
+                    "raw_cut `bytes` length must match `expect` length");
+        }
         String reason = PnkUtf8.reqStr(t, "reason", scope);
         String when = PnkUtf8.optStr(t, "when", scope);
         return new RawCut(id, module, builds, site, expect, bytes, reason, when);

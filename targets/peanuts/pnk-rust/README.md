@@ -21,4 +21,4 @@ cargo test
 
 ## License
 
-[MIT](LICENSE)
+[GPL-3.0-only](LICENSE)

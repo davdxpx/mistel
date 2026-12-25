@@ -95,6 +95,10 @@ final class PnkUtf8 {
     /** Parses a strict pnk/1 TOML document and checks that format is the first key. */
     static Map<String, Object> parseStrictToml(byte[] data, String expectedFormat, String context)
             throws PnkException {
+        if (data.length > PnkArchive.MAX_TOML_BYTES) {
+            throw new PnkException("size",
+                    context + ": exceeds " + PnkArchive.MAX_TOML_BYTES + " byte TOML limit");
+        }
         String text = decodeStrict(data, context);
         return parseStrictTomlText(text, expectedFormat, context);
     }

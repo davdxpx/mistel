@@ -644,16 +644,16 @@ fn display_code_part_decides_its_impact() {
     let base =
         parse_kit_manifest(build_full_kit_toml(false, true, &compute_modules_toml(&base_refs)).as_bytes()).unwrap();
     let with = |sha: char, code: Option<char>| {
-        let mut m = base.clone();
-        m.modules.insert(
-            "display".to_string(),
-            pnk::ModuleDigest {
-                sha256: sha.to_string().repeat(64),
-                impact: UpdateImpact::Content,
-                code_sha256: code.map(|c| c.to_string().repeat(64)),
-            },
-        );
-        m
+        let mut mods = base_refs.clone();
+        mods.retain(|(p, _)| !p.starts_with("display/"));
+        let mut toml = build_full_kit_toml(false, true, &compute_modules_toml(&mods));
+        let sha_str = sha.to_string().repeat(64);
+        let code_part = match code {
+            Some(c) => format!(", code_sha256 = \"{}\"", c.to_string().repeat(64)),
+            None => String::new(),
+        };
+        toml.push_str(&format!("\ndisplay = {{ sha256 = \"{sha_str}\", impact = \"content\"{code_part} }}\n"));
+        parse_kit_manifest(toml.as_bytes()).unwrap()
     };
     // Same code part, other UI rules: the declared content impact holds.
     assert_eq!(diff_impact(&with('a', Some('c')), &with('b', Some('c'))), UpdateImpact::Content);
@@ -911,11 +911,11 @@ runtime_tuning = true
     assert_eq!(kit.manifest.abi.engine_baseline, 14);
     assert_eq!(kit.manifest.abi.engine_holds.len(), 1);
     assert_eq!(
-        kit.manifest.abi.check_baseline(pnk::BaselineWindow { floor: 12, current: 16 }),
+        kit.manifest.abi.check_baseline(pnk::BaselineWindow::new(12, 16)),
         pnk::BaselineCompatibility::InWindowWithHolds(1)
     );
     assert_eq!(
-        kit.manifest.abi.check_baseline(pnk::BaselineWindow { floor: 15, current: 16 }),
+        kit.manifest.abi.check_baseline(pnk::BaselineWindow::new(15, 16)),
         pnk::BaselineCompatibility::BelowFloor { baseline: 14, floor: 15 }
     );
 
@@ -951,4 +951,146 @@ runtime_tuning = true
     // Negative power_w_avg rejected
     let bad_compat = b"format = \"pnk-compat/1\"\n[overall]\nstatus = \"playable\"\nconfidence = \"device-verified\"\n[[device_reports]]\ndevice = \"X\"\ngame_version = \"1.0\"\nstatus = \"playable\"\npower_w_avg = -1.0\n";
     assert_eq!(pnk::parse_compat_report(bad_compat).unwrap_err().code, "schema:device_reports.power_w_avg");
+}
+
+#[test]
+fn pnk_crates_v1_supports_unity_modern_needs_tests_gpu_status_and_compat_dir() {
+    let runtime_toml = br#"format = "pnk-runtime/1"
+
+[engine]
+family = "unity_modern"
+preset = "unity_modern_v1"
+
+[pacing]
+fps_limit = 60
+fps_limit_max = 120
+fps_modes = [30, 60, 120]
+present_interval = "display"
+"#;
+    assert!(pnk::is_valid_engine_family("unity_modern"));
+    let rt = pnk::parse_runtime_config(runtime_toml).unwrap();
+    assert_eq!(rt.engine_family, "unity_modern");
+    let rp = pnk::parse_runtime_toml(runtime_toml).unwrap();
+    assert_eq!(rp.pacing.fps_modes, vec![30, 60, 120]);
+
+    let compat_toml = br#"format = "pnk-compat/1"
+
+[overall]
+status = "playable"
+confidence = "device-verified"
+tested_versions = ["1.0.0"]
+
+[features]
+native_screen_fill = "full"
+fps_60 = "stable"
+dual_screen_companion = "future-mode"
+"#;
+    let compat_tsv = b"kind\tkey\tvalue\n";
+    let mods = compute_modules_toml(&[
+        ("profile/runtime.toml", runtime_toml),
+        ("compat.toml", compat_toml),
+        ("compat/compat.tsv", compat_tsv),
+    ]);
+    let kit_toml = format!(
+        r#"format = "pnk/1"
+id = "peanuts/0100000000abc000"
+title_id = "0100000000ABC000"
+name = "Modern Test"
+version = "1.0.0"
+
+[abi]
+core_api = 2
+min_app = "0.3.0"
+profile_schema = 8
+shader_chain = 2
+engine_baseline = 14
+needs = ["runtime.unity_modern", "compat.fix_table"]
+
+[game]
+program_id = "0100000000ABC000"
+engine = "unity"
+
+[builds."1.0.0"]
+main = "A1B2C3D4E5F6071899AABBCCDDEEFF00"
+status = "broken"
+shaders = "base"
+
+[capabilities]
+runtime_tuning = true
+
+{mods}"#
+    );
+    let zip = build_zip(
+        &[
+            ("kit.toml", kit_toml.as_bytes(), 0, 0),
+            ("compat.toml", compat_toml, 0, 0),
+            ("compat/compat.tsv", compat_tsv, 0, 0),
+            ("profile/runtime.toml", runtime_toml, 0, 0),
+        ],
+        &[],
+    );
+    let kit = load(&zip, &TrustPolicy::default()).unwrap();
+    assert_eq!(kit.manifest.abi.needs, vec!["runtime.unity_modern", "compat.fix_table"]);
+    assert_eq!(kit.manifest.builds["1.0.0"].status, BuildStatus::Broken);
+    assert_eq!(kit.runtime_profile.as_ref().unwrap().engine.family, "unity_modern");
+    assert!(kit.unknown_words.iter().any(|w| w.contains("future-mode")));
+    assert_eq!(pnk::max_entry_bytes("shaders/base/shader_map.tsv"), pnk::MAX_TABLE_BYTES);
+    assert_eq!(pnk::max_entry_bytes("kit.toml"), pnk::MAX_TOML_BYTES);
+
+    let tests_toml = br#"format = "pnk-tests/1"
+
+[[device_reports]]
+device = "Synthetic Handheld"
+soc = "Snapdragon 8 Gen 2"
+gpu = "Adreno (TM) 740"
+driver = "Turnip 25.0.0"
+game_version = "1.0.0"
+kit_version = "1.0.0"
+app_version = "0.3.0"
+status = "playable"
+minutes = 15.0
+log = "https://example.invalid/log/1"
+tested_on = "2026-12-20"
+"#;
+    let reports = pnk::parse_test_reports(tests_toml).unwrap();
+    assert_eq!(reports.len(), 1);
+    let build = pnk::KitBuild::from_reports("1.0.0", "1.0.0", &reports);
+    assert_eq!(build.status, BuildStatus::Verified);
+    assert_eq!(build.gpus.len(), 1);
+    assert_eq!(build.gpus[0].group, "adreno-7xx");
+    assert_eq!(build.gpus[0].driver, "turnip");
+
+    // Unknown word in a kit that declares [abi].needs becomes needs_newer_app
+    let future_runtime = br#"format = "pnk-runtime/1"
+[engine]
+family = "quantum_future"
+"#;
+    let future_mods = compute_modules_toml(&[("profile/runtime.toml", future_runtime)]);
+    let future_kit = format!(
+        r#"format = "pnk/1"
+id = "peanuts/0100000000abc000"
+title_id = "0100000000ABC000"
+name = "Future Kit"
+version = "2.0.0"
+
+[abi]
+core_api = 2
+min_app = "9.0.0"
+profile_schema = 8
+shader_chain = 2
+needs = ["engine.quantum_future"]
+
+[game]
+program_id = "0100000000ABC000"
+engine = "custom"
+
+[capabilities]
+runtime_tuning = true
+
+{future_mods}"#
+    );
+    let future_zip =
+        build_zip(&[("kit.toml", future_kit.as_bytes(), 0, 0), ("profile/runtime.toml", future_runtime, 0, 0)], &[]);
+    let err = load(&future_zip, &TrustPolicy::default()).unwrap_err();
+    assert!(err.code == pnk::NEEDS_NEWER_APP || err.code == "schema:engine.family", "unexpected err: {err}");
 }

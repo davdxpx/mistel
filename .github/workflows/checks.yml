@@ -264,6 +264,7 @@ jobs:
   app:
     name: Mistel app, ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -292,6 +293,32 @@ jobs:
           cargo test -p mistel-core -p mistel-runtime -p mistel-cli -p mistel-app --locked
       - name: Release binaries (mistel-app and mistel CLI)
         run: cargo build --release --locked -p mistel-app -p mistel-cli
+
+  peanuts-pnk:
+    name: Peanuts .pnk Rust, Java, and conformance suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Rust stable with rustfmt and Clippy
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - name: pnk-rust, pnk-content, and pnk-readers
+        run: |
+          cargo fmt --manifest-path targets/peanuts/pnk-rust/Cargo.toml -- --check
+          cargo clippy --manifest-path targets/peanuts/pnk-rust/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path targets/peanuts/pnk-rust/Cargo.toml
+          cargo test --manifest-path targets/peanuts/crates/pnk-content/Cargo.toml
+          cargo test --manifest-path targets/peanuts/crates/pnk-readers/Cargo.toml
+      - name: pnk-java and Rust-Java conformance suite
+        run: |
+          cargo build --manifest-path app/Cargo.toml -p mistel-cli
+          sh targets/peanuts/conformance/run-conformance.sh
 
   app-version:
     name: Mistel app, one version everywhere

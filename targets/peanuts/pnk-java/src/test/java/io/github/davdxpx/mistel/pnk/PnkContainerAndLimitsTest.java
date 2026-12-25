@@ -163,6 +163,7 @@ public final class PnkContainerAndLimitsTest {
             "profile/main.nso",
             "profile/code.nca",
             "profile/prod.keys",
+            "profile/main.npdm",
             "profile/secret.pem",
             "profile/sign.minisign"
         };
@@ -170,7 +171,7 @@ public final class PnkContainerAndLimitsTest {
             byte[] z = PnkFixtures.buildZip(Arrays.asList(
                     new PnkFixtures.ZipSpec("kit.toml", kitToml, 0, 0),
                     new PnkFixtures.ZipSpec(f, PnkFixtures.utf8("x"), 0, 0)), null);
-            Check.pnkError("path", new Check.Action() {
+            Check.pnkError("forbidden", new Check.Action() {
                 @Override
                 public void run() throws Exception {
                     PnkKit.load(z);

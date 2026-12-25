@@ -81,6 +81,8 @@ pub struct AbiInfo {
     pub shader_chain: Option<i64>,
     pub engine_baseline: Option<u32>,
     pub engine_holds: Vec<AbiHoldInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,6 +245,8 @@ pub struct KitVerifyReport {
     pub patches: PatchSummary,
     pub dump_match: Option<DumpMatchReport>,
     pub build_resolution: Option<BuildResolutionReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_words: Vec<String>,
 }
 
 /// One changed module reported by [`diff_kits`].
@@ -337,6 +341,7 @@ fn trust_tier_str(tier: TrustTier) -> &'static str {
         TrustTier::Official => "official",
         TrustTier::TrustedCreator => "trusted_creator",
         TrustTier::LocalUnsigned => "local_unsigned",
+        _ => "local_unsigned",
     }
 }
 
@@ -346,6 +351,7 @@ fn capability_gate_str(gate: CapabilityGate) -> &'static str {
         CapabilityGate::NoticeRequired => "notice_required",
         CapabilityGate::OptInOffByDefault => "opt_in_off_by_default",
         CapabilityGate::NotRequested => "not_requested",
+        _ => "not_requested",
     }
 }
 
@@ -357,6 +363,7 @@ fn engine_str(engine: GameEngine) -> &'static str {
         GameEngine::Unity => "unity",
         GameEngine::Custom => "custom",
         GameEngine::Unknown => "unknown",
+        _ => "unknown",
     }
 }
 
@@ -366,6 +373,8 @@ fn build_status_str(status: BuildStatus) -> &'static str {
         BuildStatus::Supported => "supported",
         BuildStatus::Experimental => "experimental",
         BuildStatus::Untested => "untested",
+        BuildStatus::Broken => "broken",
+        _ => "untested",
     }
 }
 
@@ -374,6 +383,7 @@ fn shader_mode_str(mode: &ShaderResolutionMode) -> String {
         ShaderResolutionMode::Base => "base".to_string(),
         ShaderResolutionMode::BasePlus(dir) => format!("base+{dir}"),
         ShaderResolutionMode::Standalone(dir) => format!("standalone:{dir}"),
+        _ => "base".to_string(),
     }
 }
 
@@ -382,6 +392,7 @@ fn match_kind_str(kind: BuildMatchKind) -> &'static str {
         BuildMatchKind::Exact => "exact",
         BuildMatchKind::Prefix => "prefix",
         BuildMatchKind::UnlistedFallback => "unlisted_fallback",
+        _ => "unlisted_fallback",
     }
 }
 
@@ -393,6 +404,7 @@ fn compat_status_str(status: CompatStatus) -> &'static str {
         CompatStatus::Menus => "menus",
         CompatStatus::Boots => "boots",
         CompatStatus::Broken => "broken",
+        _ => "broken",
     }
 }
 
@@ -401,6 +413,7 @@ fn compat_confidence_str(conf: CompatConfidence) -> &'static str {
         CompatConfidence::DeviceVerified => "device-verified",
         CompatConfidence::CommunityTested => "community-tested",
         CompatConfidence::Experimental => "experimental",
+        _ => "experimental",
     }
 }
 
@@ -417,6 +430,7 @@ fn typed_op_kind(op: &TypedPatchOp) -> &'static str {
         TypedPatchOp::DrsBound { .. } => "drs_bound",
         TypedPatchOp::ObsAnchor { .. } => "obs_anchor",
         TypedPatchOp::EngineRule { .. } => "engine_rule",
+        _ => "unknown",
     }
 }
 
@@ -425,6 +439,7 @@ fn change_kind_str(kind: ChangeKind) -> &'static str {
         ChangeKind::Added => "added",
         ChangeKind::Removed => "removed",
         ChangeKind::Modified => "modified",
+        _ => "modified",
     }
 }
 
@@ -590,7 +605,12 @@ pub fn verify_kit_bytes_with_policy(
             .iter()
             .map(|h| AbiHoldInfo { gate: h.gate.clone(), reason: h.reason.clone() })
             .collect(),
+        needs: manifest.abi.needs.clone(),
     };
+    report.unknown_words = pnk::unknown_words(container.kit_toml(), container.compat_toml());
+    if !report.unknown_words.is_empty() {
+        report.warnings.push(format!("kit contains words newer than this reader: {}", report.unknown_words.join(", ")));
+    }
     report.game = GameInfo {
         present: true,
         program_id: Some(manifest.game.program_id.to_uppercase()),
@@ -944,6 +964,7 @@ pub fn diff_kit_bytes(old_data: &[u8], new_data: &[u8]) -> Result<KitDiffReport>
             ChangeKind::Added => added_modules.push(ch.module.clone()),
             ChangeKind::Removed => removed_modules.push(ch.module.clone()),
             ChangeKind::Modified => modified_modules.push(ch.module.clone()),
+            _ => modified_modules.push(ch.module.clone()),
         }
         changes.push(KitDiffChange {
             module: ch.module.clone(),
