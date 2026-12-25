@@ -1776,6 +1776,7 @@ mod tests {
                 "name": "nop",
                 "id": "skip-wait",
                 "offset": "0x1000",
+                "expect": "1F 20 03 D5",
                 "bytes": "1F2003D5"
             }),
         )

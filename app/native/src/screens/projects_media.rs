@@ -554,7 +554,7 @@ pub fn render_tab_content(
     mono: &SharedString,
     cx: &Context<MistelApp>,
 ) -> Div {
-    let pdir = proj.project_dir.clone();
+    let _pdir = proj.project_dir.clone();
     let motion_mode = app.state.settings.motion;
     let create_open = app.state.projects_ui.content_create_open;
 
@@ -598,7 +598,9 @@ pub fn render_tab_content(
                 this.spawn_pick_file(
                     "Choose content recipe or target file",
                     "Recipe / Target",
-                    &["toml", "json", "mncp", "nsp"],
+                    &[
+                        "msbt", "byml", "bgyml", "sarc", "szs", "json", "ini", "cfg", "toml",
+                    ],
                     cx,
                     |app, file, _cx| {
                         app.state
@@ -620,12 +622,40 @@ pub fn render_tab_content(
             dm,
             mono,
             cx.listener(move |this, _, _, cx| {
-                let target = PathBuf::from(this.state.projects_ui.recipe_path.value.trim());
-                let path = if target.as_os_str().is_empty() {
-                    PathBuf::from(&pdir)
-                } else {
-                    target
-                };
+                let target_raw = this.state.projects_ui.recipe_path.value.trim().to_string();
+                if target_raw.is_empty() {
+                    this.state.set_toast(
+                        Fit::Warn,
+                        "Select a content file or recipe before inspecting.".to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                let path = PathBuf::from(&target_raw);
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+                {
+                    match std::fs::read(&path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|b| {
+                            mistel_core::content_patch::validate_recipe_bytes(&target_raw, &b)
+                                .map_err(|e| e.to_string())
+                        }) {
+                        Ok(count) => {
+                            this.state.set_toast(
+                                Fit::Ok,
+                                format!("Valid content recipe ({count} patch entries)."),
+                            );
+                        }
+                        Err(e) => {
+                            this.state.set_toast(Fit::Bad, e);
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
                 match studio::list_content(&path, None) {
                     Ok(rep) => {
                         this.state.projects_ui.content_list = Some(rep);
@@ -1001,6 +1031,39 @@ pub fn render_tab_content(
                                     .projects_ui
                                     .recipe_path
                                     .set_value(inspect_full.display().to_string());
+                                if inspect_full
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+                                {
+                                    let rel_name = inspect_full
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("recipe.toml")
+                                        .to_string();
+                                    match std::fs::read(&inspect_full)
+                                        .map_err(|e| e.to_string())
+                                        .and_then(|b| {
+                                            mistel_core::content_patch::validate_recipe_bytes(
+                                                &rel_name, &b,
+                                            )
+                                            .map_err(|e| e.to_string())
+                                        }) {
+                                        Ok(count) => {
+                                            this.state.set_toast(
+                                                Fit::Ok,
+                                                format!(
+                                                    "Valid content recipe ({count} patch entries)."
+                                                ),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            this.state.set_toast(Fit::Bad, e);
+                                        }
+                                    }
+                                    cx.notify();
+                                    return;
+                                }
                                 match studio::list_content(&inspect_full, None) {
                                     Ok(rep) => {
                                         this.state.projects_ui.content_list = Some(rep);

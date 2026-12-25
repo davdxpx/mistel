@@ -2358,6 +2358,12 @@ pub fn recipe_layers(source: &str, bytes: &[u8]) -> Result<Vec<PatchLayer>> {
     Ok(out)
 }
 
+pub fn validate_recipe_bytes(source: &str, bytes: &[u8]) -> Result<usize> {
+    let val = pnk::validate_content_recipe(source, bytes).map_err(|e| Error::Value(e.to_string()))?;
+    let parsed = parse_recipe_bytes(source, bytes)?;
+    Ok(val.recipe.patches.len().max(parsed.patches.len()))
+}
+
 pub fn parse_recipe_bytes(source: &str, bytes: &[u8]) -> Result<ParsedRecipe> {
     let text = mncf::decode(bytes)?;
     let doc = mncf::parse_toml(&text)?;
@@ -2701,6 +2707,9 @@ fn detect_inner_format(bytes: &[u8], hint_path: Option<&str>) -> &'static str {
         }
         if lower.ends_with(".ini") || lower.ends_with(".cfg") {
             return "ini";
+        }
+        if lower.ends_with(".toml") {
+            return "toml";
         }
         if lower.ends_with(".msbt") {
             return "msbt";

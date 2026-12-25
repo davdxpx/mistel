@@ -863,8 +863,21 @@ fn render_tab_profile(
                         let pdir = pdir.clone();
                         move |this, _, _, cx| {
                             if let Some(doc) = this.state.projects_ui.runtime_cfg.as_ref() {
+                                let dump_val =
+                                    this.state.projects_ui.dump_dir.value.trim().to_string();
+                                let out_path = if !dump_val.is_empty() {
+                                    PathBuf::from(&dump_val).join("profile.bin")
+                                } else {
+                                    let name = pdir
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("project");
+                                    pdir.parent()
+                                        .unwrap_or(pdir.as_path())
+                                        .join(format!("{name}-profile.bin"))
+                                };
                                 let res = save_runtime_profile(&pdir, doc)
-                                    .and_then(|_| compile_runtime_profile(&pdir, None));
+                                    .and_then(|_| compile_runtime_profile(&pdir, Some(&out_path)));
                                 match res {
                                     Ok(rep) => {
                                         let msg = format!(

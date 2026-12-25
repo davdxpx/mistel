@@ -91,11 +91,17 @@ fn patch_status_fit(status: &str) -> Fit {
 
 fn normalize_patch_op(raw: &str) -> &'static str {
     match raw.trim() {
+        "nop" => "nop",
         "ret_const" => "ret_const",
         "mov_imm" => "mov_imm",
+        "fmov_const" => "fmov_const",
         "branch_skip" => "branch_skip",
         "fps_interval" => "fps_interval",
+        "fps_step" => "fps_step",
+        "aspect_float" => "aspect_float",
+        "drs_bound" => "drs_bound",
         "obs_anchor" => "obs_anchor",
+        "engine_rule" => "engine_rule",
         _ => "nop",
     }
 }
@@ -133,9 +139,26 @@ fn build_patch_op_block(
             block.push_str("reg = \"w0\"\n");
             block.push_str("value = 1\n");
         }
+        "fmov_const" => {
+            block.push_str("reg = \"s0\"\n");
+            block.push_str("value = 1.0\n");
+        }
         "branch_skip" => block.push_str("delta_insns = 1\n"),
         "fps_interval" => block.push_str("mode = \"from_target_fps\"\n"),
+        "fps_step" => {
+            block.push_str("step_kind = \"dt_clamp\"\n");
+            block.push_str("target_fps = 60\n");
+        }
+        "aspect_float" => block.push_str("formula = \"ratio\"\n"),
+        "drs_bound" => {
+            block.push_str("min_scale = 0.5\n");
+            block.push_str("max_scale = 1.0\n");
+        }
         "obs_anchor" => block.push_str("name = \"game.frame.present\"\n"),
+        "engine_rule" => {
+            block.push_str("rule_name = \"default\"\n");
+            block.push_str("expected_count = 1\n");
+        }
         _ => {}
     }
     block

@@ -208,6 +208,8 @@ pub struct DumpMatchReport {
     pub dump_main_build_id: Option<String>,
     pub matched_build_version: Option<String>,
     pub romfs_marker_found: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_check: Option<crate::profile_edit::PatchesCheckReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -915,6 +917,35 @@ pub fn verify_kit_bytes_with_policy(
             ));
         }
 
+        let patch_check = container.get("profile/patches.toml").map(|patches_bytes| {
+            let proj_builds: BTreeMap<String, crate::project::ProjectBuild> = manifest
+                .builds
+                .iter()
+                .map(|(k, b)| {
+                    (
+                        k.clone(),
+                        crate::project::ProjectBuild {
+                            version: b.version.clone(),
+                            main: b.main.clone(),
+                            sdk: b.sdk.clone(),
+                            status: build_status_str(b.status).to_string(),
+                            shaders: Some(shader_mode_str(&b.shaders)),
+                            seeds: b.seeds.clone(),
+                        },
+                    )
+                })
+                .collect();
+            let rep =
+                crate::profile_edit::check_patches_bytes_against_dump(patches_bytes, &proj_builds, Some(dump_path));
+            if rep.failed_count > 0 {
+                report.warnings.push(format!(
+                    "profile/patches.toml: {} check issue(s) against dump ({} conflict(s))",
+                    rep.failed_count, rep.conflict_count
+                ));
+            }
+            rep
+        });
+
         report.dump_match = Some(DumpMatchReport {
             dump_path: dump_path.display().to_string(),
             dump_title_id: dump.title_id,
@@ -922,6 +953,7 @@ pub fn verify_kit_bytes_with_policy(
             dump_main_build_id: dump_build_id,
             matched_build_version,
             romfs_marker_found,
+            patch_check,
         });
     }
 
