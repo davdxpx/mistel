@@ -40,6 +40,7 @@ pub struct ScreenConfig {
     pub modes: Vec<String>,
     pub grade: ScreenFillGrade,
     pub respect_safe_insets: bool,
+    pub half_aspect: bool,
     pub resolution_strategy: Option<String>,
     pub base_handheld: [u32; 2],
     pub base_docked: [u32; 2],
@@ -111,6 +112,7 @@ pub fn parse_screen_config(bytes: &[u8]) -> Result<ScreenConfig, PnkError> {
     let grade = ScreenFillGrade::parse(grade_s)
         .ok_or_else(|| PnkError::new("schema:support.grade", format!("unknown display grade {:?}", grade_s)))?;
     let respect_safe_insets = opt_bool(sup, "respect_safe_insets", true, "support")?;
+    let half_aspect = opt_bool(sup, "half_aspect", false, "support")?;
 
     let (resolution_strategy, base_handheld, base_docked, align, resolution_anchor) =
         match opt_table(&doc, "resolution", "display")? {
@@ -197,6 +199,7 @@ pub fn parse_screen_config(bytes: &[u8]) -> Result<ScreenConfig, PnkError> {
         modes,
         grade,
         respect_safe_insets,
+        half_aspect,
         resolution_strategy,
         base_handheld,
         base_docked,

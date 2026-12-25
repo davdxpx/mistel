@@ -515,7 +515,11 @@ fn mcp_stdio_roundtrip_and_guardrails() {
             "kit.fps_save",
             "kit.options_preview",
             "kit.options_save",
-            "kit.compat_features"
+            "kit.compat_features",
+            "display.edit_preview",
+            "display.edit_save",
+            "display.aspect_patch_preview",
+            "display.aspect_patch_save"
         ]
     );
     for name in &names {

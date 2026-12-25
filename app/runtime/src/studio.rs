@@ -26,11 +26,16 @@ use mistel_core::kit_verify::{diff_kits, load_trust_list_file, KitDiffReport, Ve
 use mistel_core::kit_workflows::{
     derive_compat_features as core_derive_compat_features, load_fps_config as core_load_fps_config,
     load_options_workflow as core_load_options_workflow,
+    load_screen_config_doc as core_load_screen_config_doc,
+    preview_aspect_patch as core_preview_aspect_patch,
     preview_fps_config as core_preview_fps_config,
     preview_options_workflow as core_preview_options_workflow,
-    save_fps_config as core_save_fps_config, save_options_workflow as core_save_options_workflow,
+    preview_screen_config as core_preview_screen_config,
+    save_aspect_patch as core_save_aspect_patch, save_fps_config as core_save_fps_config,
+    save_options_workflow as core_save_options_workflow,
+    save_screen_config as core_save_screen_config, AspectPatchDraft, AspectPatchReport,
     DerivedCompatFeatures, FpsConfigDoc, FpsWorkflowReport, OptionsWorkflowDoc,
-    OptionsWorkflowReport,
+    OptionsWorkflowReport, ScreenConfigDoc, ScreenWorkflowReport,
 };
 use mistel_core::lab::{
     LabPullReport, LabPushReport, LabRegistry, LabTarget, SmokeOptions, SmokeReport,
@@ -904,6 +909,49 @@ pub fn save_options_workflow(
 /// Derives recommended `CompatFeatures` and compares them against `compat.toml`.
 pub fn derive_compat_features(project_dir: &Path) -> CoreResult<DerivedCompatFeatures> {
     core_derive_compat_features(project_dir)
+}
+
+/// Loads `display/screen.toml` and optional `[display_defaults]`.
+pub fn load_screen_config_doc(project_dir: &Path) -> CoreResult<ScreenConfigDoc> {
+    core_load_screen_config_doc(project_dir)
+}
+
+/// Validates and previews `display/screen.toml` edits without writing to disk.
+pub fn preview_screen_config(
+    project_dir: &Path,
+    doc: &ScreenConfigDoc,
+    target_aspect: Option<&str>,
+    mode: OperationMode,
+) -> CoreResult<ScreenWorkflowReport> {
+    core_preview_screen_config(project_dir, doc, target_aspect, mode)
+}
+
+/// Validates and atomically saves `display/screen.toml` and optional `[display_defaults]`.
+pub fn save_screen_config(
+    project_dir: &Path,
+    doc: &ScreenConfigDoc,
+    target_aspect: Option<&str>,
+    mode: OperationMode,
+) -> CoreResult<ScreenWorkflowReport> {
+    core_save_screen_config(project_dir, doc, target_aspect, mode)
+}
+
+/// Validates and previews a Build-ID-bound `aspect_float` patch entry.
+pub fn preview_aspect_patch(
+    project_dir: &Path,
+    draft: &AspectPatchDraft,
+    dump_dir: Option<&Path>,
+) -> CoreResult<AspectPatchReport> {
+    core_preview_aspect_patch(project_dir, draft, dump_dir)
+}
+
+/// Validates and atomically upserts a Build-ID-bound `aspect_float` patch entry.
+pub fn save_aspect_patch(
+    project_dir: &Path,
+    draft: &AspectPatchDraft,
+    dump_dir: Option<&Path>,
+) -> CoreResult<AspectPatchReport> {
+    core_save_aspect_patch(project_dir, draft, dump_dir)
 }
 
 #[cfg(test)]

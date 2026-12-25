@@ -7,7 +7,11 @@ use mistel_core::agent::{call_tool, AgentContext};
 use mistel_core::content_patch::{
     apply_content_recipes, ContentApplyReport, ContentListReport, ContentMergeReport, MergeOptions,
 };
-use mistel_core::display_plan::DisplayPlanReport;
+use mistel_core::display_plan::{DisplayPlanReport, OperationMode};
+use mistel_core::kit_workflows::{
+    load_screen_config_doc, preview_aspect_patch, preview_screen_config, save_aspect_patch,
+    save_screen_config, AspectPatchDraft, AspectPatchReport, ScreenWorkflowReport,
+};
 use serde_json::{json, Value};
 
 use crate::cli::{
@@ -53,6 +57,10 @@ const DISPLAY_PLAN_FLAGS: &[FlagSpec] = &[
         None,
         "layout",
         "Path to .bflyt or .szs!layout.bflyt file",
+    ),
+    FlagSpec::flag(
+        "half-aspect",
+        "Halve the requested horizontal aspect ratio for half-aspect layouts",
     ),
 ];
 
@@ -130,6 +138,56 @@ const CONTENT_APPLY_FLAGS: &[FlagSpec] = &[
     ),
 ];
 
+const DISPLAY_PROJECT_ARGS: &[ArgSpec] = &[ArgSpec::required(
+    "project-dir",
+    "Path to Mistel project directory",
+)];
+
+const DISPLAY_SCREEN_FLAGS: &[FlagSpec] = &[
+    FlagSpec::option(
+        "grade",
+        None,
+        "full|pillarbox-ui|3d-only",
+        "Set support.grade",
+    ),
+    FlagSpec::option("min-aspect", None, "float", "Set support.min_aspect"),
+    FlagSpec::option("max-aspect", None, "float", "Set support.max_aspect"),
+    FlagSpec::flag("half-aspect", "Enable support.half_aspect"),
+    FlagSpec::option(
+        "aspect",
+        None,
+        "ratio",
+        "Target preview aspect ratio (default 20:9)",
+    ),
+    FlagSpec::flag("apply", "Write validated changes atomically"),
+];
+
+const DISPLAY_ASPECT_PATCH_FLAGS: &[FlagSpec] = &[
+    FlagSpec::option(
+        "site",
+        None,
+        "hex",
+        "ARM64 4-byte aligned offset (for example 0x1040)",
+    ),
+    FlagSpec::option(
+        "formula",
+        None,
+        "ratio|inv_ratio|width_px|height_px",
+        "Aspect float formula",
+    ),
+    FlagSpec::repeatable(
+        "build",
+        None,
+        "id",
+        "Target Build ID or version key (repeatable)",
+    ),
+    FlagSpec::option("expect", None, "hex", "Expected original 4-byte hex word"),
+    FlagSpec::option("id", None, "name", "Operation id for round-trip upsert"),
+    FlagSpec::option("module", None, "name", "Target ExeFS module (default main)"),
+    FlagSpec::option("dump", None, "dir", "Optional local Switch dump directory"),
+    FlagSpec::flag("apply", "Write validated patch atomically"),
+];
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec {
@@ -143,7 +201,33 @@ pub fn specs() -> Vec<CommandSpec> {
             flags: DISPLAY_PLAN_FLAGS,
             examples: &[
                 "mistel display plan ./display/screen.toml --aspect 20:9",
-                "mistel display plan ./display/screen.toml --aspect 20:9 --insets 0.03,0.02,0.03,0.00 --panes ./panes.json --json",
+                "mistel display plan ./display/screen.toml --aspect 20:9 --half-aspect --json",
+            ],
+        },
+        CommandSpec {
+            path: &["display", "screen"],
+            aliases: &[],
+            group: Group::Content,
+            summary: "Inspect, preview, or update display/screen.toml round-trip-safely",
+            description: "Reads display/screen.toml (pnk-display/1), validates and previews edits via toml_edit, and writes atomically when --apply is set.",
+            locality: Locality::Offline,
+            args: DISPLAY_PROJECT_ARGS,
+            flags: DISPLAY_SCREEN_FLAGS,
+            examples: &[
+                "mistel display screen ./my-kit --half-aspect --apply",
+            ],
+        },
+        CommandSpec {
+            path: &["display", "aspect-patch"],
+            aliases: &[],
+            group: Group::Content,
+            summary: "Validate and upsert a Build-ID-bound aspect_float patch entry",
+            description: "Checks Build-ID binding, ARM64 4-byte alignment, original 4-byte word against an optional dump, and overlap conflicts before updating profile/patches.toml.",
+            locality: Locality::Offline,
+            args: DISPLAY_PROJECT_ARGS,
+            flags: DISPLAY_ASPECT_PATCH_FLAGS,
+            examples: &[
+                "mistel display aspect-patch ./my-kit --id aspect-main --site 0x1040 --formula ratio --build A1B2C3D4E5F6071899AABBCCDDEEFF00 --expect \"00 10 2E 1E\"",
             ],
         },
         CommandSpec {
@@ -197,6 +281,8 @@ pub fn dispatch(
 ) -> Option<ExitCode> {
     match path {
         ["display", "plan"] => Some(run_display_plan(args, ctx, out)),
+        ["display", "screen"] => Some(run_display_screen(args, out)),
+        ["display", "aspect-patch"] => Some(run_display_aspect_patch(args, out)),
         ["content", "list"] => Some(run_content_list(args, ctx, out)),
         ["content", "preview"] => Some(run_content_preview(args, ctx, out)),
         ["content", "apply"] => Some(run_content_apply(args, out)),
@@ -228,6 +314,7 @@ fn run_display_plan(args: &[&str], ctx: &AgentContext, out: &OutputContext) -> E
     let mut insets: Option<&str> = None;
     let mut panes: Option<&str> = None;
     let mut blyt: Option<&str> = None;
+    let mut half_aspect = false;
     let mut as_json = false;
     let mut i = 0;
 
@@ -235,6 +322,9 @@ fn run_display_plan(args: &[&str], ctx: &AgentContext, out: &OutputContext) -> E
         let arg = args[i];
         if arg == "--json" {
             as_json = true;
+            i += 1;
+        } else if arg == "--half-aspect" {
+            half_aspect = true;
             i += 1;
         } else if arg == "--aspect" {
             match require_next("display plan", arg, "<ratio>", args, &mut i, out) {
@@ -291,9 +381,16 @@ fn run_display_plan(args: &[&str], ctx: &AgentContext, out: &OutputContext) -> E
         return exit_code(EXIT_USAGE);
     };
 
+    let effective_aspect =
+        if half_aspect && !aspect.starts_with("half:") && !aspect.starts_with("HALF:") {
+            format!("half:{aspect}")
+        } else {
+            aspect.to_string()
+        };
+
     let mut params = serde_json::Map::new();
     params.insert("screen_toml_path".to_string(), json!(screen_toml));
-    params.insert("aspect".to_string(), json!(aspect));
+    params.insert("aspect".to_string(), json!(effective_aspect));
     if let Some(m) = mode {
         params.insert("mode".to_string(), json!(m));
     }
@@ -922,4 +1019,313 @@ fn append_merge_blocks(blocks: &mut Vec<Block>, merge: &ContentMergeReport) {
                 .collect(),
         });
     }
+}
+
+fn run_display_screen(args: &[&str], out: &OutputContext) -> ExitCode {
+    let cmd = "display screen";
+    let mut project_dir: Option<&str> = None;
+    let mut grade: Option<&str> = None;
+    let mut min_aspect: Option<&str> = None;
+    let mut max_aspect: Option<&str> = None;
+    let mut half_aspect = false;
+    let mut aspect: Option<&str> = None;
+    let mut apply = false;
+    let mut as_json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--json" {
+            as_json = true;
+            i += 1;
+        } else if arg == "--apply" {
+            apply = true;
+            i += 1;
+        } else if arg == "--half-aspect" {
+            half_aspect = true;
+            i += 1;
+        } else if matches!(
+            arg,
+            "--grade" | "--min-aspect" | "--max-aspect" | "--aspect"
+        ) {
+            let val = match require_next(cmd, arg, "<value>", args, &mut i, out) {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            match arg {
+                "--grade" => grade = Some(val),
+                "--min-aspect" => min_aspect = Some(val),
+                "--max-aspect" => max_aspect = Some(val),
+                "--aspect" => aspect = Some(val),
+                _ => {}
+            }
+        } else if arg.starts_with('-') || project_dir.is_some() {
+            print_error(cmd, &format!("unexpected argument {arg:?}"), None, out);
+            return exit_code(EXIT_USAGE);
+        } else {
+            project_dir = Some(arg);
+            i += 1;
+        }
+    }
+
+    let Some(project_dir) = project_dir else {
+        print_error(cmd, "missing <project-dir>", None, out);
+        return exit_code(EXIT_USAGE);
+    };
+    let pdir = Path::new(project_dir);
+    let mut doc = match load_screen_config_doc(pdir) {
+        Ok(d) => d,
+        Err(e) => {
+            print_error(cmd, &e.to_string(), None, out);
+            return exit_code(EXIT_FAIL);
+        }
+    };
+    if let Some(g) = grade {
+        doc.grade = g.to_string();
+    }
+    if let Some(v) = min_aspect {
+        match v.trim().parse::<f64>() {
+            Ok(f) => doc.min_aspect = f,
+            Err(_) => {
+                print_error(
+                    cmd,
+                    &format!("invalid float for --min-aspect: {v:?}"),
+                    None,
+                    out,
+                );
+                return exit_code(EXIT_USAGE);
+            }
+        }
+    }
+    if let Some(v) = max_aspect {
+        match v.trim().parse::<f64>() {
+            Ok(f) => doc.max_aspect = f,
+            Err(_) => {
+                print_error(
+                    cmd,
+                    &format!("invalid float for --max-aspect: {v:?}"),
+                    None,
+                    out,
+                );
+                return exit_code(EXIT_USAGE);
+            }
+        }
+    }
+    if half_aspect {
+        doc.half_aspect = true;
+    }
+
+    let res = if apply {
+        save_screen_config(pdir, &doc, aspect, OperationMode::Handheld)
+    } else {
+        preview_screen_config(pdir, &doc, aspect, OperationMode::Handheld)
+    };
+    match res {
+        Ok(rep) => {
+            if out.is_machine() || as_json {
+                if let Ok(val) = serde_json::to_value(&rep) {
+                    print_json_value(&val, out);
+                }
+            } else {
+                render_screen_workflow(&rep, out);
+            }
+            exit_code(if rep.ok { EXIT_OK } else { EXIT_FAIL })
+        }
+        Err(e) => {
+            print_error(cmd, &e.to_string(), None, out);
+            exit_code(EXIT_FAIL)
+        }
+    }
+}
+
+fn render_screen_workflow(rep: &ScreenWorkflowReport, out: &OutputContext) {
+    let badge = if rep.ok {
+        if rep.written {
+            "SAVED"
+        } else {
+            "VALID"
+        }
+    } else {
+        "INVALID"
+    };
+    let mut blocks = vec![
+        Block::header_with_badge(
+            "Display Screen Config",
+            None,
+            badge,
+            if rep.ok { Tone::Ok } else { Tone::Err },
+        ),
+        Block::Fields(vec![
+            (
+                "Written".to_string(),
+                Cell::plain(if rep.written { "yes" } else { "no (preview)" }),
+            ),
+            (
+                "Manifest Updated".to_string(),
+                Cell::plain(if rep.manifest_updated { "yes" } else { "no" }),
+            ),
+        ]),
+    ];
+    if !rep.errors.is_empty() {
+        blocks.push(Block::List {
+            title: Some("Errors".to_string()),
+            items: rep.errors.iter().map(|e| Cell::err(e.as_str())).collect(),
+        });
+    }
+    if !rep.warnings.is_empty() {
+        blocks.push(Block::List {
+            title: Some("Warnings".to_string()),
+            items: rep
+                .warnings
+                .iter()
+                .map(|w| Cell::warn(w.as_str()))
+                .collect(),
+        });
+    }
+    print_blocks(&blocks, out);
+}
+
+fn run_display_aspect_patch(args: &[&str], out: &OutputContext) -> ExitCode {
+    let cmd = "display aspect-patch";
+    let mut project_dir: Option<&str> = None;
+    let mut site: Option<&str> = None;
+    let mut formula = "ratio";
+    let mut builds: Vec<String> = Vec::new();
+    let mut expect: Option<String> = None;
+    let mut id: Option<String> = None;
+    let mut module = "main";
+    let mut dump: Option<&str> = None;
+    let mut apply = false;
+    let mut as_json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--json" {
+            as_json = true;
+            i += 1;
+        } else if arg == "--apply" {
+            apply = true;
+            i += 1;
+        } else if matches!(
+            arg,
+            "--site" | "--formula" | "--build" | "--expect" | "--id" | "--module" | "--dump"
+        ) {
+            let val = match require_next(cmd, arg, "<value>", args, &mut i, out) {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+            match arg {
+                "--site" => site = Some(val),
+                "--formula" => formula = val,
+                "--build" => builds.push(val.to_string()),
+                "--expect" => expect = Some(val.to_string()),
+                "--id" => id = Some(val.to_string()),
+                "--module" => module = val,
+                "--dump" => dump = Some(val),
+                _ => {}
+            }
+        } else if arg.starts_with('-') || project_dir.is_some() {
+            print_error(cmd, &format!("unexpected argument {arg:?}"), None, out);
+            return exit_code(EXIT_USAGE);
+        } else {
+            project_dir = Some(arg);
+            i += 1;
+        }
+    }
+
+    let Some(project_dir) = project_dir else {
+        print_error(cmd, "missing <project-dir>", None, out);
+        return exit_code(EXIT_USAGE);
+    };
+    let Some(site_raw) = site else {
+        print_error(cmd, "missing --site <hex>", None, out);
+        return exit_code(EXIT_USAGE);
+    };
+    let hex = site_raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| site_raw.trim().strip_prefix("0X"))
+        .unwrap_or(site_raw.trim());
+    let offset = match u64::from_str_radix(hex, 16) {
+        Ok(o) => o,
+        Err(_) => {
+            print_error(cmd, &format!("invalid hex offset {site_raw:?}"), None, out);
+            return exit_code(EXIT_USAGE);
+        }
+    };
+
+    let draft = AspectPatchDraft {
+        id,
+        module: module.to_string(),
+        offset,
+        formula: formula.to_string(),
+        builds,
+        when: None,
+        expect_hex: expect,
+    };
+    let pdir = Path::new(project_dir);
+    let dump_path = dump.map(Path::new);
+    let res = if apply {
+        save_aspect_patch(pdir, &draft, dump_path)
+    } else {
+        preview_aspect_patch(pdir, &draft, dump_path)
+    };
+    match res {
+        Ok(rep) => {
+            if out.is_machine() || as_json {
+                if let Ok(val) = serde_json::to_value(&rep) {
+                    print_json_value(&val, out);
+                }
+            } else {
+                render_aspect_patch(&rep, out);
+            }
+            exit_code(if rep.ok { EXIT_OK } else { EXIT_FAIL })
+        }
+        Err(e) => {
+            print_error(cmd, &e.to_string(), None, out);
+            exit_code(EXIT_FAIL)
+        }
+    }
+}
+
+fn render_aspect_patch(rep: &AspectPatchReport, out: &OutputContext) {
+    let badge = if rep.ok {
+        if rep.written {
+            "SAVED"
+        } else {
+            "VALID"
+        }
+    } else {
+        "INVALID"
+    };
+    let mut blocks = vec![
+        Block::header_with_badge(
+            "Aspect Patch",
+            None,
+            badge,
+            if rep.ok { Tone::Ok } else { Tone::Err },
+        ),
+        Block::Fields(vec![(
+            "Written".to_string(),
+            Cell::plain(if rep.written { "yes" } else { "no (preview)" }),
+        )]),
+    ];
+    if !rep.errors.is_empty() {
+        blocks.push(Block::List {
+            title: Some("Errors".to_string()),
+            items: rep.errors.iter().map(|e| Cell::err(e.as_str())).collect(),
+        });
+    }
+    if !rep.warnings.is_empty() {
+        blocks.push(Block::List {
+            title: Some("Warnings".to_string()),
+            items: rep
+                .warnings
+                .iter()
+                .map(|w| Cell::warn(w.as_str()))
+                .collect(),
+        });
+    }
+    print_blocks(&blocks, out);
 }
