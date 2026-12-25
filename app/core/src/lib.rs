@@ -32,6 +32,7 @@ pub mod recomp;
 pub mod release;
 pub mod targets;
 pub mod text;
+pub mod toml_roundtrip;
 pub mod trust;
 
 use std::sync::atomic::{AtomicBool, Ordering};

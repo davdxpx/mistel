@@ -7,19 +7,21 @@ use std::path::Path;
 use mncf::module::{module_from_bytes, CodeModule};
 use mncf::write::{key as toml_key, string as toml_string};
 use mncf::{Table, Value};
-use pnk::patches::{parse_patches, PatchSite, TypedPatchOp};
+use pnk::patches::{parse_patches, parse_patches_with_capabilities, PatchSite, TypedPatchOp};
 use pnk::{
     compile_profile_bin, parse_runtime_config, parse_runtime_toml, serialize_runtime_toml, verify_profile_bin,
-    RuntimeConfig, RuntimeProfile, ENGINE_FAMILIES, MEM_MODES,
+    Capabilities, RuntimeConfig, RuntimeProfile, ENGINE_FAMILIES, MEM_MODES,
 };
 use serde::{Deserialize, Serialize};
 use toml_edit as te;
 
+use crate::dump::inspect_dump;
 use crate::error::{io_error, read, write_atomic, Error, Result};
 use crate::project::{
-    load_project, parse_legacy_kit_project_bytes, parse_mistel_project_bytes, EngineHoldSpec, ProjectSourceFormat,
+    load_project, parse_legacy_kit_project_bytes, parse_mistel_project_bytes, EngineHoldSpec, ProjectBuild,
+    ProjectSourceFormat,
 };
-use crate::text::Text;
+use crate::toml_roundtrip::{parse_doc, render_doc, set_or_remove_in_table, upsert_array_table_by_id};
 
 /// Editable runtime policy + engine baseline configuration for a kit project.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +98,10 @@ pub struct PatchesCheckReport {
     pub dump_checked: bool,
     pub matched_count: usize,
     pub failed_count: usize,
+    #[serde(default)]
+    pub conflict_count: usize,
+    #[serde(default)]
+    pub skipped_other_build_count: usize,
     pub items: Vec<PatchCheckItem>,
     pub raw_toml: String,
 }
@@ -419,19 +425,6 @@ fn merge_runtime_toml(existing: &str, fresh: &str) -> Result<String> {
     Ok(out.to_string())
 }
 
-fn remove_key_in_table(t: &mut Text, head: &str, k: &str) {
-    let Some(h) = t.find_header(head) else {
-        return;
-    };
-    let end = t.first_header(h + 1);
-    for idx in ((h + 1)..end).rev() {
-        let line = &t.lines[idx];
-        if line.trim_start().strip_prefix(k).is_some_and(|rest| rest.trim_start().starts_with('=')) {
-            t.lines.remove(idx);
-        }
-    }
-}
-
 /// Validates and atomically saves `profile/runtime.toml` plus `engine_baseline`/`engine_holds`.
 pub fn save_runtime_profile(project_dir: &Path, doc: &RuntimeConfigDoc) -> Result<RuntimeSaveReport> {
     let project = load_project(project_dir)?;
@@ -461,33 +454,40 @@ pub fn save_runtime_profile(project_dir: &Path, doc: &RuntimeConfigDoc) -> Resul
     };
     let old_manifest = read(&manifest_path)?;
     let normalized = mncf::decode(&old_manifest)?;
-    let mut text = Text::new(&normalized);
+    let mut manifest_doc = parse_doc(&normalized)?;
     let target_table = match project.source_format {
-        ProjectSourceFormat::MistelProject1 => "[targets.peanuts]",
-        ProjectSourceFormat::LegacyPnk1 => "[abi]",
+        ProjectSourceFormat::MistelProject1 => "targets.peanuts",
+        ProjectSourceFormat::LegacyPnk1 => "abi",
     };
 
-    match doc.engine_baseline {
-        Some(baseline) => text.set_in_table(target_table, "engine_baseline", &baseline.to_string()),
-        None => remove_key_in_table(&mut text, target_table, "engine_baseline"),
-    }
+    let set_target = |d: &mut te::DocumentMut, key: &str, val: Option<te::Value>| -> Result<()> {
+        if let Some((parent, child)) = target_table.split_once('.') {
+            crate::toml_roundtrip::set_or_remove_in_nested_table(d, parent, child, key, val)
+        } else {
+            set_or_remove_in_table(d, target_table, key, val)
+        }
+    };
+
+    set_target(&mut manifest_doc, "engine_baseline", doc.engine_baseline.map(|b| te::Value::from(i64::from(b))))?;
 
     if doc.engine_holds.is_empty() {
-        remove_key_in_table(&mut text, target_table, "engine_holds");
+        set_target(&mut manifest_doc, "engine_holds", None)?;
     } else {
-        let items: Vec<String> = doc
-            .engine_holds
-            .iter()
-            .map(|h| format!("{{ gate = {}, reason = {} }}", toml_string(h.gate.trim()), toml_string(h.reason.trim())))
-            .collect();
-        text.set_in_table(target_table, "engine_holds", &format!("[{}]", items.join(", ")));
+        let mut arr = te::Array::new();
+        for h in &doc.engine_holds {
+            let mut it = te::InlineTable::new();
+            it.insert("gate", te::Value::from(h.gate.trim()));
+            it.insert("reason", te::Value::from(h.reason.trim()));
+            arr.push(te::Value::InlineTable(it));
+        }
+        set_target(&mut manifest_doc, "engine_holds", Some(te::Value::Array(arr)))?;
     }
 
     if !project.capabilities.runtime_tuning {
-        text.set_in_table("[capabilities]", "runtime_tuning", "true");
+        set_or_remove_in_table(&mut manifest_doc, "capabilities", "runtime_tuning", Some(te::Value::from(true)))?;
     }
 
-    let new_manifest_str = text.text();
+    let new_manifest_str = render_doc(&manifest_doc);
     let new_manifest_bytes = new_manifest_str.as_bytes();
     match project.source_format {
         ProjectSourceFormat::MistelProject1 => {
@@ -613,43 +613,100 @@ struct RuleTarget<'a> {
     expect: Option<&'a [u8]>,
 }
 
+fn builds_match_dump(
+    rule_builds: &[String],
+    dump_build_ids: &[String],
+    project_builds: &BTreeMap<String, ProjectBuild>,
+) -> bool {
+    if rule_builds.is_empty() || dump_build_ids.is_empty() {
+        return true;
+    }
+    for entry in rule_builds {
+        let needle = entry.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            continue;
+        }
+        if dump_build_ids.iter().any(|bid| {
+            let b = bid.to_ascii_lowercase();
+            b == needle || b.starts_with(&needle) || needle.starts_with(&b)
+        }) {
+            return true;
+        }
+        if let Some(pb) = project_builds.get(entry.trim()) {
+            let main_lc = pb.main.to_ascii_lowercase();
+            if dump_build_ids.iter().any(|bid| {
+                let b = bid.to_ascii_lowercase();
+                b == main_lc || b.starts_with(&main_lc) || main_lc.starts_with(&b)
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rule_builds_overlap(a: &[String], b: &[String]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    a.iter().any(|x| b.iter().any(|y| x.eq_ignore_ascii_case(y)))
+}
+
 fn verify_entry_against_dump(
     target: RuleTarget<'_>,
     dump_dir: Option<&Path>,
     cache: &mut HashMap<String, std::result::Result<CodeModule, String>>,
-) -> PatchCheckItem {
+) -> (PatchCheckItem, Option<(usize, usize)>) {
     let RuleTarget { id, kind, op_name, module, site, expect } = target;
     let site_desc = site.map(format_site).unwrap_or_else(|| "none".to_string());
     let expected_hex = expect.map(format_hex_spaced);
 
     let Some(site) = site else {
-        return PatchCheckItem {
-            id,
-            kind: kind.to_string(),
-            op_name,
-            module,
-            site_desc,
-            resolved_offset: None,
-            status: "no_site".to_string(),
-            expected_hex,
-            actual_hex: None,
-            detail: "Rule has no fixed offset or byte pattern.".to_string(),
-        };
+        return (
+            PatchCheckItem {
+                id,
+                kind: kind.to_string(),
+                op_name,
+                module,
+                site_desc,
+                resolved_offset: None,
+                status: "no_site".to_string(),
+                expected_hex,
+                actual_hex: None,
+                detail: "Rule has no fixed offset or byte pattern.".to_string(),
+            },
+            None,
+        );
     };
 
     let Some(dump) = dump_dir else {
-        return PatchCheckItem {
-            id,
-            kind: kind.to_string(),
-            op_name,
-            module,
-            site_desc,
-            resolved_offset: None,
-            status: "no_dump".to_string(),
-            expected_hex,
-            actual_hex: None,
-            detail: "Link a game dump to verify expect bytes.".to_string(),
+        let range = match site {
+            PatchSite::Offset(off) => {
+                usize::try_from(*off).ok().map(|o| (o, expect.map(|e| e.len().max(4)).unwrap_or(4)))
+            }
+            _ => None,
         };
+        let status = if expect.is_none() { "missing_expect" } else { "no_dump" };
+        let detail = if expect.is_none() {
+            "Rule is missing original `expect` bytes."
+        } else {
+            "Link a game dump to verify expect bytes."
+        };
+        return (
+            PatchCheckItem {
+                id,
+                kind: kind.to_string(),
+                op_name,
+                module,
+                site_desc,
+                resolved_offset: range.map(|(o, _)| o as u64),
+                status: status.to_string(),
+                expected_hex,
+                actual_hex: None,
+                detail: detail.to_string(),
+            },
+            range,
+        );
     };
 
     if !cache.contains_key(&module) {
@@ -659,18 +716,21 @@ fn verify_entry_against_dump(
     let mod_img = match cache.get(&module).expect("inserted") {
         Ok(m) => m,
         Err(msg) => {
-            return PatchCheckItem {
-                id,
-                kind: kind.to_string(),
-                op_name,
-                module,
-                site_desc,
-                resolved_offset: None,
-                status: "module_missing".to_string(),
-                expected_hex,
-                actual_hex: None,
-                detail: msg.clone(),
-            };
+            return (
+                PatchCheckItem {
+                    id,
+                    kind: kind.to_string(),
+                    op_name,
+                    module,
+                    site_desc,
+                    resolved_offset: None,
+                    status: "module_missing".to_string(),
+                    expected_hex,
+                    actual_hex: None,
+                    detail: msg.clone(),
+                },
+                None,
+            );
         }
     };
 
@@ -678,152 +738,377 @@ fn verify_entry_against_dump(
         PatchSite::Offset(off) => match usize::try_from(*off) {
             Ok(v) => v,
             Err(_) => {
-                return PatchCheckItem {
-                    id,
-                    kind: kind.to_string(),
-                    op_name,
-                    module,
-                    site_desc,
-                    resolved_offset: None,
-                    status: "out_of_bounds".to_string(),
-                    expected_hex,
-                    actual_hex: None,
-                    detail: "Site offset exceeds addressable module size.".to_string(),
-                };
+                return (
+                    PatchCheckItem {
+                        id,
+                        kind: kind.to_string(),
+                        op_name,
+                        module,
+                        site_desc,
+                        resolved_offset: None,
+                        status: "out_of_bounds".to_string(),
+                        expected_hex,
+                        actual_hex: None,
+                        detail: "Site offset exceeds addressable module size.".to_string(),
+                    },
+                    None,
+                );
             }
         },
         PatchSite::Pattern { find, offset, section } => {
             let hits = find_pattern_matches(mod_img, find, section.as_deref());
             if hits.is_empty() {
-                return PatchCheckItem {
-                    id,
-                    kind: kind.to_string(),
-                    op_name,
-                    module,
-                    site_desc,
-                    resolved_offset: None,
-                    status: "pattern_not_found".to_string(),
-                    expected_hex,
-                    actual_hex: None,
-                    detail: "Pattern did not match anywhere in module.".to_string(),
-                };
+                return (
+                    PatchCheckItem {
+                        id,
+                        kind: kind.to_string(),
+                        op_name,
+                        module,
+                        site_desc,
+                        resolved_offset: None,
+                        status: "pattern_not_found".to_string(),
+                        expected_hex,
+                        actual_hex: None,
+                        detail: "Pattern did not match anywhere in module.".to_string(),
+                    },
+                    None,
+                );
             }
             if hits.len() > 1 {
-                return PatchCheckItem {
-                    id,
-                    kind: kind.to_string(),
-                    op_name,
-                    module,
-                    site_desc,
-                    resolved_offset: None,
-                    status: "pattern_ambiguous".to_string(),
-                    expected_hex,
-                    actual_hex: None,
-                    detail: format!("Pattern matched {} locations; refine wildcards.", hits.len()),
-                };
+                return (
+                    PatchCheckItem {
+                        id,
+                        kind: kind.to_string(),
+                        op_name,
+                        module,
+                        site_desc,
+                        resolved_offset: None,
+                        status: "pattern_ambiguous".to_string(),
+                        expected_hex,
+                        actual_hex: None,
+                        detail: format!("Pattern matched {} locations; refine wildcards.", hits.len()),
+                    },
+                    None,
+                );
             }
             let base = hits[0] as i128 + i128::from(*offset);
             if base < 0 || base > usize::MAX as i128 {
-                return PatchCheckItem {
-                    id,
-                    kind: kind.to_string(),
-                    op_name,
-                    module,
-                    site_desc,
-                    resolved_offset: None,
-                    status: "out_of_bounds".to_string(),
-                    expected_hex,
-                    actual_hex: None,
-                    detail: "Adjusted pattern offset fell outside module bounds.".to_string(),
-                };
+                return (
+                    PatchCheckItem {
+                        id,
+                        kind: kind.to_string(),
+                        op_name,
+                        module,
+                        site_desc,
+                        resolved_offset: None,
+                        status: "out_of_bounds".to_string(),
+                        expected_hex,
+                        actual_hex: None,
+                        detail: "Adjusted pattern offset fell outside module bounds.".to_string(),
+                    },
+                    None,
+                );
             }
             base as usize
         }
         _ => {
-            return PatchCheckItem {
+            return (
+                PatchCheckItem {
+                    id,
+                    kind: kind.to_string(),
+                    op_name,
+                    module,
+                    site_desc,
+                    resolved_offset: None,
+                    status: "unsupported_site".to_string(),
+                    expected_hex,
+                    actual_hex: None,
+                    detail: "Site kind is not supported by this version of Mistel.".to_string(),
+                },
+                None,
+            );
+        }
+    };
+
+    if resolved % 4 != 0 {
+        return (
+            PatchCheckItem {
                 id,
                 kind: kind.to_string(),
                 op_name,
                 module,
                 site_desc,
-                resolved_offset: None,
-                status: "unsupported_site".to_string(),
+                resolved_offset: Some(resolved as u64),
+                status: "unaligned".to_string(),
                 expected_hex,
                 actual_hex: None,
-                detail: "Site kind is not supported by this version of Mistel.".to_string(),
-            };
-        }
-    };
+                detail: format!("ARM64 patch offset 0x{resolved:X} is not 4-byte aligned."),
+            },
+            Some((resolved, expect.map(|e| e.len().max(4)).unwrap_or(4))),
+        );
+    }
 
     let Some(exp) = expect else {
-        return PatchCheckItem {
-            id,
-            kind: kind.to_string(),
-            op_name,
-            module,
-            site_desc,
-            resolved_offset: Some(resolved as u64),
-            status: "ok".to_string(),
-            expected_hex: None,
-            actual_hex: None,
-            detail: format!("Site resolved at 0x{resolved:X}."),
-        };
+        return (
+            PatchCheckItem {
+                id,
+                kind: kind.to_string(),
+                op_name,
+                module,
+                site_desc,
+                resolved_offset: Some(resolved as u64),
+                status: "missing_expect".to_string(),
+                expected_hex: None,
+                actual_hex: None,
+                detail: format!("Site resolved at 0x{resolved:X} but original `expect` bytes are missing."),
+            },
+            Some((resolved, 4)),
+        );
     };
+
+    if exp.is_empty() || exp.len() % 4 != 0 {
+        return (
+            PatchCheckItem {
+                id,
+                kind: kind.to_string(),
+                op_name,
+                module,
+                site_desc,
+                resolved_offset: Some(resolved as u64),
+                status: "unaligned".to_string(),
+                expected_hex,
+                actual_hex: None,
+                detail: format!("`expect` length ({} bytes) must be a positive multiple of 4 bytes.", exp.len()),
+            },
+            Some((resolved, exp.len().max(4))),
+        );
+    }
 
     let end = resolved.saturating_add(exp.len());
     if end > mod_img.image.len() {
-        return PatchCheckItem {
-            id,
-            kind: kind.to_string(),
-            op_name,
-            module,
-            site_desc,
-            resolved_offset: Some(resolved as u64),
-            status: "out_of_bounds".to_string(),
-            expected_hex,
-            actual_hex: None,
-            detail: format!(
-                "Expected {} bytes at 0x{resolved:X}, module length is 0x{:X}.",
-                exp.len(),
-                mod_img.image.len()
-            ),
-        };
+        return (
+            PatchCheckItem {
+                id,
+                kind: kind.to_string(),
+                op_name,
+                module,
+                site_desc,
+                resolved_offset: Some(resolved as u64),
+                status: "out_of_bounds".to_string(),
+                expected_hex,
+                actual_hex: None,
+                detail: format!(
+                    "Expected {} bytes at 0x{resolved:X}, module length is 0x{:X}.",
+                    exp.len(),
+                    mod_img.image.len()
+                ),
+            },
+            Some((resolved, exp.len())),
+        );
     }
 
     let actual = &mod_img.image[resolved..end];
     let actual_hex = Some(format_hex_spaced(actual));
     if actual == exp {
-        PatchCheckItem {
-            id,
-            kind: kind.to_string(),
-            op_name,
-            module,
-            site_desc,
-            resolved_offset: Some(resolved as u64),
-            status: "ok".to_string(),
-            expected_hex,
-            actual_hex,
-            detail: format!("Matched expect bytes at 0x{resolved:X}."),
-        }
+        (
+            PatchCheckItem {
+                id,
+                kind: kind.to_string(),
+                op_name,
+                module,
+                site_desc,
+                resolved_offset: Some(resolved as u64),
+                status: "ok".to_string(),
+                expected_hex,
+                actual_hex,
+                detail: format!("Matched expect bytes at 0x{resolved:X}."),
+            },
+            Some((resolved, exp.len())),
+        )
     } else {
-        PatchCheckItem {
-            id,
-            kind: kind.to_string(),
-            op_name,
-            module,
-            site_desc,
-            resolved_offset: Some(resolved as u64),
-            status: "expect_mismatch".to_string(),
-            expected_hex,
-            actual_hex,
-            detail: format!("Bytes at 0x{resolved:X} do not match expect."),
+        (
+            PatchCheckItem {
+                id,
+                kind: kind.to_string(),
+                op_name,
+                module,
+                site_desc,
+                resolved_offset: Some(resolved as u64),
+                status: "expect_mismatch".to_string(),
+                expected_hex,
+                actual_hex,
+                detail: format!("Bytes at 0x{resolved:X} do not match expect."),
+            },
+            Some((resolved, exp.len())),
+        )
+    }
+}
+
+/// Validates `patch-ops/1` bytes with Build-ID filtering, ARM64 alignment, original-bytes verification,
+/// duplicate-ID detection, and overlapping byte-range conflict detection.
+pub fn check_patches_bytes_against_dump(
+    bytes: &[u8],
+    project_builds: &BTreeMap<String, ProjectBuild>,
+    dump_dir: Option<&Path>,
+) -> PatchesCheckReport {
+    let raw_toml = String::from_utf8_lossy(bytes).into_owned();
+    let parsed = match parse_patches(bytes) {
+        Ok(pm) => pm,
+        Err(e) => {
+            return PatchesCheckReport {
+                present: true,
+                valid: false,
+                parse_error: Some(e.to_string()),
+                typed_op_count: 0,
+                raw_cut_count: 0,
+                dump_checked: dump_dir.is_some(),
+                matched_count: 0,
+                failed_count: 1,
+                conflict_count: 0,
+                skipped_other_build_count: 0,
+                items: Vec::new(),
+                raw_toml,
+            };
         }
+    };
+
+    let mut dump_bids = Vec::new();
+    if let Some(d) = dump_dir {
+        if let Ok(info) = inspect_dump(d) {
+            if let Some(b) = info.main_build_id_32 {
+                dump_bids.push(b);
+            }
+            if let Some(b) = info.main_build_id_16 {
+                dump_bids.push(b);
+            }
+            if let Some(b) = info.main_build_id_short {
+                dump_bids.push(b);
+            }
+        }
+    }
+
+    let mut cache = HashMap::new();
+    let mut items = Vec::with_capacity(parsed.ops.len() + parsed.raw_cuts.len());
+    let mut ranges: Vec<(usize, String, Vec<String>, usize, usize)> = Vec::new();
+    let mut seen_ids: HashMap<String, usize> = HashMap::new();
+    let mut conflict_count = 0usize;
+    let mut skipped_other_build_count = 0usize;
+
+    let mut process_entry = |id: Option<String>,
+                             kind: &'static str,
+                             op_name: String,
+                             module: String,
+                             builds: &[String],
+                             site: Option<&PatchSite>,
+                             expect: Option<&[u8]>| {
+        if !builds_match_dump(builds, &dump_bids, project_builds) {
+            skipped_other_build_count += 1;
+            items.push(PatchCheckItem {
+                id,
+                kind: kind.to_string(),
+                op_name,
+                module,
+                site_desc: site.map(format_site).unwrap_or_else(|| "none".to_string()),
+                resolved_offset: None,
+                status: "skipped_other_build".to_string(),
+                expected_hex: expect.map(format_hex_spaced),
+                actual_hex: None,
+                detail: format!("Targets build(s) [{}], which do not match linked dump.", builds.join(", ")),
+            });
+            return;
+        }
+        let (mut item, range) = verify_entry_against_dump(
+            RuleTarget { id, kind, op_name, module: module.clone(), site, expect },
+            dump_dir,
+            &mut cache,
+        );
+        let idx = items.len();
+        if let Some(ref rid) = item.id {
+            if let Some(prev) = seen_ids.insert(rid.clone(), idx) {
+                item.status = "conflict".to_string();
+                item.detail = format!("Duplicate patch id {rid:?} (already used by entry #{prev}).");
+                conflict_count += 1;
+            }
+        }
+        if let Some((start, len)) = range {
+            let end = start.saturating_add(len);
+            for (prev_idx, prev_mod, prev_builds, p_start, p_end) in &ranges {
+                if prev_mod == &module && rule_builds_overlap(prev_builds, builds) && start < *p_end && *p_start < end {
+                    let prev_label = items[*prev_idx].id.clone().unwrap_or_else(|| format!("entry #{prev_idx}"));
+                    item.status = "conflict".to_string();
+                    item.detail = format!(
+                        "Overlaps {prev_label} in {module} (0x{start:X}..0x{end:X} vs 0x{p_start:X}..0x{p_end:X})."
+                    );
+                    conflict_count += 1;
+                    break;
+                }
+            }
+            ranges.push((idx, module, builds.to_vec(), start, end));
+        }
+        items.push(item);
+    };
+
+    for op in &parsed.ops {
+        process_entry(
+            op.id.clone(),
+            "op",
+            op_label(&op.op).to_string(),
+            op.module.clone(),
+            &op.builds,
+            op.site.as_ref(),
+            op.expect.as_deref(),
+        );
+    }
+    for cut in &parsed.raw_cuts {
+        process_entry(
+            cut.id.clone(),
+            "raw_cut",
+            cut.reason.clone(),
+            cut.module.clone(),
+            &cut.builds,
+            Some(&cut.site),
+            Some(&cut.expect),
+        );
+    }
+
+    let matched_count = items.iter().filter(|i| i.status == "ok").count();
+    let failed_count = items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.status.as_str(),
+                "expect_mismatch"
+                    | "pattern_not_found"
+                    | "pattern_ambiguous"
+                    | "out_of_bounds"
+                    | "module_missing"
+                    | "unaligned"
+                    | "missing_expect"
+                    | "conflict"
+                    | "unsupported_site"
+            )
+        })
+        .count();
+
+    PatchesCheckReport {
+        present: true,
+        valid: failed_count == 0,
+        parse_error: None,
+        typed_op_count: parsed.ops.len(),
+        raw_cut_count: parsed.raw_cuts.len(),
+        dump_checked: dump_dir.is_some(),
+        matched_count,
+        failed_count,
+        conflict_count,
+        skipped_other_build_count,
+        items,
+        raw_toml,
     }
 }
 
 /// Loads `profile/patches.toml` (`patch-ops/1`) and optionally verifies all sites against a local dump.
 pub fn load_and_check_patches(project_dir: &Path, dump_dir: Option<&Path>) -> Result<PatchesCheckReport> {
-    let _project = load_project(project_dir)?;
+    let project = load_project(project_dir)?;
     let path = project_dir.join("profile").join("patches.toml");
     if !path.is_file() {
         return Ok(PatchesCheckReport {
@@ -835,97 +1120,70 @@ pub fn load_and_check_patches(project_dir: &Path, dump_dir: Option<&Path>) -> Re
             dump_checked: dump_dir.is_some(),
             matched_count: 0,
             failed_count: 0,
+            conflict_count: 0,
+            skipped_other_build_count: 0,
             items: Vec::new(),
             raw_toml: "format = \"patch-ops/1\"\n".to_string(),
         });
     }
 
     let bytes = read(&path)?;
-    let raw_toml = String::from_utf8_lossy(&bytes).into_owned();
-    let parsed = match parse_patches(&bytes) {
-        Ok(pm) => pm,
-        Err(e) => {
-            return Ok(PatchesCheckReport {
-                present: true,
-                valid: false,
-                parse_error: Some(e.to_string()),
-                typed_op_count: 0,
-                raw_cut_count: 0,
-                dump_checked: dump_dir.is_some(),
-                matched_count: 0,
-                failed_count: 1,
-                items: Vec::new(),
-                raw_toml,
-            });
-        }
-    };
-
-    let mut cache = HashMap::new();
-    let mut items = Vec::with_capacity(parsed.ops.len() + parsed.raw_cuts.len());
-    for op in &parsed.ops {
-        items.push(verify_entry_against_dump(
-            RuleTarget {
-                id: op.id.clone(),
-                kind: "op",
-                op_name: op_label(&op.op).to_string(),
-                module: op.module.clone(),
-                site: op.site.as_ref(),
-                expect: op.expect.as_deref(),
-            },
-            dump_dir,
-            &mut cache,
-        ));
-    }
-    for cut in &parsed.raw_cuts {
-        items.push(verify_entry_against_dump(
-            RuleTarget {
-                id: cut.id.clone(),
-                kind: "raw_cut",
-                op_name: cut.reason.clone(),
-                module: cut.module.clone(),
-                site: Some(&cut.site),
-                expect: Some(&cut.expect),
-            },
-            dump_dir,
-            &mut cache,
-        ));
-    }
-
-    let matched_count = items.iter().filter(|i| i.status == "ok").count();
-    let failed_count = items
-        .iter()
-        .filter(|i| {
-            matches!(
-                i.status.as_str(),
-                "expect_mismatch" | "pattern_not_found" | "pattern_ambiguous" | "out_of_bounds" | "module_missing"
-            )
-        })
-        .count();
-
-    Ok(PatchesCheckReport {
-        present: true,
-        valid: failed_count == 0,
-        parse_error: None,
-        typed_op_count: parsed.ops.len(),
-        raw_cut_count: parsed.raw_cuts.len(),
-        dump_checked: dump_dir.is_some(),
-        matched_count,
-        failed_count,
-        items,
-        raw_toml,
-    })
+    Ok(check_patches_bytes_against_dump(&bytes, &project.builds, dump_dir))
 }
 
-/// Validates and atomically writes `profile/patches.toml` (`patch-ops/1`), then checks against `dump_dir`.
+/// Validates and atomically writes `profile/patches.toml` (`patch-ops/1`), syncing capability flags
+/// in `mistel.toml` or `kit.toml` via `toml_edit`, then checks against `dump_dir`.
 pub fn save_patches_toml(project_dir: &Path, toml_text: &str, dump_dir: Option<&Path>) -> Result<PatchesCheckReport> {
-    let _project = load_project(project_dir)?;
+    let project = load_project(project_dir)?;
     let mut normalized = toml_text.replace("\r\n", "\n");
     if !normalized.ends_with('\n') {
         normalized.push('\n');
     }
-    parse_patches(normalized.as_bytes()).map_err(|e| Error::Value(e.to_string()))?;
-    let path = project_dir.join("profile").join("patches.toml");
+    let parsed = parse_patches(normalized.as_bytes()).map_err(|e| Error::Value(e.to_string()))?;
+
+    let mut target_caps = Capabilities::default();
+    target_caps.typed_patches = project.capabilities.typed_patches || !parsed.ops.is_empty();
+    target_caps.raw_code_cuts = project.capabilities.raw_code_cuts || !parsed.raw_cuts.is_empty();
+    target_caps.runtime_tuning = project.capabilities.runtime_tuning;
+    target_caps.content_recipes = project.capabilities.content_recipes;
+    target_caps.native_screen_fill = project.capabilities.native_screen_fill;
+    target_caps.custom_readers = project.capabilities.custom_readers;
+    target_caps.anchors = project.capabilities.anchors;
+
+    parse_patches_with_capabilities(normalized.as_bytes(), &target_caps).map_err(|e| Error::Value(e.to_string()))?;
+
+    let manifest_path = match project.source_format {
+        ProjectSourceFormat::MistelProject1 => project_dir.join("mistel.toml"),
+        ProjectSourceFormat::LegacyPnk1 => project_dir.join("kit.toml"),
+    };
+    let old_manifest = read(&manifest_path)?;
+    let mut m_doc = parse_doc(&mncf::decode(&old_manifest)?)?;
+    let mut m_changed = false;
+    if !parsed.ops.is_empty() && !project.capabilities.typed_patches {
+        set_or_remove_in_table(&mut m_doc, "capabilities", "typed_patches", Some(te::Value::from(true)))?;
+        m_changed = true;
+    }
+    if !parsed.raw_cuts.is_empty() && !project.capabilities.raw_code_cuts {
+        set_or_remove_in_table(&mut m_doc, "capabilities", "raw_code_cuts", Some(te::Value::from(true)))?;
+        m_changed = true;
+    }
+
+    let profile_dir = project_dir.join("profile");
+    std::fs::create_dir_all(&profile_dir).map_err(|e| io_error(&profile_dir, &e))?;
+    let path = profile_dir.join("patches.toml");
     write_atomic(&path, normalized.as_bytes())?;
+    if m_changed {
+        let updated = render_doc(&m_doc);
+        match project.source_format {
+            ProjectSourceFormat::MistelProject1 => {
+                parse_mistel_project_bytes(updated.as_bytes())?;
+            }
+            ProjectSourceFormat::LegacyPnk1 => {
+                parse_legacy_kit_project_bytes(updated.as_bytes())?;
+            }
+        }
+        write_atomic(&manifest_path, updated.as_bytes())?;
+    }
     load_and_check_patches(project_dir, dump_dir)
 }
 
@@ -1056,16 +1314,42 @@ pub fn set_runtime_doc_key(doc: &mut RuntimeConfigDoc, key_path: &str, value: &s
     Ok(())
 }
 
-/// Appends one typed `[[op]]` block to `profile/patches.toml`, validates it, and checks optional `dump_dir`.
-#[allow(clippy::too_many_arguments)]
-pub fn append_patch_op(
+/// Structured draft for upserting a typed `[[op]]` entry into `profile/patches.toml`
+/// without disturbing unrelated entries or comments.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchOpDraft {
+    pub id: Option<String>,
+    pub op: String,
+    pub module: String,
+    pub offset: u64,
+    #[serde(default)]
+    pub builds: Vec<String>,
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub expect_hex: Option<String>,
+    #[serde(default)]
+    pub params: BTreeMap<String, String>,
+}
+
+fn parse_clean_hex_bytes(raw: &str, field: &str) -> Result<Vec<u8>> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_ascii_whitespace() && *c != '_').collect();
+    if cleaned.is_empty() || cleaned.len() % 2 != 0 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Value(format!("invalid hex byte string {raw:?} for {field}")));
+    }
+    (0..cleaned.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&cleaned[i..i + 2], 16).map_err(|_| Error::Value("invalid hex".into())))
+        .collect()
+}
+
+/// Inserts or updates a typed `[[op]]` entry using `toml_edit`, enforcing ARM64 alignment,
+/// real original `expect` bytes (auto-read from `dump_dir` when omitted, never fabricated as zeros),
+/// and zero dead `bytes` field on `[[op]]`.
+pub fn upsert_typed_patch_op(
     project_dir: &Path,
-    op_name: &str,
-    offset_raw: &str,
-    bytes_raw: &str,
-    module_name: &str,
-    expect_raw: Option<&str>,
-    op_id: Option<&str>,
+    draft: &PatchOpDraft,
     dump_dir: Option<&Path>,
 ) -> Result<PatchesCheckReport> {
     const VALID_OPS: [&str; 11] = [
@@ -1081,90 +1365,189 @@ pub fn append_patch_op(
         "obs_anchor",
         "engine_rule",
     ];
+    let op_name = draft.op.trim();
     if !VALID_OPS.contains(&op_name) {
         return Err(Error::Value(format!(
             "unknown patch-ops/1 operation {op_name:?} (expected one of: {})",
             VALID_OPS.join(", ")
         )));
     }
-    let trimmed_off = offset_raw.trim();
-    let off_hex = trimmed_off.strip_prefix("0x").or_else(|| trimmed_off.strip_prefix("0X")).unwrap_or(trimmed_off);
-    let offset =
-        u64::from_str_radix(off_hex, 16).map_err(|_| Error::Value(format!("invalid hex offset {offset_raw:?}")))?;
-    let parse_hex_bytes = |raw: &str, field: &str| -> Result<Vec<u8>> {
-        let cleaned: String = raw.chars().filter(|c| !c.is_ascii_whitespace() && *c != '_').collect();
-        if cleaned.is_empty() || cleaned.len() % 2 != 0 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(Error::Value(format!("invalid hex byte string {raw:?} for {field}")));
+    if draft.offset % 4 != 0 {
+        return Err(Error::Value(format!("ARM64 patch offset 0x{:X} must be 4-byte aligned", draft.offset)));
+    }
+    let module = if draft.module.trim().is_empty() { "main" } else { draft.module.trim() };
+
+    let expect_bytes = match draft.expect_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let b = parse_clean_hex_bytes(raw, "expect")?;
+            if b.len() % 4 != 0 {
+                return Err(Error::Value(format!("`expect` length ({} bytes) must be a multiple of 4 bytes", b.len())));
+            }
+            b
         }
-        (0..cleaned.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&cleaned[i..i + 2], 16).map_err(|_| Error::Value("invalid hex".into())))
-            .collect()
+        None => {
+            let Some(dump) = dump_dir else {
+                return Err(Error::Value(
+                    "original `expect` bytes are required when no dump is linked (refusing to fabricate zero bytes)"
+                        .into(),
+                ));
+            };
+            let mod_img = load_dump_module(dump, module).map_err(Error::Value)?;
+            let width =
+                draft.params.get("count").and_then(|c| c.parse::<usize>().ok()).map(|c| c.clamp(1, 8) * 4).unwrap_or(4);
+            let off = usize::try_from(draft.offset)
+                .map_err(|_| Error::Value("offset exceeds addressable module size".into()))?;
+            let end = off.saturating_add(width);
+            if end > mod_img.image.len() {
+                return Err(Error::Value(format!(
+                    "offset 0x{off:X} (+{width} bytes) exceeds module {module} length 0x{:X}",
+                    mod_img.image.len()
+                )));
+            }
+            mod_img.image[off..end].to_vec()
+        }
     };
-    let patch_bytes = parse_hex_bytes(bytes_raw, "bytes")?;
-    let expect_bytes = match expect_raw {
-        Some(raw) => parse_hex_bytes(raw, "expect")?,
-        None => vec![0u8; if patch_bytes.len() % 4 == 0 { patch_bytes.len() } else { 4 }],
-    };
-    let fmt_hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
 
     let _project = load_project(project_dir)?;
     let profile_dir = project_dir.join("profile");
     std::fs::create_dir_all(&profile_dir).map_err(|e| io_error(&profile_dir, &e))?;
     let patches_path = profile_dir.join("patches.toml");
-    let mut doc = if patches_path.is_file() {
+    let existing = if patches_path.is_file() {
         mncf::decode(&read(&patches_path)?)?
     } else {
         "format = \"patch-ops/1\"\n".to_string()
     };
-    while doc.ends_with("\n\n") {
-        doc.pop();
+    let mut doc = parse_doc(&existing)?;
+    if !doc.contains_key("format") {
+        doc.insert("format", te::Item::Value(te::Value::from("patch-ops/1")));
     }
-    if !doc.ends_with('\n') {
-        doc.push('\n');
-    }
-    doc.push('\n');
 
-    let mut block = String::from("[[op]]\n");
-    if let Some(id) = op_id.map(str::trim).filter(|s| !s.is_empty()) {
-        block.push_str(&format!("id = {}\n", toml_string(id)));
+    let mut entry = te::Table::new();
+    let clean_id = draft.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(id) = clean_id {
+        entry.insert("id", te::Item::Value(te::Value::from(id)));
     }
-    block.push_str(&format!("op = {}\n", toml_string(op_name)));
-    block.push_str(&format!("module = {}\n", toml_string(module_name.trim())));
-    block.push_str(&format!("site = 0x{offset:X}\n"));
-    block.push_str(&format!("expect = {}\n", toml_string(&fmt_hex(&expect_bytes))));
-    block.push_str(&format!("bytes = {}\n", toml_string(&fmt_hex(&patch_bytes))));
+    entry.insert("op", te::Item::Value(te::Value::from(op_name)));
+    entry.insert("module", te::Item::Value(te::Value::from(module)));
+    if !draft.builds.is_empty() {
+        let mut arr = te::Array::new();
+        for b in &draft.builds {
+            let trimmed = b.trim();
+            if !trimmed.is_empty() {
+                arr.push(trimmed);
+            }
+        }
+        if !arr.is_empty() {
+            entry.insert("builds", te::Item::Value(te::Value::Array(arr)));
+        }
+    }
+    if let Some(when) = draft.when.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        entry.insert("when", te::Item::Value(te::Value::from(when)));
+    }
+    let site_val: te::Value = format!("k = 0x{:X}", draft.offset)
+        .parse::<te::DocumentMut>()
+        .ok()
+        .and_then(|d| d.get("k").and_then(te::Item::as_value).cloned())
+        .unwrap_or_else(|| te::Value::from(draft.offset as i64));
+    entry.insert("site", te::Item::Value(site_val));
+    entry.insert("expect", te::Item::Value(te::Value::from(format_hex_spaced(&expect_bytes))));
+
+    let p_str = |k: &str, def: &str| {
+        draft.params.get(k).map(String::as_str).filter(|s| !s.is_empty()).unwrap_or(def).to_string()
+    };
+    let p_i64 = |k: &str, def: i64| draft.params.get(k).and_then(|s| s.parse::<i64>().ok()).unwrap_or(def);
+    let p_f64 = |k: &str, def: f64| draft.params.get(k).and_then(|s| s.parse::<f64>().ok()).unwrap_or(def);
     match op_name {
-        "nop" => block.push_str(&format!("count = {}\n", (expect_bytes.len() / 4).clamp(1, 8))),
-        "ret_const" => block.push_str("value = 1\n"),
+        "nop" => {
+            entry.insert(
+                "count",
+                te::Item::Value(te::Value::from(p_i64("count", (expect_bytes.len() / 4).clamp(1, 8) as i64))),
+            );
+        }
+        "ret_const" => {
+            entry.insert("value", te::Item::Value(te::Value::from(p_i64("value", 1))));
+        }
         "mov_imm" => {
-            block.push_str("reg = \"w0\"\n");
-            block.push_str("value = 1\n");
+            entry.insert("reg", te::Item::Value(te::Value::from(p_str("reg", "w0"))));
+            entry.insert("value", te::Item::Value(te::Value::from(p_i64("value", 1))));
         }
         "fmov_const" => {
-            block.push_str("reg = \"s0\"\n");
-            block.push_str("value = 1.0\n");
+            entry.insert("reg", te::Item::Value(te::Value::from(p_str("reg", "s0"))));
+            entry.insert("value", te::Item::Value(te::Value::from(p_f64("value", 1.0))));
         }
-        "branch_skip" => block.push_str("delta_insns = 1\n"),
-        "fps_interval" => block.push_str("mode = \"from_target_fps\"\n"),
+        "branch_skip" => {
+            entry.insert("delta_insns", te::Item::Value(te::Value::from(p_i64("delta_insns", 1))));
+        }
+        "fps_interval" => {
+            entry.insert("mode", te::Item::Value(te::Value::from(p_str("mode", "from_target_fps"))));
+        }
         "fps_step" => {
-            block.push_str("step_kind = \"dt_clamp\"\n");
-            block.push_str("target_fps = 60\n");
+            entry.insert("step_kind", te::Item::Value(te::Value::from(p_str("step_kind", "dt_clamp"))));
+            entry.insert("target_fps", te::Item::Value(te::Value::from(p_i64("target_fps", 60))));
         }
-        "aspect_float" => block.push_str("formula = \"ratio\"\n"),
+        "aspect_float" => {
+            entry.insert("formula", te::Item::Value(te::Value::from(p_str("formula", "ratio"))));
+        }
         "drs_bound" => {
-            block.push_str("min_scale = 0.5\n");
-            block.push_str("max_scale = 1.0\n");
+            entry.insert("min_scale", te::Item::Value(te::Value::from(p_f64("min_scale", 0.5))));
+            entry.insert("max_scale", te::Item::Value(te::Value::from(p_f64("max_scale", 1.0))));
         }
-        "obs_anchor" => block.push_str("name = \"game.frame.present\"\n"),
+        "obs_anchor" => {
+            entry.insert("name", te::Item::Value(te::Value::from(p_str("name", "game.frame.present"))));
+        }
         "engine_rule" => {
-            block.push_str("rule_name = \"default\"\n");
-            block.push_str("expected_count = 1\n");
+            entry.insert("rule_name", te::Item::Value(te::Value::from(p_str("rule_name", "default"))));
+            entry.insert("expected_count", te::Item::Value(te::Value::from(p_i64("expected_count", 1))));
         }
         _ => {}
     }
-    doc.push_str(&block);
-    save_patches_toml(project_dir, &doc, dump_dir)
+
+    if let Some(id) = clean_id {
+        upsert_array_table_by_id(&mut doc, "op", "id", id, entry)?;
+    } else {
+        crate::toml_roundtrip::ensure_array_of_tables(&mut doc, "op")?.push(entry);
+    }
+
+    let rendered = render_doc(&doc);
+    let proj = load_project(project_dir)?;
+    let check = check_patches_bytes_against_dump(rendered.as_bytes(), &proj.builds, dump_dir);
+    if check.conflict_count > 0 {
+        let details: Vec<String> =
+            check.items.iter().filter(|i| i.status == "conflict").map(|i| i.detail.clone()).collect();
+        return Err(Error::Value(format!("patch conflict detected: {}", details.join("; "))));
+    }
+    save_patches_toml(project_dir, &rendered, dump_dir)
+}
+
+/// Appends one typed `[[op]]` block to `profile/patches.toml` via `toml_edit`, validates it,
+/// and checks optional `dump_dir`. Never emits a dead `bytes` field on `[[op]]` and never
+/// fabricates zero `expect` bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn append_patch_op(
+    project_dir: &Path,
+    op_name: &str,
+    offset_raw: &str,
+    _bytes_raw: &str,
+    module_name: &str,
+    expect_raw: Option<&str>,
+    op_id: Option<&str>,
+    dump_dir: Option<&Path>,
+) -> Result<PatchesCheckReport> {
+    let trimmed_off = offset_raw.trim();
+    let off_hex = trimmed_off.strip_prefix("0x").or_else(|| trimmed_off.strip_prefix("0X")).unwrap_or(trimmed_off);
+    let offset =
+        u64::from_str_radix(off_hex, 16).map_err(|_| Error::Value(format!("invalid hex offset {offset_raw:?}")))?;
+    let draft = PatchOpDraft {
+        id: op_id.map(str::to_string),
+        op: op_name.to_string(),
+        module: module_name.to_string(),
+        offset,
+        builds: Vec::new(),
+        when: None,
+        expect_hex: expect_raw.map(str::to_string),
+        params: BTreeMap::new(),
+    };
+    upsert_typed_patch_op(project_dir, &draft, dump_dir)
 }
 
 /// Compiles `profile/runtime.toml` (`pnk-runtime/1`) into a CRC-verified `profile.bin` blob and optionally
@@ -1500,9 +1883,9 @@ expect = "AA BB CC DD"
 [[op]]
 id = "bad-expect"
 op = "nop"
-site = 0x10
+site = 0x20
 count = 1
-expect = "00 00 00 00"
+expect = "FF FF FF FF"
 "#;
         let rep = save_patches_toml(&proj, good_toml, Some(&dump)).unwrap();
         assert!(rep.present);
@@ -1582,6 +1965,99 @@ expect = "00 00 00 00"
         assert_eq!(hdr.engine_baseline, 4);
         assert_eq!(hdr.title_id, "0100000000ABC000");
         assert_eq!(hdr.engine_preset, "ue4_lean_v1");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn patch_validation_checks_build_ids_alignment_expect_conflicts_and_roundtrips_safely() {
+        let root = temp_dir("patch-safety");
+        let dump = root.join("dump").join("0100000000ABC000");
+        std::fs::create_dir_all(dump.join("exefs")).unwrap();
+        std::fs::create_dir_all(dump.join("romfs")).unwrap();
+        let mut code = vec![0u8; 0x80];
+        code[0x10..0x14].copy_from_slice(&[0x1F, 0x20, 0x03, 0xD5]);
+        code[0x20..0x24].copy_from_slice(&[0xE0, 0x03, 0x1F, 0xAA]);
+        let nso = synthetic_nso_with_code(&code);
+        std::fs::write(dump.join("exefs").join("main"), &nso).unwrap();
+
+        let proj = root.join("proj");
+        init_from_dump(&dump, &proj, &ProjectInitOptions::default()).unwrap();
+
+        // Refuses missing expect when no dump is linked (never fabricates zero bytes).
+        let err =
+            append_patch_op(&proj, "nop", "0x10", "1F 20 03 D5", "main", None, Some("no-dump-op"), None).unwrap_err();
+        assert!(err.to_string().contains("expect"), "expected missing expect error, got: {err}");
+
+        // Auto-reads real bytes from linked dump and omits dead `bytes` field on [[op]].
+        let rep =
+            append_patch_op(&proj, "fps_interval", "0x10", "ignored", "main", None, Some("fps-main"), Some(&dump))
+                .unwrap();
+        assert!(rep.valid, "items: {:?}", rep.items);
+        let saved = std::fs::read_to_string(proj.join("profile").join("patches.toml")).unwrap();
+        assert!(saved.contains("expect = \"1F 20 03 D5\""), "missing real expect:\n{saved}");
+        assert!(!saved.contains("\nbytes = "), "must not write dead bytes field on [[op]]:\n{saved}");
+
+        // Build-ID filtering skips other builds, detects unaligned/missing_expect/conflicts.
+        let mixed = "format = \"patch-ops/1\"\n\n\
+             [[op]]\nid = \"active-ok\"\nop = \"nop\"\nsite = 0x10\ncount = 1\nexpect = \"1F 20 03 D5\"\n\n\
+             [[op]]\nid = \"other-build\"\nop = \"nop\"\nbuilds = [\"DEADBEEFDEADBEEF\"]\nsite = 0x10\ncount = 1\nexpect = \"00 00 00 00\"\n\n\
+             [[op]]\nid = \"overlap\"\nop = \"nop\"\nsite = 0x10\ncount = 1\nexpect = \"1F 20 03 D5\"\n\n\
+             [[op]]\nid = \"unaligned\"\nop = \"nop\"\nsite = 0x22\ncount = 1\nexpect = \"1F 20 03 D5\"\n";
+        let check = save_patches_toml(&proj, mixed, Some(&dump)).unwrap();
+        assert!(!check.valid);
+        assert_eq!(check.skipped_other_build_count, 1);
+        assert_eq!(check.conflict_count, 1);
+        assert_eq!(
+            check.items.iter().find(|i| i.id.as_deref() == Some("other-build")).unwrap().status,
+            "skipped_other_build"
+        );
+        assert_eq!(check.items.iter().find(|i| i.id.as_deref() == Some("overlap")).unwrap().status, "conflict");
+        assert_eq!(check.items.iter().find(|i| i.id.as_deref() == Some("unaligned")).unwrap().status, "unaligned");
+
+        // pnk-patchops itself rejects missing `expect` on typed ops.
+        let no_exp = "format = \"patch-ops/1\"\n\n[[op]]\nid = \"no-exp\"\nop = \"fps_interval\"\nsite = 0x20\nmode = \"from_target_fps\"\n";
+        assert!(save_patches_toml(&proj, no_exp, Some(&dump)).is_err());
+
+        // Upsert preserves comments and refuses overlapping conflict on save.
+        let clean = "format = \"patch-ops/1\"\n\n# Keep me\n[[op]]\nid = \"fps-main\"\nop = \"fps_interval\"\nsite = 0x10\nexpect = \"1F 20 03 D5\"\nmode = \"from_target_fps\"\n";
+        save_patches_toml(&proj, clean, Some(&dump)).unwrap();
+        let conflict_err = upsert_typed_patch_op(
+            &proj,
+            &PatchOpDraft {
+                id: Some("bad-overlap".into()),
+                op: "nop".into(),
+                module: "main".into(),
+                offset: 0x10,
+                builds: Vec::new(),
+                when: None,
+                expect_hex: Some("1F 20 03 D5".into()),
+                params: BTreeMap::new(),
+            },
+            Some(&dump),
+        )
+        .unwrap_err();
+        assert!(conflict_err.to_string().contains("conflict"), "got: {conflict_err}");
+
+        let ok_rep = upsert_typed_patch_op(
+            &proj,
+            &PatchOpDraft {
+                id: Some("second-op".into()),
+                op: "aspect_float".into(),
+                module: "main".into(),
+                offset: 0x20,
+                builds: Vec::new(),
+                when: None,
+                expect_hex: None,
+                params: BTreeMap::new(),
+            },
+            Some(&dump),
+        )
+        .unwrap();
+        assert!(ok_rep.valid);
+        let final_text = std::fs::read_to_string(proj.join("profile").join("patches.toml")).unwrap();
+        assert!(final_text.contains("# Keep me"), "comment lost:\n{final_text}");
+        assert!(final_text.contains("id = \"second-op\""));
 
         std::fs::remove_dir_all(&root).unwrap();
     }

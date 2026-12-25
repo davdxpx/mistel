@@ -2019,7 +2019,7 @@ fn mcp_lab_run_smoke_dry_run_over_stdio() {
         (
             7,
             "patches.add_op",
-            json!({ "project_dir": mcp_proj.to_string_lossy(), "name": "nop", "offset": "0x1000", "bytes": "1F2003D5" }),
+            json!({ "project_dir": mcp_proj.to_string_lossy(), "name": "nop", "offset": "0x1000", "expect": "1F 20 03 D5", "bytes": "1F2003D5" }),
         ),
         (
             8,
