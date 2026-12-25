@@ -541,3 +541,10 @@ Readers report structured failures with stable category codes:
 | `revoked` | `kit.sig` uses a key ID present in a revocation list |
 | `digest` | Missing module entry, unlisted module file in archive, or SHA-256 mismatch against `[modules]` |
 | `capability` | Payload contains operations or modules forbidden by `[capabilities]` |
+| `policy:romfs_only` | A `pnk-mod/1` manifest, `.port/port.tsv`, or `layer = "mod"` recipe targets non-RomFS or executable code paths |
+
+## 14. Mod Kit Alignment (`pnk-mod/1`)
+
+Data-only mod kits reuse `mistel-content-patch/1` recipes and add `mod.toml` (`format = "pnk-mod/1"`). A `pnk-mod/1` manifest declares `id`, `name`, `version`, `title_id`, `port_level` (`>= 1`), `romfs_only = true` (mandatory), optional `target_build_ids`, `coop_compat` (`cosmetic_only`, `affects_gameplay`, or `requires_same_mod`), `recipes`, and optional `changelog`.
+
+Installed mod ports track update and rollback state in `.port/port.tsv` (`port`, `version`, `port_level`, `recipe_sha256`, optional `previous_version`, and `file` rows). Every path in `mod.toml`, `.port/port.tsv`, and `layer = "mod"` recipes is locked to RomFS-only data files. Code paths (`exefs:`, `sdcard:`, `exefs/`, `exefs_patches/`, `skyline/`), code extensions (`.nro`, `.nso`, `.ips`, `.ips32`, `.pchtxt`), and traversal segments MUST be rejected with `policy:romfs_only`.

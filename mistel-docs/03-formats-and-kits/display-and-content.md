@@ -50,3 +50,13 @@ Safety rules enforced by the engine:
 - **`expect_format` and `expect_sha256` guards**: Before patching a target file, the recipe verifies expected format and SHA-256 (when declared). If a check fails, only that patch disables itself with a diagnostic instead of corrupting the file.
 - **Conflict detection**: `content preview` reports exact key diffs, touched entries, and conflicting writes across stacked recipes without mutating any file on disk.
 - **Atomic non-destructive apply**: `mistel content apply --input <orig> --output <overlay-out>` writes atomically to a separate overlay file and refuses to overwrite `--input`.
+
+## Mod Kit Alignment (`pnk-mod/1`)
+
+Data-only mod kits reuse `mistel-content-patch/1` instead of introducing a second patch format. A mod kit adds a `mod.toml` (`format = "pnk-mod/1"`) manifest declaring:
+
+- `port_level`: minimum app port capability level (`>= 1`).
+- `romfs_only = true`: hard policy lock. Paths under `exefs:`, `sdcard:`, `exefs/`, `exefs_patches/`, `skyline/`, `..`, or with `.nro`, `.nso`, `.ips`, `.ips32`, or `.pchtxt` extensions are rejected for both `mod.toml` and `layer = "mod"` recipes.
+- `target_build_ids`: optional list of 16 to 64 hex Build IDs.
+- `coop_compat`: `cosmetic_only`, `affects_gameplay`, or `requires_same_mod`. Peanuts Local computes `DM_COOP_MODS` via FNV-1a 64-bit over sorted UTF-16 canonical lines (`r\t<path>\t<sha256>`, `a<i>\t<path>\t<sha256>`, `v\t<variant>\t-`).
+- `.port/port.tsv`: records `port`, `version`, `port_level`, `recipe_sha256`, optional `previous_version` for rollback, and per-file `romfs_path`, `source_archive`, and `sha256` entries.

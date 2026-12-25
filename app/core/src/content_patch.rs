@@ -2364,6 +2364,51 @@ pub fn validate_recipe_bytes(source: &str, bytes: &[u8]) -> Result<usize> {
     Ok(val.recipe.patches.len().max(parsed.patches.len()))
 }
 
+/// Validates a `pnk-mod/1` recipe strictly under [`pnk::TargetScope::RomfsOnly`].
+pub fn validate_mod_recipe_bytes(source: &str, bytes: &[u8]) -> Result<usize> {
+    let val = pnk::validate_content_recipe_with_scope(source, bytes, pnk::TargetScope::RomfsOnly)
+        .map_err(|e| Error::Value(e.to_string()))?;
+    let parsed = parse_recipe_bytes(source, bytes)?;
+    Ok(val.recipe.patches.len().max(parsed.patches.len()))
+}
+
+/// Computes Peanuts Local's `DM_COOP_MODS` fingerprint matching `ModsFingerprint.java` byte-for-byte.
+///
+/// Canonical lines are `<kind>\t<key>\t<value>`, sorted by UTF-16 code units (`String.compareTo`),
+/// followed by `\n`, hashed with FNV-1a 64-bit (`0xcbf29ce484222325`, `0x100000001b3`).
+/// Empty input returns `"0000000000000000"`.
+pub fn dm_coop_mods_fingerprint(
+    romfs_files: &[(&str, &str)],
+    addon_files: &[(u32, &str, &str)],
+    variant: Option<&str>,
+) -> String {
+    let mut lines: Vec<String> =
+        Vec::with_capacity(romfs_files.len() + addon_files.len() + usize::from(variant.is_some()));
+    for &(path, sha) in romfs_files {
+        lines.push(format!("r\t{path}\t{}", sha.to_ascii_lowercase()));
+    }
+    for &(idx, path, sha) in addon_files {
+        lines.push(format!("a{idx}\t{path}\t{}", sha.to_ascii_lowercase()));
+    }
+    if let Some(v) = variant.filter(|s| !s.is_empty()) {
+        lines.push(format!("v\t{v}\t-"));
+    }
+    if lines.is_empty() {
+        return "0000000000000000".to_string();
+    }
+    lines.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for line in &lines {
+        for &b in line.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= u64::from(b'\n');
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
 pub fn parse_recipe_bytes(source: &str, bytes: &[u8]) -> Result<ParsedRecipe> {
     let text = mncf::decode(bytes)?;
     let doc = mncf::parse_toml(&text)?;
@@ -3739,6 +3784,9 @@ pub fn save_content_recipe(
     }
 
     let toml = render_content_recipe_toml(draft)?;
+    if draft.layer.trim().eq_ignore_ascii_case("mod") {
+        let _ = validate_mod_recipe_bytes(&normalized_out, toml.as_bytes())?;
+    }
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| io_error(parent, &e))?;
@@ -3754,6 +3802,74 @@ pub fn save_content_recipe(
         bytes: toml.len(),
         sha256: sha256_hex(toml.as_bytes()),
         toml,
+    })
+}
+
+/// Non-destructively upserts a single `[[patch]]` entry by `id` into an existing `content/*.toml`
+/// recipe file using `toml_edit`, preserving comments and all other `[[patch]]` entries.
+pub fn upsert_content_recipe_patch(
+    output_path: &Path,
+    draft: &RecipeDraft,
+    source_file_opt: Option<&Path>,
+) -> Result<RecipeSaveReport> {
+    if !output_path.is_file() {
+        return save_content_recipe(output_path, draft, source_file_opt);
+    }
+    let normalized_out = output_path.to_string_lossy().replace('\\', "/");
+    if crate::project::is_forbidden_entry(&normalized_out) {
+        return Err(Error::Value(format!(
+            "refusing to write recipe to forbidden game or key path {}",
+            output_path.display()
+        )));
+    }
+    if let Some(src) = source_file_opt {
+        if !src.as_os_str().is_empty() && recipe_matches_source_file(src, output_path)? {
+            return Err(Error::Value(
+                "refusing to overwrite source content file; choose a separate .toml recipe path".into(),
+            ));
+        }
+    }
+
+    let rendered_single = render_content_recipe_toml(draft)?;
+    let single_doc = crate::toml_roundtrip::parse_doc(&rendered_single)?;
+    let new_patch_raw = single_doc
+        .get("patch")
+        .and_then(toml_edit::Item::as_array_of_tables)
+        .and_then(|arr| arr.get(0))
+        .ok_or_else(|| Error::Value("rendered recipe draft missing [[patch]] entry".into()))?;
+    let mut new_patch = toml_edit::Table::new();
+    for (k, item) in new_patch_raw.iter() {
+        match item {
+            toml_edit::Item::Table(sub) => {
+                let mut clean_sub = toml_edit::InlineTable::new();
+                for (sk, sv) in sub.iter() {
+                    if let Some(v) = sv.as_value() {
+                        clean_sub.insert(sk, v.clone());
+                    }
+                }
+                new_patch.insert(k, toml_edit::Item::Value(toml_edit::Value::InlineTable(clean_sub)));
+            }
+            other => {
+                new_patch.insert(k, other.clone());
+            }
+        }
+    }
+
+    let existing_text = mncf::decode(&read(output_path)?)?;
+    let mut doc = crate::toml_roundtrip::parse_doc(&existing_text)?;
+    crate::toml_roundtrip::upsert_array_table_by_id(&mut doc, "patch", "id", draft.id.trim(), new_patch)?;
+    let merged = crate::toml_roundtrip::render_doc(&doc);
+    let _ = validate_recipe_bytes(&normalized_out, merged.as_bytes())?;
+    write_atomic(output_path, merged.as_bytes())?;
+
+    Ok(RecipeSaveReport {
+        ok: true,
+        output_path: output_path.display().to_string(),
+        patch_id: draft.id.trim().to_string(),
+        entry_count: draft.entries.len(),
+        bytes: merged.len(),
+        sha256: sha256_hex(merged.as_bytes()),
+        toml: merged,
     })
 }
 
@@ -4513,6 +4629,79 @@ mod tests {
         assert_eq!(saved.entry_count, 4);
         assert_eq!(saved.toml, byml_toml);
         assert_eq!(std::fs::read(&out_recipe).unwrap(), byml_toml.as_bytes());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dm_coop_mods_fingerprint_and_roundtrip_recipe_upsert_work() {
+        assert_eq!(dm_coop_mods_fingerprint(&[], &[], None), "0000000000000000");
+
+        let sha_a = "1111111111111111111111111111111111111111111111111111111111111111";
+        let sha_b = "2222222222222222222222222222222222222222222222222222222222222222";
+        let fp1 = dm_coop_mods_fingerprint(
+            &[("UI/Common.msbt", sha_a), ("Audio/Bgm.bin", sha_b)],
+            &[(0, "dlc.bin", sha_a)],
+            Some("60fps"),
+        );
+        let fp2 = dm_coop_mods_fingerprint(
+            &[("Audio/Bgm.bin", sha_b), ("UI/Common.msbt", sha_a)],
+            &[(0, "dlc.bin", sha_a)],
+            Some("60fps"),
+        );
+        assert_eq!(fp1, fp2);
+        assert_eq!(fp1.len(), 16);
+
+        // Verify FNV-1a 64-bit matches reference formula byte-for-byte for a single line.
+        let line = format!("r\tUI/Common.msbt\t{sha_a}\n");
+        let mut expected = 0xcbf2_9ce4_8422_2325u64;
+        for b in line.as_bytes() {
+            expected ^= u64::from(*b);
+            expected = expected.wrapping_mul(0x0000_0100_0000_01b3u64);
+        }
+        assert_eq!(dm_coop_mods_fingerprint(&[("UI/Common.msbt", sha_a)], &[], None), format!("{expected:016x}"));
+
+        // Upsert preserves header comments and untouched patches, and enforces romfs-only for layer = "mod".
+        let dir = std::env::temp_dir().join(format!("mistel-recipe-upsert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mod_recipe.toml");
+        std::fs::write(
+            &path,
+            "format = \"mistel-content-patch/1\"\n# Keep recipe comment\nlayer = \"mod\"\n\n[[patch]]\nid = \"first\"\nkind = \"json\"\ntarget = \"romfs:UI/First.json\"\nexpect_format = \"json\"\n\n[patch.entries]\na = \"1\"\n",
+        )
+        .unwrap();
+
+        let bad_mod = RecipeDraft {
+            id: "bad-code".into(),
+            layer: "mod".into(),
+            when: None,
+            kind: "json".into(),
+            target: "exefs:main".into(),
+            expect_sha256: None,
+            expect_format: Some("json".into()),
+            locale: "en".into(),
+            entries: BTreeMap::from([("x".into(), "y".into())]),
+        };
+        assert!(upsert_content_recipe_patch(&path, &bad_mod, None).is_err());
+
+        let good_second = RecipeDraft {
+            id: "second".into(),
+            layer: "mod".into(),
+            when: None,
+            kind: "json".into(),
+            target: "romfs:UI/Second.json".into(),
+            expect_sha256: None,
+            expect_format: Some("json".into()),
+            locale: "en".into(),
+            entries: BTreeMap::from([("b".into(), "2".into())]),
+        };
+        let saved = upsert_content_recipe_patch(&path, &good_second, None).unwrap();
+        assert!(saved.ok);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# Keep recipe comment"));
+        assert!(text.contains("id = \"first\""));
+        assert!(text.contains("id = \"second\""));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
