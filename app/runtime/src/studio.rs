@@ -23,6 +23,15 @@ use mistel_core::kit_cert::{
     CertificateInfo, MAX_CERT_FILE,
 };
 use mistel_core::kit_verify::{diff_kits, load_trust_list_file, KitDiffReport, VerifyOptions};
+use mistel_core::kit_workflows::{
+    derive_compat_features as core_derive_compat_features, load_fps_config as core_load_fps_config,
+    load_options_workflow as core_load_options_workflow,
+    preview_fps_config as core_preview_fps_config,
+    preview_options_workflow as core_preview_options_workflow,
+    save_fps_config as core_save_fps_config, save_options_workflow as core_save_options_workflow,
+    DerivedCompatFeatures, FpsConfigDoc, FpsWorkflowReport, OptionsWorkflowDoc,
+    OptionsWorkflowReport,
+};
 use mistel_core::lab::{
     LabPullReport, LabPushReport, LabRegistry, LabTarget, SmokeOptions, SmokeReport,
     TargetValidation,
@@ -844,6 +853,57 @@ pub fn smoke_run_dir(data_dir: &Path, title_id: &str) -> PathBuf {
         .join("smoke")
         .join(title)
         .join(format!("run-{secs}"))
+}
+
+/// Reads Custom FPS settings from `profile/runtime.toml`.
+pub fn load_fps_config(project_dir: &Path) -> CoreResult<FpsConfigDoc> {
+    core_load_fps_config(project_dir)
+}
+
+/// Validates and previews Custom FPS settings without writing to disk.
+pub fn preview_fps_config(
+    project_dir: &Path,
+    doc: &FpsConfigDoc,
+    dump_dir: Option<&Path>,
+) -> CoreResult<FpsWorkflowReport> {
+    core_preview_fps_config(project_dir, doc, dump_dir)
+}
+
+/// Validates and atomically saves Custom FPS settings.
+pub fn save_fps_config(
+    project_dir: &Path,
+    doc: &FpsConfigDoc,
+    dump_dir: Option<&Path>,
+) -> CoreResult<FpsWorkflowReport> {
+    core_save_fps_config(project_dir, doc, dump_dir)
+}
+
+/// Reads `[[options]]`, `[[driver_rules]]`, and GPU policy settings from `profile/runtime.toml`.
+pub fn load_options_workflow(project_dir: &Path) -> CoreResult<OptionsWorkflowDoc> {
+    core_load_options_workflow(project_dir)
+}
+
+/// Validates and previews options, driver rules, and optional GPU/driver rule matches.
+pub fn preview_options_workflow(
+    project_dir: &Path,
+    doc: &OptionsWorkflowDoc,
+    target_gpu: Option<&str>,
+    target_driver: Option<&str>,
+) -> CoreResult<OptionsWorkflowReport> {
+    core_preview_options_workflow(project_dir, doc, target_gpu, target_driver)
+}
+
+/// Validates and atomically saves options, driver rules, and GPU policy settings.
+pub fn save_options_workflow(
+    project_dir: &Path,
+    doc: &OptionsWorkflowDoc,
+) -> CoreResult<OptionsWorkflowReport> {
+    core_save_options_workflow(project_dir, doc)
+}
+
+/// Derives recommended `CompatFeatures` and compares them against `compat.toml`.
+pub fn derive_compat_features(project_dir: &Path) -> CoreResult<DerivedCompatFeatures> {
+    core_derive_compat_features(project_dir)
 }
 
 #[cfg(test)]
