@@ -71,13 +71,16 @@ public final class KitManifest {
         List<byte[]> signers = parseSigners(doc);
 
         Map<String, Object> abiTbl = PnkUtf8.reqTable(doc, "abi", "kit");
+        List<String> needs = PnkUtf8.optStrList(abiTbl, "needs", "abi");
+        AbiSpec.checkNeeds(needs);
         AbiSpec abi = new AbiSpec(
                 PnkUtf8.reqPosU32(abiTbl, "core_api", "abi"),
                 PnkUtf8.reqStr(abiTbl, "min_app", "abi"),
                 PnkUtf8.reqPosU32(abiTbl, "profile_schema", "abi"),
                 PnkUtf8.reqPosU32(abiTbl, "shader_chain", "abi"),
                 PnkUtf8.optPosU32(abiTbl, "engine_baseline", "abi"),
-                parseEngineHolds(abiTbl));
+                parseEngineHolds(abiTbl),
+                needs);
 
         Map<String, Object> gameTbl = PnkUtf8.reqTable(doc, "game", "kit");
         String programId = PnkUtf8.reqStr(gameTbl, "program_id", "game");
@@ -88,7 +91,7 @@ public final class KitManifest {
         String engineStr = PnkUtf8.reqStr(gameTbl, "engine", "game");
         GameMeta.Engine engine = GameMeta.Engine.parse(engineStr);
         if (engine == null) {
-            throw new PnkException("schema:game.engine", "unknown game engine: " + engineStr);
+            engine = GameMeta.Engine.UNKNOWN;
         }
         GameMeta game = new GameMeta(
                 programId,
@@ -195,7 +198,7 @@ public final class KitManifest {
             String statusStr = PnkUtf8.reqStr(b, "status", scope);
             BuildEntry.Status status = BuildEntry.Status.parse(statusStr);
             if (status == null) {
-                throw new PnkException("schema:builds.status", ver + ": unknown build status: " + statusStr);
+                status = BuildEntry.Status.UNTESTED;
             }
             String shadersStr = PnkUtf8.optStr(b, "shaders", scope);
             ShaderSpec shaders = shadersStr == null ? ShaderSpec.base() : ShaderSpec.parse(shadersStr);

@@ -123,6 +123,7 @@ public final class InspectPnk {
         sb.append(",\"abi\":{");
         sb.append("\"engineBaseline\":").append(m.abi().engineBaseline());
         sb.append(",\"engineHoldsCount\":").append(m.abi().engineHolds().size());
+        sb.append(",\"needs\":").append(jsonStrList(m.abi().needs()));
         sb.append("}");
 
         sb.append(",\"runtime\":{");
@@ -145,6 +146,27 @@ public final class InspectPnk {
             Double pw = compat.deviceReports().isEmpty() ? null : compat.deviceReports().get(0).powerWAvg();
             sb.append(",\"tempCAvg\":").append(tc);
             sb.append(",\"powerWAvg\":").append(pw);
+            CompatReport.Features f = compat.features();
+            sb.append(",\"features\":{");
+            boolean firstF = true;
+            String[][] pairs = {
+                {"native_screen_fill", f.nativeScreenFill()},
+                {"fps_60", f.fps60()},
+                {"audio", f.audio()},
+                {"saves", f.saves()},
+                {"dual_screen_companion", f.dualScreenCompanion()},
+                {"online_local", f.onlineLocal()}
+            };
+            for (String[] pair : pairs) {
+                if (pair[1] != null) {
+                    if (!firstF) {
+                        sb.append(",");
+                    }
+                    firstF = false;
+                    sb.append(jsonStr(pair[0])).append(":").append(jsonStr(pair[1]));
+                }
+            }
+            sb.append("}");
         }
         sb.append("}");
 

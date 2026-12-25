@@ -14,7 +14,9 @@ import java.util.Set;
 public final class RuntimeConfig {
 
     private static final Set<String> ENGINE_FAMILIES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-            "sead", "unity_2018", "unity_2020", "ue4", "ue5", "monolith", "re_engine", "ktgl", "custom")));
+            "sead", "nintendo_sead", "unity_2018", "unity_2020", "unity_modern",
+            "ue3", "ue4", "ue5", "monolith", "re_engine", "ktgl",
+            "game_freak", "platinum", "dotnet_monogame", "guest_vk_spirv", "custom")));
 
     private static final Set<String> MEM_MODES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "standard", "large_pool", "sparse_heavy")));

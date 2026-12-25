@@ -205,6 +205,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -251,11 +257,26 @@ version = "0.1.0"
 dependencies = [
  "miniz_oxide",
  "mncf",
+ "pnk 1.0.0",
  "pnk-content",
  "pnk-format",
  "pnk-patchops",
  "pnk-profile",
  "pnk-readers",
+]
+
+[[package]]
+name = "pnk"
+version = "1.0.0"
+source = "git+https://github.com/davdxpx/pnk-crates?rev=519dd5f7a20526a39713a3b2849a8f53b16aa28c#519dd5f7a20526a39713a3b2849a8f53b16aa28c"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "pnk-format",
+ "pnk-patchops",
+ "pnk-profile",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -268,14 +289,15 @@ dependencies = [
 
 [[package]]
 name = "pnk-format"
-version = "0.1.0"
-source = "git+https://github.com/davdxpx/pnk-crates?rev=0ccfd2b31b1886152734e9aca6d62d6abdc0dbfd#0ccfd2b31b1886152734e9aca6d62d6abdc0dbfd"
+version = "1.0.0"
+source = "git+https://github.com/davdxpx/pnk-crates?rev=519dd5f7a20526a39713a3b2849a8f53b16aa28c#519dd5f7a20526a39713a3b2849a8f53b16aa28c"
 dependencies = [
  "base64",
  "crc32fast",
  "ed25519-dalek",
  "hex",
  "miniz_oxide",
+ "serde",
  "sha2",
  "thiserror",
  "toml",
@@ -283,8 +305,8 @@ dependencies = [
 
 [[package]]
 name = "pnk-patchops"
-version = "0.1.0"
-source = "git+https://github.com/davdxpx/pnk-crates?rev=0ccfd2b31b1886152734e9aca6d62d6abdc0dbfd#0ccfd2b31b1886152734e9aca6d62d6abdc0dbfd"
+version = "1.0.0"
+source = "git+https://github.com/davdxpx/pnk-crates?rev=519dd5f7a20526a39713a3b2849a8f53b16aa28c#519dd5f7a20526a39713a3b2849a8f53b16aa28c"
 dependencies = [
  "pnk-format",
  "toml",
@@ -292,8 +314,8 @@ dependencies = [
 
 [[package]]
 name = "pnk-profile"
-version = "0.1.0"
-source = "git+https://github.com/davdxpx/pnk-crates?rev=0ccfd2b31b1886152734e9aca6d62d6abdc0dbfd#0ccfd2b31b1886152734e9aca6d62d6abdc0dbfd"
+version = "1.0.0"
+source = "git+https://github.com/davdxpx/pnk-crates?rev=519dd5f7a20526a39713a3b2849a8f53b16aa28c#519dd5f7a20526a39713a3b2849a8f53b16aa28c"
 dependencies = [
  "crc32fast",
  "pnk-format",
@@ -409,6 +431,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -577,3 +612,9 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

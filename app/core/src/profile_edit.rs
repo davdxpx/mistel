@@ -10,7 +10,7 @@ use mncf::{Table, Value};
 use pnk::patches::{parse_patches, PatchSite, TypedPatchOp};
 use pnk::{
     compile_profile_bin, parse_runtime_config, parse_runtime_toml, serialize_runtime_toml, verify_profile_bin,
-    RuntimeConfig, RuntimeProfile,
+    RuntimeConfig, RuntimeProfile, ENGINE_FAMILIES, MEM_MODES,
 };
 use serde::{Deserialize, Serialize};
 use toml_edit as te;
@@ -20,11 +20,6 @@ use crate::project::{
     load_project, parse_legacy_kit_project_bytes, parse_mistel_project_bytes, EngineHoldSpec, ProjectSourceFormat,
 };
 use crate::text::Text;
-
-const ENGINE_FAMILIES: [&str; 9] =
-    ["sead", "unity_2018", "unity_2020", "ue4", "ue5", "monolith", "re_engine", "ktgl", "custom"];
-
-const MEM_MODES: [&str; 3] = ["standard", "large_pool", "sparse_heavy"];
 
 /// Editable runtime policy + engine baseline configuration for a kit project.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -540,6 +535,7 @@ fn format_site(site: &PatchSite) -> String {
                 None => format!("pattern({pat}, {offset:+#x})"),
             }
         }
+        _ => "unknown site".to_string(),
     }
 }
 
@@ -556,6 +552,7 @@ fn op_label(op: &TypedPatchOp) -> &'static str {
         TypedPatchOp::DrsBound { .. } => "drs_bound",
         TypedPatchOp::ObsAnchor { .. } => "obs_anchor",
         TypedPatchOp::EngineRule { .. } => "engine_rule",
+        _ => "unknown",
     }
 }
 
@@ -741,6 +738,20 @@ fn verify_entry_against_dump(
                 };
             }
             base as usize
+        }
+        _ => {
+            return PatchCheckItem {
+                id,
+                kind: kind.to_string(),
+                op_name,
+                module,
+                site_desc,
+                resolved_offset: None,
+                status: "unsupported_site".to_string(),
+                expected_hex,
+                actual_hex: None,
+                detail: "Site kind is not supported by this version of Mistel.".to_string(),
+            };
         }
     };
 

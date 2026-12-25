@@ -519,46 +519,7 @@ public final class CompatReport {
                     checkVocab(PnkUtf8.optStr(ft, "online_local", "features"), VOCAB_ONLINE, "online_local"));
         }
 
-        List<DeviceReport> deviceReports = new ArrayList<>();
-        if (doc.containsKey("device_reports")) {
-            Object arr = doc.get("device_reports");
-            if (!(arr instanceof List)) {
-                throw new PnkException("schema:device_reports", "device_reports must be an array of tables");
-            }
-            for (Object item : (List<?>) arr) {
-                if (!(item instanceof Map)) {
-                    throw new PnkException("schema:device_reports", "device_reports entry must be a table");
-                }
-                Map<String, Object> t = (Map<String, Object>) item;
-                String stStr = PnkUtf8.reqStr(t, "status", "device_reports");
-                Status st = Status.parse(stStr);
-                if (st == null) {
-                    throw new PnkException("schema:device_reports.status", "unknown status: " + stStr);
-                }
-                deviceReports.add(new DeviceReport(
-                        PnkUtf8.reqStr(t, "device", "device_reports"),
-                        PnkUtf8.optStr(t, "soc", "device_reports"),
-                        PnkUtf8.optStr(t, "gpu", "device_reports"),
-                        PnkUtf8.optStr(t, "driver", "device_reports"),
-                        PnkUtf8.reqStr(t, "game_version", "device_reports"),
-                        PnkUtf8.optStr(t, "kit_version", "device_reports"),
-                        PnkUtf8.optStr(t, "app_version", "device_reports"),
-                        st,
-                        PnkUtf8.optNonNegFiniteDouble(t, "fps_avg", "device_reports"),
-                        PnkUtf8.optNonNegFiniteDouble(t, "fps_p1", "device_reports"),
-                        PnkUtf8.optFiniteDouble(t, "temp_c_avg", "device_reports"),
-                        PnkUtf8.optFiniteDouble(t, "temp_c_peak", "device_reports"),
-                        PnkUtf8.optNonNegFiniteDouble(t, "power_w_avg", "device_reports"),
-                        PnkUtf8.optNonNegFiniteDouble(t, "cpu_frame_ms", "device_reports"),
-                        PnkUtf8.optNonNegFiniteDouble(t, "gpu_frame_ms", "device_reports"),
-                        PnkUtf8.optNonNegFiniteDouble(t, "ram_peak_mb", "device_reports"),
-                        PnkUtf8.optFiniteDouble(t, "ram_drift_mb_per_min", "device_reports"),
-                        PnkUtf8.optNonNegFiniteDouble(t, "render_passes_avg", "device_reports"),
-                        PnkUtf8.optStr(t, "screen_shape", "device_reports"),
-                        PnkUtf8.optStr(t, "tested_on", "device_reports"),
-                        PnkUtf8.optStr(t, "notes", "device_reports")));
-            }
-        }
+        List<DeviceReport> deviceReports = parseDeviceReportsList(doc, "compat.toml");
 
         List<KnownIssue> knownIssues = new ArrayList<>();
         if (doc.containsKey("known_issues")) {
@@ -588,11 +549,86 @@ public final class CompatReport {
         return new CompatReport(overall, features, deviceReports, knownIssues);
     }
 
-    private static String checkVocab(String val, Set<String> allowed, String field) throws PnkException {
-        if (val == null || allowed.contains(val)) {
-            return val;
+    /** Parses {@code tests.toml} ({@code format = "pnk-tests/1"}). */
+    public static List<DeviceReport> parseTestReports(byte[] bytes) throws PnkException {
+        Map<String, Object> doc = PnkUtf8.parseStrictToml(bytes, "pnk-tests/1", "tests.toml");
+        return Collections.unmodifiableList(parseDeviceReportsList(doc, "tests.toml"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<DeviceReport> parseDeviceReportsList(Map<String, Object> doc, String context)
+            throws PnkException {
+        List<DeviceReport> deviceReports = new ArrayList<>();
+        if (!doc.containsKey("device_reports")) {
+            return deviceReports;
         }
-        throw new PnkException("schema:features." + field, "invalid value \"" + val + "\" for " + field);
+        Object arr = doc.get("device_reports");
+        if (!(arr instanceof List)) {
+            throw new PnkException("schema:device_reports", context + ": device_reports must be an array of tables");
+        }
+        for (Object item : (List<?>) arr) {
+            if (!(item instanceof Map)) {
+                throw new PnkException("schema:device_reports", context + ": device_reports entry must be a table");
+            }
+            Map<String, Object> t = (Map<String, Object>) item;
+            String stStr = PnkUtf8.reqStr(t, "status", "device_reports");
+            Status st = Status.parse(stStr);
+            if (st == null) {
+                st = Status.BROKEN;
+            }
+            deviceReports.add(new DeviceReport(
+                    PnkUtf8.reqStr(t, "device", "device_reports"),
+                    PnkUtf8.optStr(t, "soc", "device_reports"),
+                    PnkUtf8.optStr(t, "gpu", "device_reports"),
+                    PnkUtf8.optStr(t, "driver", "device_reports"),
+                    PnkUtf8.reqStr(t, "game_version", "device_reports"),
+                    PnkUtf8.optStr(t, "kit_version", "device_reports"),
+                    PnkUtf8.optStr(t, "app_version", "device_reports"),
+                    st,
+                    PnkUtf8.optNonNegFiniteDouble(t, "fps_avg", "device_reports"),
+                    PnkUtf8.optNonNegFiniteDouble(t, "fps_p1", "device_reports"),
+                    PnkUtf8.optFiniteDouble(t, "temp_c_avg", "device_reports"),
+                    PnkUtf8.optFiniteDouble(t, "temp_c_peak", "device_reports"),
+                    PnkUtf8.optNonNegFiniteDouble(t, "power_w_avg", "device_reports"),
+                    PnkUtf8.optNonNegFiniteDouble(t, "cpu_frame_ms", "device_reports"),
+                    PnkUtf8.optNonNegFiniteDouble(t, "gpu_frame_ms", "device_reports"),
+                    PnkUtf8.optNonNegFiniteDouble(t, "ram_peak_mb", "device_reports"),
+                    PnkUtf8.optFiniteDouble(t, "ram_drift_mb_per_min", "device_reports"),
+                    PnkUtf8.optNonNegFiniteDouble(t, "render_passes_avg", "device_reports"),
+                    PnkUtf8.optStr(t, "screen_shape", "device_reports"),
+                    PnkUtf8.optStr(t, "tested_on", "device_reports"),
+                    PnkUtf8.optStr(t, "notes", "device_reports")));
+        }
+        return deviceReports;
+    }
+
+    /** Preserves unknown feature words for forward compatibility with {@code pnk-format} 1.0.0. */
+    private static String checkVocab(String val, Set<String> allowed, String field) {
+        return val;
+    }
+
+    /** Returns unknown feature vocabulary words encountered in {@code [features]}. */
+    public List<String> unknownFeatureWords() {
+        List<String> out = new ArrayList<>();
+        if (features.nativeScreenFill != null && !VOCAB_SCREEN_FILL.contains(features.nativeScreenFill)) {
+            out.add("features.native_screen_fill=" + features.nativeScreenFill);
+        }
+        if (features.fps60 != null && !VOCAB_FPS60.contains(features.fps60)) {
+            out.add("features.fps_60=" + features.fps60);
+        }
+        if (features.audio != null && !VOCAB_AUDIO.contains(features.audio)) {
+            out.add("features.audio=" + features.audio);
+        }
+        if (features.saves != null && !VOCAB_SAVES.contains(features.saves)) {
+            out.add("features.saves=" + features.saves);
+        }
+        if (features.dualScreenCompanion != null && !VOCAB_COMPANION.contains(features.dualScreenCompanion)) {
+            out.add("features.dual_screen_companion=" + features.dualScreenCompanion);
+        }
+        if (features.onlineLocal != null && !VOCAB_ONLINE.contains(features.onlineLocal)) {
+            out.add("features.online_local=" + features.onlineLocal);
+        }
+        return Collections.unmodifiableList(out);
     }
 
     public Overall overall() {

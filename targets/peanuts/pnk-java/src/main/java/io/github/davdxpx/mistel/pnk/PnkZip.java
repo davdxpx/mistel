@@ -329,7 +329,7 @@ final class PnkZip {
         }
         long start = h + LOCAL_SIZE + rawName.length + extraLength;
         boolean beyond = e.compressedSize < 0 || start + e.compressedSize > e.endOffset;
-        if (beyond && e.endOffset != e.headerOffset) {
+        if (beyond) {
             throw new PnkException("zip", e.name + ": overlapping entry byte ranges");
         }
         if (e.compressedSize < 0 || start + e.compressedSize > data.length) {

@@ -32,8 +32,8 @@ pub const SHADER_CHAIN: u32 = 2;
 pub const ENGINE_BASELINE: u32 = 4;
 
 /// Canonical module directories recognized inside a Mistel project folder.
-pub const MODULE_DIRS: [&str; 9] =
-    ["profile", "shaders", "seeds", "display", "presets", "ux", "content", "mods", "readers"];
+pub const MODULE_DIRS: [&str; 10] =
+    ["profile", "shaders", "seeds", "display", "presets", "ux", "content", "compat", "mods", "readers"];
 
 /// Source manifest format found on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +108,8 @@ pub struct PeanutsTargetConfig {
     pub engine_baseline: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub engine_holds: Vec<EngineHoldSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
 }
 
 /// Optional `.mnmf` mod adapter settings under `[targets.mnmf]`.
@@ -428,6 +430,7 @@ pub fn parse_mistel_project_bytes(bytes: &[u8]) -> Result<MistelProject> {
                 shader_chain: opt_pos_u32(p_tbl, "shader_chain", "targets.peanuts")?,
                 engine_baseline: opt_pos_u32(p_tbl, "engine_baseline", "targets.peanuts")?,
                 engine_holds: parse_engine_holds(p_tbl, "targets.peanuts")?,
+                needs: opt_str_list(p_tbl, "needs", "targets.peanuts")?,
             });
         }
         if let Some(m_tbl) = opt_table(targets_tbl, "mnmf", "targets")? {
@@ -488,6 +491,7 @@ pub fn parse_legacy_kit_project_bytes(bytes: &[u8]) -> Result<MistelProject> {
         shader_chain: opt_pos_u32(abi_tbl, "shader_chain", "abi")?,
         engine_baseline: opt_pos_u32(abi_tbl, "engine_baseline", "abi")?,
         engine_holds: parse_engine_holds(abi_tbl, "abi")?,
+        needs: opt_str_list(abi_tbl, "needs", "abi")?,
     });
 
     let game_tbl = req_table(&doc, "game", "kit")?;
@@ -579,6 +583,7 @@ impl MistelProject {
 
         let engine_baseline = p.and_then(|c| c.engine_baseline);
         let engine_holds = p.map(|c| c.engine_holds.as_slice()).unwrap_or(&[]);
+        let needs = p.map(|c| c.needs.as_slice()).unwrap_or(&[]);
 
         let mut out = String::new();
         out.push_str("format = \"pnk/1\"\n");
@@ -606,6 +611,9 @@ impl MistelProject {
                 .map(|h| format!("{{ gate = {}, reason = {} }}", string(&h.gate), string(&h.reason)))
                 .collect();
             out.push_str(&format!("engine_holds = [{}]\n", items.join(", ")));
+        }
+        if !needs.is_empty() {
+            push_str_list(&mut out, "needs", needs);
         }
 
         out.push_str("\n[game]\n");
@@ -748,9 +756,18 @@ impl DeviceReportDraft {
     }
 }
 
+const VALID_COMPAT_STATUSES: [&str; 6] = ["perfect", "playable", "ingame", "menus", "boots", "broken"];
+
 /// Appends a confirmed device report to the project's `compat.toml` and checks that the file is still valid
 /// `pnk-compat/1`; if it is not, nothing is written (`compat.invalid`). Returns the new file text.
 pub fn append_device_report(project_dir: &Path, draft: &DeviceReportDraft) -> Result<String> {
+    let status = draft.status.trim();
+    if !VALID_COMPAT_STATUSES.contains(&status) {
+        return Err(Error::coded(
+            "compat.invalid",
+            format!("unknown device report status {status:?} (expected one of: {})", VALID_COMPAT_STATUSES.join(", ")),
+        ));
+    }
     let path = project_dir.join("compat.toml");
     let old = std::fs::read(&path).map_err(|e| io_error(&path, &e))?;
     let mut text = mncf::decode(&old)?;
@@ -812,7 +829,7 @@ pub fn validate_project_tree(project_dir: &Path) -> Result<ProjectTree> {
                 }
                 if prefix.is_empty() && !MODULE_DIRS.contains(&name) {
                     return Err(Error::Value(format!(
-                        "unrecognized top-level directory {name:?} in Mistel project (expected module directories such as profile/, shaders/, seeds/, display/, presets/, ux/, content/, mods/, readers/)"
+                        "unrecognized top-level directory {name:?} in Mistel project (expected module directories such as profile/, shaders/, seeds/, display/, presets/, ux/, content/, compat/, mods/, readers/)"
                     )));
                 }
                 stack.push((abs, rel));
@@ -825,7 +842,7 @@ pub fn validate_project_tree(project_dir: &Path) -> Result<ProjectTree> {
                         "kit.sig cannot be packaged by unsigned export; sign the exported archive separately".into(),
                     ));
                 }
-                if prefix.is_empty() && !matches!(name, "mistel.toml" | "kit.toml" | "compat.toml") {
+                if prefix.is_empty() && !matches!(name, "mistel.toml" | "kit.toml" | "compat.toml" | "tests.toml") {
                     return Err(Error::Value(format!(
                         "file {rel:?} is not a recognized root manifest or module entry"
                     )));
@@ -844,7 +861,7 @@ pub fn validate_project_tree(project_dir: &Path) -> Result<ProjectTree> {
     let mut total_unpacked = 0usize;
     for (rel, abs) in &file_paths {
         let meta = std::fs::metadata(abs).map_err(|e| io_error(abs, &e))?;
-        let single_limit = if is_manifest_or_tsv(rel) { MAX_MANIFEST_BYTES } else { MAX_UNPACKED_BYTES };
+        let single_limit = if is_manifest_or_tsv(rel) { pnk::max_entry_bytes(rel) } else { MAX_UNPACKED_BYTES };
         if meta.len() > single_limit as u64 {
             return Err(Error::Value(format!(
                 "{rel}: size {} bytes exceeds limit of {single_limit} bytes",
@@ -867,6 +884,11 @@ pub fn validate_project_tree(project_dir: &Path) -> Result<ProjectTree> {
             )));
         }
         contents.insert(rel.clone(), data);
+    }
+
+    if let Some(tests_bytes) = contents.remove("tests.toml") {
+        // `pnk-tests/1` lives beside the kit in the catalog and is never packed into `.pnk`.
+        pnk::parse_test_reports(&tests_bytes).map_err(|e| Error::Value(format!("tests.toml: {e}")))?;
     }
 
     let project = if let Some(mistel_bytes) = contents.remove("mistel.toml") {

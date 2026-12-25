@@ -1,9 +1,9 @@
 //! Parser and contract validator for `content/*.toml` (`mistel-content-patch/1`).
 
-use pnk_format::container::is_valid_entry_path;
-use pnk_format::manifest::{is_hex, opt_str, req_str};
-use pnk_format::{parse_strict_toml, validate_zero_game_data, PnkError};
+use pnk_format::{validate_zero_game_data, PnkError, MAX_PATH_BYTES};
 use toml::Value;
+
+use crate::toml_util::{is_hex, opt_str, parse_strict_toml, req_str};
 
 /// Deterministic merge layer classification for content recipes: `display` < `kit_content` < `mod`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -76,6 +76,17 @@ fn parse_layer_value(val: &Value, scope: &str) -> Result<ContentLayer, PnkError>
     })
 }
 
+/// Validates a relative content recipe target path, allowing `*` wildcards while rejecting
+/// traversal (`..`), absolute paths, backslashes, trailing dots, and invalid characters.
+fn is_valid_pattern_path(path: &str) -> bool {
+    if path.is_empty() || path.len() > MAX_PATH_BYTES {
+        return false;
+    }
+    path.split('/').all(|seg| {
+        !seg.is_empty() && !seg.ends_with('.') && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-*".contains(&b))
+    })
+}
+
 fn validate_recipe_target(target: &str, scope: &str) -> Result<(), PnkError> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
@@ -90,12 +101,12 @@ fn validate_recipe_target(target: &str, scope: &str) -> Result<(), PnkError> {
         .or_else(|| outer.strip_prefix("exefs:"))
         .or_else(|| outer.strip_prefix("sdcard:"))
         .unwrap_or(outer);
-    if !is_valid_entry_path(outer_path, false) {
+    if !is_valid_pattern_path(outer_path) {
         return Err(PnkError::new("path", format!("{}: unsafe recipe target path {:?}", scope, target)));
     }
     validate_zero_game_data(outer_path)?;
     if let Some(inner_path) = inner {
-        if !is_valid_entry_path(inner_path, false) {
+        if !is_valid_pattern_path(inner_path) {
             return Err(PnkError::new("path", format!("{}: unsafe inner target path {:?}", scope, inner_path)));
         }
         validate_zero_game_data(inner_path)?;
@@ -155,7 +166,11 @@ pub fn validate_content_recipe(path: &str, bytes: &[u8]) -> Result<ContentRecipe
                     format!("{}: content patch must specify `expect_format` or `expect_sha256`", scope),
                 ));
             }
-            if let Some(Value::Table(_)) = t.get("entries") {}
+            if let Some(entries_val) = t.get("entries") {
+                if !entries_val.is_table() {
+                    return Err(PnkError::new("schema:patch.entries", format!("{scope}: `entries` must be a table")));
+                }
+            }
             patches.push(ContentPatch { id, when, kind: kind.to_string(), target, expect_format, expect_sha256 });
         }
     }

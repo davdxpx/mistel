@@ -24,8 +24,12 @@ public final class PnkArchive {
     public static final int MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
     /** Maximum total unpacked bytes across all entries: 256 MiB. */
     public static final long MAX_UNPACKED_BYTES = 256L * 1024L * 1024L;
-    /** Maximum unpacked size for any single manifest, TOML, signature, or TSV entry: 16 MiB. */
+    /** Maximum unpacked size for any single TOML file, {@code kit.sig}, or {@code kit.cert}: 1 MiB. */
+    public static final int MAX_TOML_BYTES = 1024 * 1024;
+    /** Maximum unpacked size for any single manifest or TSV entry outside {@code shaders/}: 16 MiB. */
     public static final int MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
+    /** Maximum unpacked size for any single shader table ({@code shaders/**.tsv}): 64 MiB. */
+    public static final int MAX_TABLE_BYTES = 64 * 1024 * 1024;
     /** Maximum non-directory entries in a .pnk archive. */
     public static final int MAX_ENTRIES = 4096;
     /** Maximum UTF-8 byte length of any archive entry path. */
@@ -44,7 +48,7 @@ public final class PnkArchive {
     };
 
     private static final Set<String> FORBIDDEN_BASENAMES = new HashSet<>(Arrays.asList(
-            "prod.keys", "title.keys", "dev.keys"));
+            "prod.keys", "title.keys", "dev.keys", "main.npdm"));
 
     private final Map<String, byte[]> entries;
 
@@ -123,7 +127,7 @@ public final class PnkArchive {
                 throw new PnkException("path", "invalid entry path: " + e.name);
             }
             if (isForbiddenExtension(e.name)) {
-                throw new PnkException("path", "forbidden game or key file extension: " + e.name);
+                throw new PnkException("forbidden", "forbidden game or key file: " + e.name);
             }
             fileCount++;
             if (fileCount > MAX_ENTRIES) {
@@ -150,7 +154,7 @@ public final class PnkArchive {
         if (e.method == 0 && e.compressedSize != e.size) {
             throw new PnkException("zip", e.name + ": stored entry size mismatch");
         }
-        long singleLimit = isManifestOrTsv(e.name) ? MAX_MANIFEST_BYTES : MAX_UNPACKED_BYTES;
+        long singleLimit = maxEntryBytes(e.name);
         if (e.size < 0 || e.size > singleLimit) {
             throw new PnkException("size", e.name + ": exceeds unpacked limit of " + singleLimit + " bytes");
         }
@@ -167,8 +171,49 @@ public final class PnkArchive {
         return bytes;
     }
 
-    private static boolean isManifestOrTsv(String path) {
-        return "kit.sig".equals(path) || path.endsWith(".toml") || path.endsWith(".tsv");
+    /** Returns the per-entry unpacked byte limit matching {@code pnk-format}. */
+    public static long maxEntryBytes(String path) {
+        if ("kit.sig".equals(path) || "kit.cert".equals(path) || path.endsWith(".toml")) {
+            return MAX_TOML_BYTES;
+        }
+        if (isShaderTable(path)) {
+            return MAX_TABLE_BYTES;
+        }
+        if (path.endsWith(".tsv")) {
+            return MAX_MANIFEST_BYTES;
+        }
+        return MAX_UNPACKED_BYTES;
+    }
+
+    /** Returns true when {@code path} is a shader table under {@code shaders/}. */
+    public static boolean isShaderTable(String path) {
+        return path.startsWith("shaders/") && path.endsWith(".tsv");
+    }
+
+    /** Returns true when {@code name} is a valid file inside {@code compat/}. */
+    public static boolean isCompatFile(String name) {
+        if ("compat.tsv".equals(name)) {
+            return true;
+        }
+        if (!name.endsWith(".spv") || name.length() <= 4) {
+            return false;
+        }
+        String stem = name.substring(0, name.length() - 4);
+        for (int i = 0; i < stem.length(); i++) {
+            char c = stem.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Returns a copy of the raw bytes of {@code kit.cert}, or null when absent. */
+    public byte[] kitCert() {
+        byte[] b = entries.get("kit.cert");
+        return b == null ? null : b.clone();
     }
 
     /** Returns a copy of the raw bytes of {@code kit.toml}. */
@@ -224,7 +269,7 @@ public final class PnkArchive {
         });
         for (Map.Entry<String, byte[]> entry : entries.entrySet()) {
             String path = entry.getKey();
-            if ("kit.toml".equals(path) || "kit.sig".equals(path)) {
+            if ("kit.toml".equals(path) || "kit.sig".equals(path) || "kit.cert".equals(path)) {
                 continue;
             }
             String module = moduleForPath(path);
@@ -289,7 +334,11 @@ public final class PnkArchive {
             return null;
         }
         String head = path.substring(0, slash);
-        if (!"compat".equals(head) && KNOWN_MODULE_SET.contains(head)) {
+        String rest = path.substring(slash + 1);
+        if ("compat".equals(head)) {
+            return isCompatFile(rest) ? "compat" : null;
+        }
+        if (KNOWN_MODULE_SET.contains(head)) {
             return head;
         }
         return null;

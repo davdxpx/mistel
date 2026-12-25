@@ -127,6 +127,7 @@ profile_schema = 8
 shader_chain = 2
 engine_baseline = 4
 engine_holds = [{{ gate = "audio_pacing", reason = "Hold for host tick calibration" }}]
+needs = ["runtime.unity_modern", "compat.fix_table"]
 
 [game]
 program_id = "0100000000ABC000"
@@ -176,6 +177,8 @@ native_screen_fill = "full"
 fps_60 = "stable"
 audio = "clean"
 saves = "working"
+dual_screen_companion = "community"
+online_local = "local-only"
 
 [[device_reports]]
 device = "Conformance Handheld"
@@ -193,12 +196,30 @@ render_passes_avg = 14.0
 """,
     )
     write_lf(project / "profile/game.tsv", "title\t0100000000ABC000\nengine\tue4\n")
+    write_lf(project / "compat/compat.tsv", "kind\tkey\tvalue\n")
+    write_lf(
+        project / "tests.toml",
+        """format = "pnk-tests/1"
+
+[[device_reports]]
+device = "Conformance Handheld"
+soc = "Snapdragon 8 Gen 2"
+gpu = "Adreno (TM) 740"
+driver = "Turnip 25.0.0"
+game_version = "1.0.2"
+kit_version = "1.0.0"
+status = "playable"
+minutes = 12.0
+log = "https://example.invalid/conformance/1"
+tested_on = "2026-12-20"
+""",
+    )
     write_lf(
         project / "profile/runtime.toml",
         f"""format = "pnk-runtime/1"
 
 [engine]
-family = "ue4"
+family = "unity_modern"
 preset = "{runtime_preset}"
 
 [memory]
@@ -382,16 +403,20 @@ try:
     assert_eq("v1.abi.engineBaseline", rust_v1["abi"]["engineBaseline"], java_v1["abi"]["engineBaseline"])
     assert_eq("v1.abi.engineBaseline.expected", rust_v1["abi"]["engineBaseline"], 4)
     assert_eq("v1.abi.engineHoldsCount", len(rust_v1["abi"]["engineHolds"]), java_v1["abi"]["engineHoldsCount"])
+    assert_eq("v1.abi.needs", rust_v1["abi"]["needs"], java_v1["abi"]["needs"])
+    assert_eq("v1.abi.needs.expected", rust_v1["abi"]["needs"], ["runtime.unity_modern", "compat.fix_table"])
     assert_eq("v1.trustTier", rust_v1["trustTier"], java_v1["trustTier"])
     assert_eq("v1.trustTier==local_unsigned", rust_v1["trustTier"], "local_unsigned")
     assert_eq("v1.signatureStatus", rust_v1["signature"]["status"], java_v1["signatureStatus"])
     assert_eq("v1.capabilities", rust_v1["capabilities"], java_v1["capabilities"])
     assert_eq("v1.compat.status", rust_v1["compat"]["status"], java_v1["compat"]["status"])
     assert_eq("v1.compat.confidence", rust_v1["compat"]["confidence"], java_v1["compat"]["confidence"])
+    assert_eq("v1.compat.features", rust_v1["compat"]["features"], java_v1["compat"]["features"])
     assert_eq("v1.compat.tempCAvg", rust_v1["compat"]["tempCAvg"], java_v1["compat"]["tempCAvg"])
     assert_eq("v1.compat.powerWAvg", rust_v1["compat"]["powerWAvg"], java_v1["compat"]["powerWAvg"])
     assert_eq("v1.patches.hasRuntimeConfig", rust_v1["patches"]["hasRuntimeConfig"], java_v1["runtime"]["present"])
     assert_eq("v1.patches.runtimeEngineFamily", rust_v1["patches"]["runtimeEngineFamily"], java_v1["runtime"]["engineFamily"])
+    assert_eq("v1.patches.runtimeEngineFamily.expected", rust_v1["patches"]["runtimeEngineFamily"], "unity_modern")
     assert_eq("v1.patches.runtimePreset", rust_v1["patches"]["runtimePreset"], java_v1["runtime"]["enginePreset"])
     assert_eq("v1.patches.typedOpCount", rust_v1["patches"]["typedOpCount"], java_v1["patches"]["typedOpCount"])
     assert_eq("v1.patches.rawCutCount", rust_v1["patches"]["rawCutCount"], java_v1["patches"]["rawCutCount"])

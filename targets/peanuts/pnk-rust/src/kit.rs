@@ -9,11 +9,11 @@ use crate::extra::{
     parse_anchors_with_capabilities, parse_content_recipe, parse_screen_config, AnchorsManifest, ContentRecipeFile,
     ScreenConfig,
 };
-use crate::manifest::{parse_compat_report, parse_kit_manifest, CompatReport, KitManifest};
+use crate::manifest::{parse_compat_report, parse_kit_manifest, unknown_words, CompatReport, KitManifest};
 use crate::patches::{parse_patches_with_capabilities, PatchManifest};
 use crate::readers::parse_reader_spec_with_capabilities;
 use crate::resolve::{resolve_build_in, ResolvedBuild};
-use crate::runtime::{parse_runtime_config, RuntimeConfig};
+use crate::runtime::{parse_runtime_config, parse_runtime_toml, RuntimeConfig, RuntimeProfile};
 use crate::trust::{
     evaluate_capabilities, verify_kit_signature_with_cert, CapabilityDecision, KitVerification, TrustPolicy, TrustTier,
 };
@@ -27,10 +27,12 @@ pub struct PnkKit {
     pub capability_policy: CapabilityDecision,
     pub compat: Option<CompatReport>,
     pub runtime: Option<RuntimeConfig>,
+    pub runtime_profile: Option<RuntimeProfile>,
     pub patches: Option<PatchManifest>,
     pub anchors: Option<AnchorsManifest>,
     pub screen: Option<ScreenConfig>,
     pub content_recipes: Vec<ContentRecipeFile>,
+    pub unknown_words: Vec<String>,
 }
 
 impl PnkKit {
@@ -114,12 +116,14 @@ pub fn load(data: &[u8], policy: &TrustPolicy) -> Result<PnkKit, PnkError> {
     verify_modules(&container, &manifest)?;
     enforce_module_capabilities(&container, &manifest, verification.tier)?;
 
+    let newer = |e: PnkError| e.in_kit(&manifest.abi);
+
     let compat = match container.compat_toml() {
-        Some(bytes) => Some(parse_compat_report(bytes)?),
+        Some(bytes) => Some(parse_compat_report(bytes).map_err(newer)?),
         None => None,
     };
 
-    let runtime = match container.get("profile/runtime.toml") {
+    let (runtime, runtime_profile) = match container.get("profile/runtime.toml") {
         Some(bytes) => {
             if !manifest.capabilities.runtime_tuning {
                 return Err(PnkError::new(
@@ -127,37 +131,40 @@ pub fn load(data: &[u8], policy: &TrustPolicy) -> Result<PnkKit, PnkError> {
                     "archive contains profile/runtime.toml but capabilities.runtime_tuning is false",
                 ));
             }
-            Some(parse_runtime_config(bytes)?)
+            let cfg = parse_runtime_config(bytes).map_err(newer)?;
+            let prof = parse_runtime_toml(bytes).map_err(newer)?;
+            (Some(cfg), Some(prof))
         }
-        None => None,
+        None => (None, None),
     };
 
     let patches = match container.get("profile/patches.toml") {
-        Some(bytes) => Some(parse_patches_with_capabilities(bytes, &manifest.capabilities)?),
+        Some(bytes) => Some(parse_patches_with_capabilities(bytes, &manifest.capabilities).map_err(newer)?),
         None => None,
     };
 
     let anchors = match container.get("profile/anchors.toml") {
-        Some(bytes) => Some(parse_anchors_with_capabilities(bytes, &manifest.capabilities)?),
+        Some(bytes) => Some(parse_anchors_with_capabilities(bytes, &manifest.capabilities).map_err(newer)?),
         None => None,
     };
 
     let screen = match container.get("display/screen.toml") {
-        Some(bytes) => Some(parse_screen_config(bytes)?),
+        Some(bytes) => Some(parse_screen_config(bytes).map_err(newer)?),
         None => None,
     };
 
     let mut content_recipes = Vec::new();
     for (path, bytes) in &container.entries {
         if path.starts_with("content/") && path.ends_with(".toml") {
-            content_recipes.push(parse_content_recipe(path, bytes)?);
+            content_recipes.push(parse_content_recipe(path, bytes).map_err(newer)?);
         }
         if path.starts_with("readers/") && path.ends_with(".toml") {
-            let _ = parse_reader_spec_with_capabilities(bytes, &manifest.capabilities)?;
+            let _ = parse_reader_spec_with_capabilities(bytes, &manifest.capabilities).map_err(newer)?;
         }
     }
 
     let capability_policy = evaluate_capabilities(verification.tier, &manifest.capabilities);
+    let unknown = unknown_words(container.kit_toml(), container.compat_toml());
 
     Ok(PnkKit {
         container,
@@ -166,9 +173,11 @@ pub fn load(data: &[u8], policy: &TrustPolicy) -> Result<PnkKit, PnkError> {
         capability_policy,
         compat,
         runtime,
+        runtime_profile,
         patches,
         anchors,
         screen,
         content_recipes,
+        unknown_words: unknown,
     })
 }

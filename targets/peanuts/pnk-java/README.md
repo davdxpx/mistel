@@ -1,6 +1,6 @@
 # Java library for `.pnk`
 
-A zero-dependency, MIT-licensed Java 8 and Android API 33 reader and verifier for Peanuts Native Kit archives (`pnk/1`), matching the specification in [`../spec/pnk-1.md`](../spec/pnk-1.md) and the Rust implementation in [`../pnk-rust/`](../pnk-rust/).
+A zero-dependency, GPL-3.0-only Java 8 and Android API 33 reader and verifier for Peanuts Native Kit archives (`pnk/1`), matching the specification in [`../spec/pnk-1.md`](../spec/pnk-1.md) and the Rust implementation in [`../pnk-rust/`](../pnk-rust/).
 
 What it checks and exposes:
 
