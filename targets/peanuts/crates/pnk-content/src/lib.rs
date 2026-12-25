@@ -3,13 +3,18 @@
 #![deny(unsafe_code)]
 
 pub mod display;
+pub mod mod_kit;
 pub mod recipe;
 pub(crate) mod toml_util;
 
 pub use display::{parse_screen_config, ReplayRule, ScreenConfig, ScreenFillGrade};
+pub use mod_kit::{
+    format_port_tsv, parse_mod_manifest, parse_port_tsv, validate_romfs_only_path, CoopCompat, ModManifest, PortEntry,
+    PortManifest,
+};
 pub use recipe::{
-    parse_content_recipe, recipe_layers, validate_content_recipe, ContentLayer, ContentPatch, ContentRecipeFile,
-    ContentRecipeValidation,
+    parse_content_recipe, recipe_layers, validate_content_recipe, validate_content_recipe_with_scope, ContentLayer,
+    ContentPatch, ContentRecipeFile, ContentRecipeValidation, TargetScope,
 };
 
 #[cfg(test)]
@@ -113,5 +118,69 @@ target = "romfs:../../secret.json"
 expect_format = "json"
 "#;
         assert_eq!(validate_content_recipe("content/escape.toml", traversal_target).unwrap_err().code, "path");
+    }
+
+    #[test]
+    fn validates_mod_manifest_port_tsv_and_romfs_only_lock() {
+        let valid_mod = br#"format = "pnk-mod/1"
+id = "example-mod"
+name = "Example Mod"
+version = "1.0.0"
+title_id = "0100000000ABC000"
+port_level = 2
+romfs_only = true
+target_build_ids = ["A1B2C3D4E5F6071899AABBCCDDEEFF00"]
+coop_compat = "requires_same_mod"
+recipes = ["content/tracks.toml"]
+changelog = "Initial port."
+"#;
+        let mf = parse_mod_manifest(valid_mod).unwrap();
+        assert_eq!(mf.port_level, 2);
+        assert_eq!(mf.coop_compat, CoopCompat::RequiresSameMod);
+        assert!(mf.romfs_only);
+
+        let code_mod = br#"format = "pnk-mod/1"
+id = "bad-mod"
+name = "Bad Mod"
+version = "1.0.0"
+title_id = "0100000000ABC000"
+port_level = 1
+romfs_only = false
+"#;
+        assert_eq!(parse_mod_manifest(code_mod).unwrap_err().code, "policy:romfs_only");
+
+        let mod_exefs_recipe = br#"format = "mistel-content-patch/1"
+layer = "mod"
+
+[[patch]]
+id = "bad-code-target"
+kind = "json"
+target = "exefs:main"
+expect_format = "json"
+"#;
+        assert_eq!(
+            validate_content_recipe("content/mod.toml", mod_exefs_recipe).unwrap_err().code,
+            "policy:romfs_only"
+        );
+        for bad in ["skyline/plugins/test.nro", "romfs:sub/patch.ips", "romfs:../escape.json"] {
+            assert_eq!(validate_romfs_only_path(bad, "test").unwrap_err().code, "policy:romfs_only");
+        }
+
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let port = PortManifest {
+            port_id: "example-port".into(),
+            version: "2.0.0".into(),
+            port_level: 2,
+            recipe_sha256: sha.into(),
+            previous_version: Some("1.0.0".into()),
+            entries: vec![PortEntry {
+                romfs_path: "romfs:UI/Common.msbt".into(),
+                source_archive: "menu.sarc".into(),
+                sha256: sha.into(),
+            }],
+        };
+        let tsv = format_port_tsv(&port).unwrap();
+        let reparsed = parse_port_tsv(tsv.as_bytes()).unwrap();
+        assert_eq!(reparsed, port);
     }
 }

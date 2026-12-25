@@ -3,7 +3,17 @@
 use pnk_format::{validate_zero_game_data, PnkError, MAX_PATH_BYTES};
 use toml::Value;
 
+use crate::mod_kit::validate_romfs_only_path;
 use crate::toml_util::{is_hex, opt_str, parse_strict_toml, req_str};
+
+/// Allowed target scope when validating `mistel-content-patch/1` recipes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TargetScope {
+    #[default]
+    Any,
+    /// Hard data-only lock enforced for `pnk-mod/1` and `layer = "mod"` recipes.
+    RomfsOnly,
+}
 
 /// Deterministic merge layer classification for content recipes: `display` < `kit_content` < `mod`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -87,7 +97,7 @@ fn is_valid_pattern_path(path: &str) -> bool {
     })
 }
 
-fn validate_recipe_target(target: &str, scope: &str) -> Result<(), PnkError> {
+fn validate_recipe_target(target: &str, scope: &str, target_scope: TargetScope) -> Result<(), PnkError> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err(PnkError::new("schema:patch.target", format!("{}.target must be a non-empty string", scope)));
@@ -96,6 +106,13 @@ fn validate_recipe_target(target: &str, scope: &str) -> Result<(), PnkError> {
         Some((o, i)) => (o, Some(i)),
         None => (trimmed, None),
     };
+    if target_scope == TargetScope::RomfsOnly {
+        validate_romfs_only_path(outer, scope)?;
+        if let Some(inner_path) = inner {
+            validate_romfs_only_path(inner_path, scope)?;
+        }
+        return Ok(());
+    }
     let outer_path = outer
         .strip_prefix("romfs:")
         .or_else(|| outer.strip_prefix("exefs:"))
@@ -114,9 +131,13 @@ fn validate_recipe_target(target: &str, scope: &str) -> Result<(), PnkError> {
     Ok(())
 }
 
-/// Parses and validates one `content/*.toml` recipe file (`mistel-content-patch/1`), returning layer
-/// classification and parsed patch metadata.
-pub fn validate_content_recipe(path: &str, bytes: &[u8]) -> Result<ContentRecipeValidation, PnkError> {
+/// Parses and validates one `content/*.toml` recipe file (`mistel-content-patch/1`), enforcing
+/// `target_scope` (such as [`TargetScope::RomfsOnly`] for `pnk-mod/1` mods).
+pub fn validate_content_recipe_with_scope(
+    path: &str,
+    bytes: &[u8],
+    target_scope: TargetScope,
+) -> Result<ContentRecipeValidation, PnkError> {
     validate_zero_game_data(path)?;
     let doc = parse_strict_toml(bytes, "mistel-content-patch/1", path)?;
     let default_layer = match doc.get("layer") {
@@ -134,18 +155,27 @@ pub fn validate_content_recipe(path: &str, bytes: &[u8]) -> Result<ContentRecipe
             let t = item.as_table().ok_or_else(|| PnkError::new("schema:patch", "entry must be a table"))?;
             let id = req_str(t, "id", &scope)?.to_string();
             let when = opt_str(t, "when", &scope)?.map(str::to_string);
-            if let Some(v) = t.get("layer") {
-                let layer = parse_layer_value(v, &scope)?;
-                if !layers.contains(&layer) {
-                    layers.push(layer);
+            let effective_layer = match t.get("layer") {
+                Some(v) => {
+                    let layer = parse_layer_value(v, &scope)?;
+                    if !layers.contains(&layer) {
+                        layers.push(layer);
+                    }
+                    layer
                 }
-            }
+                None => default_layer,
+            };
             let kind = req_str(t, "kind", &scope)?;
             if !CONTENT_KINDS.contains(&kind) {
                 return Err(PnkError::new("schema:patch.kind", format!("unknown content patch kind {:?}", kind)));
             }
             let target = req_str(t, "target", &scope)?.to_string();
-            validate_recipe_target(&target, &scope)?;
+            let eff_scope = if target_scope == TargetScope::RomfsOnly || effective_layer == ContentLayer::Mod {
+                TargetScope::RomfsOnly
+            } else {
+                TargetScope::Any
+            };
+            validate_recipe_target(&target, &scope, eff_scope)?;
             let expect_format = opt_str(t, "expect_format", &scope)?.map(str::to_string);
             let expect_sha256 = match opt_str(t, "expect_sha256", &scope)? {
                 None => None,
@@ -175,6 +205,12 @@ pub fn validate_content_recipe(path: &str, bytes: &[u8]) -> Result<ContentRecipe
         }
     }
     Ok(ContentRecipeValidation { default_layer, layers, recipe: ContentRecipeFile { path: path.to_string(), patches } })
+}
+
+/// Parses and validates one `content/*.toml` recipe file (`mistel-content-patch/1`), returning layer
+/// classification and parsed patch metadata.
+pub fn validate_content_recipe(path: &str, bytes: &[u8]) -> Result<ContentRecipeValidation, PnkError> {
+    validate_content_recipe_with_scope(path, bytes, TargetScope::Any)
 }
 
 /// Parses one `content/*.toml` recipe file (`mistel-content-patch/1`).

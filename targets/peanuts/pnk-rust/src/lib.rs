@@ -71,7 +71,11 @@ pub use patches::{
     parse_byte_pattern, parse_hex_bytes, parse_patches, parse_patches_with_capabilities, AspectFormula, PatchManifest,
     PatchSite, RawCut, TypedPatch, TypedPatchOp,
 };
-pub use pnk_content::{recipe_layers, validate_content_recipe, ContentLayer, ContentRecipeValidation};
+pub use pnk_content::{
+    format_port_tsv, parse_mod_manifest, parse_port_tsv, recipe_layers, validate_content_recipe,
+    validate_content_recipe_with_scope, validate_romfs_only_path, ContentLayer, ContentRecipeValidation, CoopCompat,
+    ModManifest, PortEntry, PortManifest, TargetScope,
+};
 pub use pnk_format::{is_forbidden_entry, validate_zero_game_data, validate_zero_game_data_entries};
 pub use pnk_readers::{
     parse_reader_spec, parse_reader_spec_with_capabilities, ReaderCompression, ReaderContainerKind, ReaderEndian,
