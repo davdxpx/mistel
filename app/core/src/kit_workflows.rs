@@ -24,14 +24,14 @@ use crate::error::{io_error, read, write_atomic, Error, Result};
 use crate::profile_edit::{
     check_patches_bytes_against_dump, preview_typed_patch_op, upsert_typed_patch_op, PatchOpDraft, PatchesCheckReport,
 };
-use crate::project::load_project;
+use crate::project::load_project_manifest as load_project;
 use crate::toml_roundtrip::{
     ensure_table, parse_doc, render_doc, set_or_remove_bool, set_or_remove_in_nested_table, set_or_remove_int,
     set_or_remove_str, set_or_remove_value,
 };
 
 const VALID_PRESENT_INTERVALS: [&str; 2] = ["game", "display"];
-const VALID_AUDIO_CLOCKS: [&str; 3] = ["frames", "wall", "hybrid"];
+const VALID_AUDIO_CLOCKS: [&str; 4] = ["frames", "own", "wall", "hybrid"];
 const VALID_OPTION_SCOPES: [&str; 2] = ["restart", "live"];
 
 /// Editable Custom FPS settings backed by `profile/runtime.toml` (`[pacing]` + `[policies.host]`).
@@ -214,8 +214,8 @@ fn ensure_runtime_text(project_dir: &Path) -> Result<(std::path::PathBuf, String
 fn is_valid_option_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
-        && id.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
-        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && id.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn validate_fps_doc(doc: &FpsConfigDoc, errors: &mut Vec<String>, warnings: &mut Vec<String>) {
@@ -680,7 +680,7 @@ fn evaluate_rule_match(
         };
         let drv_hit = matches!(
             (rule.driver_id, drv_kind),
-            (Some(2), Some("turnip"))
+            (Some(2 | 18), Some("turnip"))
                 | (Some(8), Some("qualcomm"))
                 | (Some(26), Some("panvk"))
                 | (Some(10), Some("arm"))
@@ -719,7 +719,7 @@ pub fn preview_options_workflow(
     for (idx, opt) in doc.options.iter().enumerate() {
         let id = opt.id.trim();
         if !is_valid_option_id(id) {
-            errors.push(format!("options[{idx}].id {id:?} must match [a-z][a-z0-9_-]* (max 64 chars)"));
+            errors.push(format!("options[{idx}].id {id:?} must match [A-Za-z][A-Za-z0-9_-]* (max 64 chars)"));
         }
         if !ids.insert(id.to_string()) {
             errors.push(format!("duplicate option id {id:?}"));
@@ -743,9 +743,21 @@ pub fn preview_options_workflow(
     }
 
     for (idx, rule) in doc.driver_rules.iter().enumerate() {
-        if let Some(ref so) = rule.set_option.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if !ids.is_empty() && !ids.contains(*so) {
-                errors.push(format!("driver_rules[{idx}].set_option references unknown option {so:?}"));
+        if let Some(so) = rule.set_option.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            for token in so.split_whitespace() {
+                let entry = token.strip_prefix("option.").unwrap_or(token);
+                let opt_id = entry.split_once('=').map(|(k, _)| k.trim()).unwrap_or(entry);
+                if let Some((_, val)) = entry.split_once('=') {
+                    let v = val.trim().to_ascii_lowercase();
+                    if !matches!(v.as_str(), "on" | "off" | "true" | "false" | "1" | "0") {
+                        errors.push(format!(
+                            "driver_rules[{idx}].set_option value {val:?} must be on/off/true/false/1/0"
+                        ));
+                    }
+                }
+                if !ids.is_empty() && !ids.contains(opt_id) {
+                    errors.push(format!("driver_rules[{idx}].set_option references unknown option {token:?}"));
+                }
             }
         }
         if rule.recommend.is_none() && rule.set_option.is_none() && rule.set_policy.is_none() && rule.note.is_none() {
@@ -1539,6 +1551,9 @@ mod tests {
         assert_eq!(load_fps_config(&proj).unwrap().fps_modes, vec![30, 60, 120]);
         assert_eq!(load_fps_config(&proj).unwrap().audio_clock, "wall");
 
+        let own_clock = FpsConfigDoc { audio_clock: "own".into(), ..good };
+        assert!(preview_fps_config(&proj, &own_clock, None).unwrap().ok);
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1599,6 +1614,17 @@ mod tests {
                     group: Some("visuals".into()),
                     bind_patch_set: None,
                 },
+                GameOptionDoc {
+                    id: "EXAMPLE_OPT_FLAG".into(),
+                    label: "Example toggle".into(),
+                    description: "Allows uppercase option IDs used by real kits".into(),
+                    default: false,
+                    scope: "restart".into(),
+                    implies: None,
+                    needs: None,
+                    group: None,
+                    bind_patch_set: None,
+                },
             ],
             driver_rules: vec![DriverRuleDoc {
                 any: false,
@@ -1607,7 +1633,7 @@ mod tests {
                 driver_version_expr: vec![">=25.0.0".into()],
                 raw_terms: vec!["adreno7xx".into()],
                 recommend: Some("turnip".into()),
-                set_option: Some("sharp_mode".into()),
+                set_option: Some("sharp_mode=on option.EXAMPLE_OPT_FLAG=off".into()),
                 note: Some("Verified on Adreno 7xx".into()),
                 ..Default::default()
             }],

@@ -35,6 +35,12 @@ pub const ENGINE_BASELINE: u32 = 4;
 pub const MODULE_DIRS: [&str; 10] =
     ["profile", "shaders", "seeds", "display", "presets", "ux", "content", "compat", "mods", "readers"];
 
+/// Catalog repository-only root files allowed inside a kit directory (never packed into `.pnk` or `.mnmf`).
+pub const REPO_ONLY_FILES: [&str; 2] = ["README.md", "NOTES.tsv"];
+
+/// Catalog repository-only top-level directories allowed inside a kit directory (never packed into `.pnk` or `.mnmf`).
+pub const REPO_ONLY_DIRS: [&str; 1] = ["extra"];
+
 /// Source manifest format found on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -827,7 +833,7 @@ pub fn validate_project_tree(project_dir: &Path) -> Result<ProjectTree> {
                 if !is_valid_rel_path(&rel, false) {
                     return Err(Error::Value(format!("invalid project directory path {rel:?}")));
                 }
-                if prefix.is_empty() && !MODULE_DIRS.contains(&name) {
+                if prefix.is_empty() && !MODULE_DIRS.contains(&name) && !REPO_ONLY_DIRS.contains(&name) {
                     return Err(Error::Value(format!(
                         "unrecognized top-level directory {name:?} in Mistel project (expected module directories such as profile/, shaders/, seeds/, display/, presets/, ux/, content/, compat/, mods/, readers/)"
                     )));
@@ -841,6 +847,12 @@ pub fn validate_project_tree(project_dir: &Path) -> Result<ProjectTree> {
                     return Err(Error::Value(
                         "kit.sig cannot be packaged by unsigned export; sign the exported archive separately".into(),
                     ));
+                }
+                if prefix.is_empty() && REPO_ONLY_FILES.contains(&name) {
+                    continue;
+                }
+                if prefix.split('/').next().is_some_and(|top| !prefix.is_empty() && REPO_ONLY_DIRS.contains(&top)) {
+                    continue;
                 }
                 if prefix.is_empty() && !matches!(name, "mistel.toml" | "kit.toml" | "compat.toml" | "tests.toml") {
                     return Err(Error::Value(format!(
@@ -904,6 +916,38 @@ pub fn validate_project_tree(project_dir: &Path) -> Result<ProjectTree> {
     };
 
     Ok(ProjectTree { project, files: contents })
+}
+
+/// Reads only the project manifest (`mistel.toml` or legacy `kit.toml`) without walking or reading
+/// module payloads such as large `shaders/*.tsv` tables.
+pub fn load_project_manifest(project_dir: &Path) -> Result<MistelProject> {
+    let dir_meta = std::fs::symlink_metadata(project_dir).map_err(|e| io_error(project_dir, &e))?;
+    if !dir_meta.is_dir() {
+        return Err(Error::Value(format!("{} is not a directory", project_dir.display())));
+    }
+    let read_manifest = |path: &Path| -> Result<Vec<u8>> {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| io_error(path, &e))?;
+        if meta.file_type().is_symlink() {
+            return Err(Error::Value(format!("symbolic links are not allowed in Mistel projects: {}", path.display())));
+        }
+        if meta.len() > MAX_MANIFEST_BYTES as u64 {
+            return Err(Error::Value(format!(
+                "{}: size {} bytes exceeds limit of {MAX_MANIFEST_BYTES} bytes",
+                path.display(),
+                meta.len()
+            )));
+        }
+        read(path)
+    };
+    let mistel_path = project_dir.join("mistel.toml");
+    if mistel_path.is_file() {
+        return parse_mistel_project_bytes(&read_manifest(&mistel_path)?);
+    }
+    let kit_path = project_dir.join("kit.toml");
+    if kit_path.is_file() {
+        return parse_legacy_kit_project_bytes(&read_manifest(&kit_path)?);
+    }
+    Err(Error::Value(format!("Mistel project {} is missing mistel.toml (or legacy kit.toml)", project_dir.display())))
 }
 
 /// Loads and validates a Mistel project directory (`mistel.toml` or legacy `kit.toml`),
@@ -1654,6 +1698,35 @@ mod device_report_tests {
         let err = append_device_report(&dir, &bad).unwrap_err();
         assert_eq!(err.code(), Some("compat.invalid"));
         assert_eq!(std::fs::read_to_string(dir.join("compat.toml")).unwrap(), text);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn catalog_repo_only_sidecars_are_allowed_and_excluded_from_tree() {
+        let dir = std::env::temp_dir().join(format!("mistel-repo-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        init_blank(&dir, &ProjectInitOptions { title_id: Some("0100000000ABC000".into()), ..Default::default() })
+            .unwrap();
+        std::fs::write(dir.join("README.md"), "# Example kit\n").unwrap();
+        std::fs::write(dir.join("NOTES.tsv"), "version\tdate\tnote\n1.0.0\t2026-12-25\tInitial\n").unwrap();
+        std::fs::create_dir_all(dir.join("extra")).unwrap();
+        std::fs::write(dir.join("extra").join("helper.py"), "# helper\n").unwrap();
+
+        let tree = validate_project_tree(&dir).unwrap();
+        assert!(!tree.files.contains_key("README.md"));
+        assert!(!tree.files.contains_key("NOTES.tsv"));
+        assert!(!tree.files.keys().any(|k| k.starts_with("extra/")));
+
+        // Unrecognized directories like dist/ are still rejected.
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(dir.join("dist").join("out.bin"), b"x").unwrap();
+        assert!(validate_project_tree(&dir).is_err());
+        std::fs::remove_dir_all(dir.join("dist")).unwrap();
+
+        // Forbidden files inside extra/ are still rejected by zero-game-data checks.
+        std::fs::write(dir.join("extra").join("prod.keys"), b"secret").unwrap();
+        assert!(validate_project_tree(&dir).is_err());
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
