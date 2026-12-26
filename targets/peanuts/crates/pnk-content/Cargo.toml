@@ -10,5 +10,5 @@ repository = "https://github.com/davdxpx/mistel"
 publish = false
 
 [dependencies]
-pnk-format = { git = "https://github.com/davdxpx/pnk-crates", rev = "519dd5f7a20526a39713a3b2849a8f53b16aa28c" }
+pnk-format = { git = "https://github.com/davdxpx/pnk-crates", rev = "12cadd3c45d273026f555937e4b6d5879dfdf264" }
 toml = "0.8"

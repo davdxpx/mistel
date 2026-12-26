@@ -27,16 +27,39 @@ public final class RuntimeConfig {
     public static final class RuntimeMemory {
         public static final RuntimeMemory EMPTY = new RuntimeMemory(null, null, null, null);
 
+        private final Long memReserve;
+        private final Long memAlias;
+        private final Long sysResource;
         private final Long appPoolBytes;
         private final Long heapSizeBytes;
         private final Long stackSizeKb;
         private final String memMode;
 
         public RuntimeMemory(Long appPoolBytes, Long heapSizeBytes, Long stackSizeKb, String memMode) {
+            this(null, null, null, appPoolBytes, heapSizeBytes, stackSizeKb, memMode);
+        }
+
+        public RuntimeMemory(Long memReserve, Long memAlias, Long sysResource,
+                Long appPoolBytes, Long heapSizeBytes, Long stackSizeKb, String memMode) {
+            this.memReserve = memReserve;
+            this.memAlias = memAlias;
+            this.sysResource = sysResource;
             this.appPoolBytes = appPoolBytes;
             this.heapSizeBytes = heapSizeBytes;
             this.stackSizeKb = stackSizeKb;
             this.memMode = memMode;
+        }
+
+        public Long memReserve() {
+            return memReserve;
+        }
+
+        public Long memAlias() {
+            return memAlias;
+        }
+
+        public Long sysResource() {
+            return sysResource;
         }
 
         public Long appPoolBytes() {
@@ -64,7 +87,10 @@ public final class RuntimeConfig {
                 return false;
             }
             RuntimeMemory that = (RuntimeMemory) o;
-            return Objects.equals(appPoolBytes, that.appPoolBytes)
+            return Objects.equals(memReserve, that.memReserve)
+                    && Objects.equals(memAlias, that.memAlias)
+                    && Objects.equals(sysResource, that.sysResource)
+                    && Objects.equals(appPoolBytes, that.appPoolBytes)
                     && Objects.equals(heapSizeBytes, that.heapSizeBytes)
                     && Objects.equals(stackSizeKb, that.stackSizeKb)
                     && Objects.equals(memMode, that.memMode);
@@ -72,7 +98,7 @@ public final class RuntimeConfig {
 
         @Override
         public int hashCode() {
-            return Objects.hash(appPoolBytes, heapSizeBytes, stackSizeKb, memMode);
+            return Objects.hash(memReserve, memAlias, sysResource, appPoolBytes, heapSizeBytes, stackSizeKb, memMode);
         }
     }
 
@@ -128,6 +154,9 @@ public final class RuntimeConfig {
                 throw new PnkException("schema:memory.mem_mode", "unknown mem_mode: " + memMode);
             }
             memory = new RuntimeMemory(
+                    PnkUtf8.optNonNegLong(memTbl, "mem_reserve", "memory"),
+                    PnkUtf8.optNonNegLong(memTbl, "mem_alias", "memory"),
+                    PnkUtf8.optNonNegLong(memTbl, "sys_resource", "memory"),
                     PnkUtf8.optNonNegLong(memTbl, "app_pool_bytes", "memory"),
                     PnkUtf8.optNonNegLong(memTbl, "heap_size_bytes", "memory"),
                     PnkUtf8.optNonNegU32(memTbl, "stack_size_kb", "memory"),

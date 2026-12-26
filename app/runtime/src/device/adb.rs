@@ -4,6 +4,8 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -68,6 +70,66 @@ impl Program {
     }
 }
 
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+struct PipeCollector {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PipeCollector {
+    fn spawn<R: Read + Send + 'static>(mut reader: R) -> Self {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let buf_bg = Arc::clone(&buf);
+        let done_bg = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = buf_bg.lock() {
+                            guard.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+            done_bg.store(true, Ordering::Release);
+        });
+        Self {
+            buf,
+            done,
+            handle: Some(handle),
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    fn take_output(mut self) -> Vec<u8> {
+        if self.is_done() {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        } else {
+            // A detached grandchild (for example adb fork-server on Windows) may keep the write end open.
+            drop(self.handle.take());
+        }
+        self.buf.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+fn drain_pipes(out: PipeCollector, err: PipeCollector, grace: Duration) -> (Vec<u8>, Vec<u8>) {
+    let deadline = Instant::now() + grace;
+    while (!out.is_done() || !err.is_done()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (out.take_output(), err.take_output())
+}
+
 impl Adb for Program {
     fn run(&self, args: &[&str], input: Option<&[u8]>, limit: Duration) -> Result<Out, String> {
         let mut child = self
@@ -91,18 +153,8 @@ impl Adb for Program {
             }
             _ => None,
         };
-        let mut out = child.stdout.take().expect("piped");
-        let mut err = child.stderr.take().expect("piped");
-        let reader = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = out.read_to_end(&mut b);
-            b
-        });
-        let err_reader = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = err.read_to_string(&mut s);
-            s
-        });
+        let out_collector = PipeCollector::spawn(child.stdout.take().expect("piped"));
+        let err_collector = PipeCollector::spawn(child.stderr.take().expect("piped"));
         let end = Instant::now() + limit;
         let status = loop {
             if writer.as_ref().is_some_and(|w| w.is_finished()) {
@@ -132,10 +184,11 @@ impl Adb for Program {
         if let Some(Ok(Err(e))) = writer.take().map(|w| w.join()) {
             return Err(format!("adb took no input: {e}"));
         }
+        let (stdout, stderr_bytes) = drain_pipes(out_collector, err_collector, PIPE_DRAIN_GRACE);
         Ok(Out {
             ok: status.success(),
-            stdout: reader.join().unwrap_or_default(),
-            stderr: err_reader.join().unwrap_or_default(),
+            stdout,
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         })
     }
 }
@@ -777,5 +830,48 @@ mod tests {
         };
         assert_eq!(o.why(), "adb: device 'X' not found");
         assert_eq!(Out::default().why(), "adb gave no reason");
+    }
+
+    #[test]
+    fn pipe_collector_returns_output_when_pipe_stays_open() {
+        struct StuckPipe {
+            first: &'static [u8],
+            sent: bool,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+
+        impl Read for StuckPipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.sent {
+                    self.sent = true;
+                    let n = self.first.len().min(buf.len());
+                    buf[..n].copy_from_slice(&self.first[..n]);
+                    return Ok(n);
+                }
+                let _ = self.release.recv();
+                Ok(0)
+            }
+        }
+
+        let (tx_out, rx_out) = std::sync::mpsc::channel();
+        let (tx_err, rx_err) = std::sync::mpsc::channel();
+        let out = PipeCollector::spawn(StuckPipe {
+            first: b"List of devices attached\n",
+            sent: false,
+            release: rx_out,
+        });
+        let err = PipeCollector::spawn(StuckPipe {
+            first: b"",
+            sent: false,
+            release: rx_err,
+        });
+
+        let start = Instant::now();
+        let (stdout, stderr) = drain_pipes(out, err, Duration::from_millis(50));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(stdout, b"List of devices attached\n");
+        assert!(stderr.is_empty());
+        drop(tx_out);
+        drop(tx_err);
     }
 }

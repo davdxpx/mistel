@@ -436,7 +436,11 @@ pub fn parse_mistel_project_bytes(bytes: &[u8]) -> Result<MistelProject> {
                 shader_chain: opt_pos_u32(p_tbl, "shader_chain", "targets.peanuts")?,
                 engine_baseline: opt_pos_u32(p_tbl, "engine_baseline", "targets.peanuts")?,
                 engine_holds: parse_engine_holds(p_tbl, "targets.peanuts")?,
-                needs: opt_str_list(p_tbl, "needs", "targets.peanuts")?,
+                needs: {
+                    let needs = opt_str_list(p_tbl, "needs", "targets.peanuts")?;
+                    pnk::check_needs(&needs).map_err(|e| Error::Value(format!("targets.peanuts.needs: {e}")))?;
+                    needs
+                },
             });
         }
         if let Some(m_tbl) = opt_table(targets_tbl, "mnmf", "targets")? {
@@ -497,7 +501,11 @@ pub fn parse_legacy_kit_project_bytes(bytes: &[u8]) -> Result<MistelProject> {
         shader_chain: opt_pos_u32(abi_tbl, "shader_chain", "abi")?,
         engine_baseline: opt_pos_u32(abi_tbl, "engine_baseline", "abi")?,
         engine_holds: parse_engine_holds(abi_tbl, "abi")?,
-        needs: opt_str_list(abi_tbl, "needs", "abi")?,
+        needs: {
+            let needs = opt_str_list(abi_tbl, "needs", "abi")?;
+            pnk::check_needs(&needs).map_err(|e| Error::Value(format!("abi.needs: {e}")))?;
+            needs
+        },
     });
 
     let game_tbl = req_table(&doc, "game", "kit")?;

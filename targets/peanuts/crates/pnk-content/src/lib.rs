@@ -14,7 +14,7 @@ pub use mod_kit::{
 };
 pub use recipe::{
     parse_content_recipe, recipe_layers, validate_content_recipe, validate_content_recipe_with_scope, ContentLayer,
-    ContentPatch, ContentRecipeFile, ContentRecipeValidation, TargetScope,
+    ContentPatch, ContentRecipeFile, ContentRecipeValidation, ScaleFloatAction, TargetScope,
 };
 
 #[cfg(test)]
@@ -118,6 +118,44 @@ target = "romfs:../../secret.json"
 expect_format = "json"
 "#;
         assert_eq!(validate_content_recipe("content/escape.toml", traversal_target).unwrap_err().code, "path");
+
+        let scale_ok = br#"format = "mistel-content-patch/1"
+
+[[patch]]
+id = "turf-scale"
+kind = "byml"
+target = "romfs:Pack/Terrain.pack.zs!Param/*.byml"
+expect_format = "byml"
+
+[[patch.scale_float]]
+key = "Vegetation/*/Density"
+factor = 0.5
+min = 0.1
+max = 1.0
+expect_min = 0.5
+expect_max = 2.0
+inner_filter = "Param/Grass*.byml"
+"#;
+        let scaled = validate_content_recipe("content/turf.toml", scale_ok).unwrap();
+        assert_eq!(scaled.recipe.patches[0].scale_float.len(), 1);
+        assert_eq!(scaled.recipe.patches[0].scale_float[0].factor, 0.5);
+
+        let scale_wrong_kind = br#"format = "mistel-content-patch/1"
+
+[[patch]]
+id = "bad"
+kind = "msbt"
+target = "romfs:UI/Common.msbt"
+expect_format = "msbt"
+
+[[patch.scale_float]]
+key = "A"
+factor = 0.5
+"#;
+        assert_eq!(
+            validate_content_recipe("content/bad_scale.toml", scale_wrong_kind).unwrap_err().code,
+            "schema:patch.scale_float"
+        );
     }
 
     #[test]

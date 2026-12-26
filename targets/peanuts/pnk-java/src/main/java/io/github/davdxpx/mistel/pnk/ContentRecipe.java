@@ -245,10 +245,89 @@ public final class ContentRecipe {
                 if (t.containsKey("entries") && !(t.get("entries") instanceof Map)) {
                     throw new PnkException("schema:patch.entries", scope + ": `entries` must be a table");
                 }
+                if (t.containsKey("scale_float")) {
+                    validateScaleFloat(t.get("scale_float"), kind, scope);
+                }
                 patches.add(new Patch(id, when, kind, target, expectFormat, expectSha256));
             }
         }
         return new ContentRecipe(path, defaultLayer, patches);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void validateScaleFloat(Object raw, String kind, String scope) throws PnkException {
+        if (!"byml".equals(kind)) {
+            throw new PnkException("schema:patch.scale_float",
+                    scope + ": `scale_float` is only supported for kind = \"byml\", got: " + kind);
+        }
+        if (!(raw instanceof List)) {
+            throw new PnkException("schema:patch.scale_float", scope + ": `scale_float` must be an array");
+        }
+        List<?> arr = (List<?>) raw;
+        for (int i = 0; i < arr.size(); i++) {
+            String sScope = scope + ".scale_float[" + i + "]";
+            Object item = arr.get(i);
+            if (!(item instanceof Map)) {
+                throw new PnkException("schema:patch.scale_float", sScope + ": entry must be a table");
+            }
+            Map<String, Object> st = (Map<String, Object>) item;
+            PnkUtf8.reqStr(st, "key", sScope);
+            Double factor = optFiniteDouble(st, "factor", sScope);
+            if (factor == null) {
+                throw new PnkException("schema:patch.scale_float.factor", sScope + ": missing required `factor`");
+            }
+            if (factor.doubleValue() < 0.0) {
+                throw new PnkException("schema:patch.scale_float.factor", sScope + ": `factor` must be >= 0.0");
+            }
+            Double min = optFiniteDouble(st, "min", sScope);
+            Double max = optFiniteDouble(st, "max", sScope);
+            if (min != null && max != null && min.doubleValue() > max.doubleValue()) {
+                throw new PnkException("schema:patch.scale_float", sScope + ": `min` must be <= `max`");
+            }
+            optFiniteDouble(st, "expect", sScope);
+            Double expMin = optFiniteDouble(st, "expect_min", sScope);
+            Double expMax = optFiniteDouble(st, "expect_max", sScope);
+            if (expMin != null && expMax != null && expMin.doubleValue() > expMax.doubleValue()) {
+                throw new PnkException("schema:patch.scale_float",
+                        sScope + ": `expect_min` must be <= `expect_max`");
+            }
+            String innerFilter = PnkUtf8.optStr(st, "inner_filter", sScope);
+            if (innerFilter != null) {
+                String trimmed = innerFilter.trim();
+                if (trimmed.isEmpty()) {
+                    throw new PnkException("schema:patch.scale_float.inner_filter",
+                            sScope + ": `inner_filter` must not be empty");
+                }
+                if (!isValidPatternPath(trimmed)) {
+                    throw new PnkException("path", sScope + ": unsafe inner_filter path: " + trimmed);
+                }
+                if (PnkArchive.isForbiddenExtension(trimmed)) {
+                    throw new PnkException("forbidden",
+                            sScope + ": forbidden file in inner_filter: " + trimmed);
+                }
+            }
+        }
+    }
+
+    private static Double optFiniteDouble(Map<String, Object> t, String key, String scope) throws PnkException {
+        if (!t.containsKey(key)) {
+            return null;
+        }
+        Object v = t.get(key);
+        double d;
+        if (v instanceof Long) {
+            d = ((Long) v).doubleValue();
+        } else if (v instanceof Double) {
+            d = ((Double) v).doubleValue();
+        } else {
+            throw new PnkException("schema:patch.scale_float." + key,
+                    scope + ": `" + key + "` must be a finite number");
+        }
+        if (!Double.isFinite(d)) {
+            throw new PnkException("schema:patch.scale_float." + key,
+                    scope + ": `" + key + "` must be finite");
+        }
+        return Double.valueOf(d);
     }
 
     public String path() {

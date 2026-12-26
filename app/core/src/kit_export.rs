@@ -25,7 +25,7 @@ use crate::content_patch::recipe_layers;
 use crate::error::{io_error, write_atomic, Error, Result};
 use crate::kit_cert::inspect_kit_cert_bytes;
 use crate::kit_controls::check_kit_file;
-use crate::kit_verify::{verify_kit_bytes, KitVerifyReport};
+use crate::kit_verify::{validate_shader_artifact, verify_kit_bytes, KitVerifyReport};
 use crate::project::{ensure_output_outside_project, validate_project_tree, write_deterministic_zip};
 use crate::text::lines;
 
@@ -369,6 +369,9 @@ fn build_peanuts_kit_bytes_inner(
             .ok_or_else(|| Error::Value(format!("file {rel:?} does not belong to a recognized .pnk module")))?;
         if rel.starts_with("content/") && rel.ends_with(".toml") {
             ensure_known_recipe_layers(rel, data)?;
+        }
+        if rel.starts_with("shaders/") {
+            validate_shader_artifact(rel, data).map_err(Error::Value)?;
         }
         if rel.starts_with("ux/") && rel.ends_with(".pnc") {
             check_kit_file(data, &tree.project.title_id).map_err(|e| Error::Value(format!("{rel}: {e}")))?;

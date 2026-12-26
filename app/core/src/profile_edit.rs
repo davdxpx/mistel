@@ -10,8 +10,9 @@ use mncf::{Table, Value};
 use pnk::patches::{parse_patches, parse_patches_with_capabilities, PatchSite, TypedPatchOp};
 use pnk::{
     compile_profile_bin, parse_runtime_config, parse_runtime_toml, serialize_runtime_toml, verify_profile_bin,
-    Capabilities, RuntimeConfig, RuntimeProfile, ENGINE_FAMILIES, MEM_MODES,
+    Capabilities, RuntimeConfig, RuntimeProfile,
 };
+pub use pnk::{ENGINE_FAMILIES, MEM_MODES};
 use serde::{Deserialize, Serialize};
 use toml_edit as te;
 
@@ -33,6 +34,12 @@ pub struct RuntimeConfigDoc {
     pub engine_preset: Option<String>,
     #[serde(default)]
     pub mem_mode: Option<String>,
+    #[serde(default)]
+    pub mem_reserve: Option<u64>,
+    #[serde(default)]
+    pub mem_alias: Option<u64>,
+    #[serde(default)]
+    pub sys_resource: Option<u64>,
     #[serde(default)]
     pub app_pool_bytes: Option<u64>,
     #[serde(default)]
@@ -139,6 +146,9 @@ fn from_pnk_runtime(rc: &RuntimeConfig, baseline: Option<u32>, holds: Vec<Engine
         engine_family: rc.engine_family.clone(),
         engine_preset: rc.engine_preset.clone(),
         mem_mode: rc.memory.mem_mode.clone(),
+        mem_reserve: rc.memory.mem_reserve,
+        mem_alias: rc.memory.mem_alias,
+        sys_resource: rc.memory.sys_resource,
         app_pool_bytes: rc.memory.app_pool_bytes,
         heap_size_bytes: rc.memory.heap_size_bytes,
         stack_size_kb: rc.memory.stack_size_kb,
@@ -252,11 +262,23 @@ pub fn format_runtime_toml(doc: &RuntimeConfigDoc) -> Result<String> {
 
     let mem_mode = doc.mem_mode.as_deref().map(str::trim).filter(|s| !s.is_empty());
     if mem_mode.is_some()
+        || doc.mem_reserve.is_some()
+        || doc.mem_alias.is_some()
+        || doc.sys_resource.is_some()
         || doc.app_pool_bytes.is_some()
         || doc.heap_size_bytes.is_some()
         || doc.stack_size_kb.is_some()
     {
         out.push_str("\n[memory]\n");
+        if let Some(v) = doc.mem_reserve {
+            out.push_str(&format!("mem_reserve = {v}\n"));
+        }
+        if let Some(v) = doc.mem_alias {
+            out.push_str(&format!("mem_alias = {v}\n"));
+        }
+        if let Some(v) = doc.sys_resource {
+            out.push_str(&format!("sys_resource = {v}\n"));
+        }
         if let Some(v) = doc.app_pool_bytes {
             out.push_str(&format!("app_pool_bytes = {v}\n"));
         }
@@ -405,7 +427,15 @@ fn merge_runtime_toml(existing: &str, fresh: &str) -> Result<String> {
         out_root,
         new_root,
         &["memory"],
-        Some(&["app_pool_bytes", "heap_size_bytes", "stack_size_kb", "mem_mode"]),
+        Some(&[
+            "mem_reserve",
+            "mem_alias",
+            "sys_resource",
+            "app_pool_bytes",
+            "heap_size_bytes",
+            "stack_size_kb",
+            "mem_mode",
+        ]),
     );
     for section in ["gpu", "nvn", "host", "power"] {
         sync_table(out_root, new_root, &["policies", section], None);
@@ -552,6 +582,9 @@ fn op_label(op: &TypedPatchOp) -> &'static str {
         TypedPatchOp::DrsBound { .. } => "drs_bound",
         TypedPatchOp::ObsAnchor { .. } => "obs_anchor",
         TypedPatchOp::EngineRule { .. } => "engine_rule",
+        TypedPatchOp::FrameStep { .. } => "frame_step",
+        TypedPatchOp::CodeWord { .. } => "code_word",
+        TypedPatchOp::ObsAction { .. } => "obs_action",
         _ => "unknown",
     }
 }
@@ -1225,27 +1258,20 @@ pub fn set_runtime_doc_key(doc: &mut RuntimeConfigDoc, key_path: &str, value: &s
             }
             doc.mem_mode = if clear_opt { None } else { Some(value.to_string()) };
         }
+        "memory.mem_reserve" | "mem_reserve" => {
+            doc.mem_reserve = if clear_opt { None } else { Some(parse_u64_dec_or_hex(value, "mem_reserve")?) };
+        }
+        "memory.mem_alias" | "mem_alias" => {
+            doc.mem_alias = if clear_opt { None } else { Some(parse_u64_dec_or_hex(value, "mem_alias")?) };
+        }
+        "memory.sys_resource" | "sys_resource" => {
+            doc.sys_resource = if clear_opt { None } else { Some(parse_u64_dec_or_hex(value, "sys_resource")?) };
+        }
         "memory.app_pool_bytes" | "app_pool_bytes" => {
-            doc.app_pool_bytes = if clear_opt {
-                None
-            } else {
-                Some(
-                    value
-                        .parse::<u64>()
-                        .map_err(|_| Error::Value(format!("invalid integer {value:?} for app_pool_bytes")))?,
-                )
-            };
+            doc.app_pool_bytes = if clear_opt { None } else { Some(parse_u64_dec_or_hex(value, "app_pool_bytes")?) };
         }
         "memory.heap_size_bytes" | "heap_size_bytes" => {
-            doc.heap_size_bytes = if clear_opt {
-                None
-            } else {
-                Some(
-                    value
-                        .parse::<u64>()
-                        .map_err(|_| Error::Value(format!("invalid integer {value:?} for heap_size_bytes")))?,
-                )
-            };
+            doc.heap_size_bytes = if clear_opt { None } else { Some(parse_u64_dec_or_hex(value, "heap_size_bytes")?) };
         }
         "memory.stack_size_kb" | "stack_size_kb" => {
             doc.stack_size_kb = if clear_opt {
@@ -1333,6 +1359,15 @@ pub struct PatchOpDraft {
     pub params: BTreeMap<String, String>,
 }
 
+fn parse_u64_dec_or_hex(raw: &str, field: &str) -> Result<u64> {
+    let s = raw.trim();
+    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).map_err(|_| Error::Value(format!("invalid hex integer {raw:?} for {field}")))
+    } else {
+        s.parse::<u64>().map_err(|_| Error::Value(format!("invalid integer {raw:?} for {field}")))
+    }
+}
+
 fn parse_clean_hex_bytes(raw: &str, field: &str) -> Result<Vec<u8>> {
     let cleaned: String = raw.chars().filter(|c| !c.is_ascii_whitespace() && *c != '_').collect();
     if cleaned.is_empty() || cleaned.len() % 2 != 0 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1353,7 +1388,7 @@ pub fn preview_typed_patch_op(
     draft: &PatchOpDraft,
     dump_dir: Option<&Path>,
 ) -> Result<(String, PatchesCheckReport)> {
-    const VALID_OPS: [&str; 11] = [
+    const VALID_OPS: [&str; 14] = [
         "nop",
         "ret_const",
         "mov_imm",
@@ -1365,6 +1400,9 @@ pub fn preview_typed_patch_op(
         "drs_bound",
         "obs_anchor",
         "engine_rule",
+        "frame_step",
+        "code_word",
+        "obs_action",
     ];
     let op_name = draft.op.trim();
     if !VALID_OPS.contains(&op_name) {
@@ -1497,6 +1535,48 @@ pub fn preview_typed_patch_op(
         "engine_rule" => {
             entry.insert("rule_name", te::Item::Value(te::Value::from(p_str("rule_name", "default"))));
             entry.insert("expected_count", te::Item::Value(te::Value::from(p_i64("expected_count", 1))));
+        }
+        "frame_step" => {
+            entry.insert("mode", te::Item::Value(te::Value::from(p_str("mode", "vsync_hold"))));
+            if let Some(fps) = draft.params.get("target_fps").and_then(|s| s.parse::<i64>().ok()) {
+                entry.insert("target_fps", te::Item::Value(te::Value::from(fps)));
+            }
+            if let Some(hold) = draft.params.get("hold_vsyncs").and_then(|s| s.parse::<bool>().ok()) {
+                entry.insert("hold_vsyncs", te::Item::Value(te::Value::from(hold)));
+            }
+            if let Some(slot) = draft.params.get("state_slot").filter(|s| !s.trim().is_empty()) {
+                entry.insert("state_slot", te::Item::Value(te::Value::from(slot.trim())));
+            }
+        }
+        "code_word" => {
+            let replace_raw = p_str("replace", "");
+            let replace_bytes = parse_clean_hex_bytes(&replace_raw, "replace")?;
+            entry.insert("replace", te::Item::Value(te::Value::from(format_hex_spaced(&replace_bytes))));
+        }
+        "obs_action" => {
+            entry.insert("action", te::Item::Value(te::Value::from(p_str("action", "tls_float_scale"))));
+            entry.insert("reg", te::Item::Value(te::Value::from(p_str("reg", "x0"))));
+            if let Some(off) = draft.params.get("offset").and_then(|s| parse_u64_dec_or_hex(s, "offset").ok()) {
+                entry.insert("offset", te::Item::Value(te::Value::from(off as i64)));
+            }
+            if let Some(cnt) = draft.params.get("count").and_then(|s| s.parse::<i64>().ok()) {
+                entry.insert("count", te::Item::Value(te::Value::from(cnt)));
+            }
+            if let Some(stride) = draft.params.get("stride").and_then(|s| s.parse::<i64>().ok()) {
+                entry.insert("stride", te::Item::Value(te::Value::from(stride)));
+            }
+            if let Some(scale) = draft.params.get("scale").and_then(|s| s.parse::<f64>().ok()) {
+                entry.insert("scale", te::Item::Value(te::Value::from(scale)));
+            }
+            if let Some(min) = draft.params.get("min").and_then(|s| s.parse::<f64>().ok()) {
+                entry.insert("min", te::Item::Value(te::Value::from(min)));
+            }
+            if let Some(max) = draft.params.get("max").and_then(|s| s.parse::<f64>().ok()) {
+                entry.insert("max", te::Item::Value(te::Value::from(max)));
+            }
+            if let Some(anchor) = draft.params.get("anchor").filter(|s| !s.trim().is_empty()) {
+                entry.insert("anchor", te::Item::Value(te::Value::from(anchor.trim())));
+            }
         }
         _ => {}
     }
@@ -1668,6 +1748,9 @@ mod tests {
             engine_family: "ue4".to_string(),
             engine_preset: Some("ue4_lean_v1".to_string()),
             mem_mode: Some("standard".to_string()),
+            mem_reserve: None,
+            mem_alias: None,
+            sys_resource: None,
             app_pool_bytes: None,
             heap_size_bytes: None,
             stack_size_kb: None,
@@ -1936,6 +2019,9 @@ expect = "FF FF FF FF"
             engine_family: "ue4".to_string(),
             engine_preset: Some("ue4_lean_v1".to_string()),
             mem_mode: Some("large_pool".to_string()),
+            mem_reserve: Some(0x1_8000_0000),
+            mem_alias: Some(0x2_0000_0000),
+            sys_resource: Some(0x1_4000_0000),
             app_pool_bytes: Some(2_147_483_648),
             heap_size_bytes: None,
             stack_size_kb: Some(256),
@@ -1971,6 +2057,9 @@ expect = "FF FF FF FF"
         let raw_bin = std::fs::read(&bin_out).unwrap();
         let hdr = verify_profile_bin(&raw_bin).unwrap();
         assert_eq!(hdr.version, 1);
+        assert_eq!(hdr.mem_reserve, 0x1_8000_0000);
+        assert_eq!(hdr.mem_alias, 0x2_0000_0000);
+        assert_eq!(hdr.sys_resource, 0x1_4000_0000);
         assert_eq!(hdr.engine_baseline, 4);
         assert_eq!(hdr.title_id, "0100000000ABC000");
         assert_eq!(hdr.engine_preset, "ue4_lean_v1");

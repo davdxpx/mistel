@@ -9,7 +9,7 @@ import java.util.Objects;
 
 /**
  * One typed patch operation from {@code profile/patches.toml} ({@code patch-ops/1}).
- * Covers the closed 11-operation vocabulary defined in pnk/1 section 7.1. Immutable.
+ * Covers the closed 14-operation vocabulary defined in pnk/1 section 7.1. Immutable.
  */
 public final class PatchOp {
 
@@ -24,7 +24,10 @@ public final class PatchOp {
         ASPECT_FLOAT("aspect_float"),
         DRS_BOUND("drs_bound"),
         OBS_ANCHOR("obs_anchor"),
-        ENGINE_RULE("engine_rule");
+        ENGINE_RULE("engine_rule"),
+        FRAME_STEP("frame_step"),
+        CODE_WORD("code_word"),
+        OBS_ACTION("obs_action");
 
         private final String wireName;
 

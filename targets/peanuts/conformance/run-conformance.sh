@@ -127,7 +127,7 @@ profile_schema = 8
 shader_chain = 2
 engine_baseline = 4
 engine_holds = [{{ gate = "audio_pacing", reason = "Hold for host tick calibration" }}]
-needs = ["runtime.unity_modern", "compat.fix_table"]
+needs = ["nvn2.mesh", "nvn2.dlss", "kit.code_word"]
 
 [game]
 program_id = "0100000000ABC000"
@@ -223,6 +223,9 @@ family = "unity_modern"
 preset = "{runtime_preset}"
 
 [memory]
+mem_reserve = 6442450944
+mem_alias = 8589934592
+sys_resource = 5368709120
 mem_mode = "standard"
 
 [driver_overrides.turnip]
@@ -254,6 +257,33 @@ site = 0x30C0
 expect = "01 10 2E 1E"
 min_scale = 0.75
 max_scale = 1.0
+
+[[op]]
+id = "frame-step-hook"
+op = "frame_step"
+site = 0x4000
+expect = "1F 20 03 D5"
+mode = "vsync_hold"
+target_fps = 60
+hold_vsyncs = true
+
+[[op]]
+id = "startup-code-word"
+op = "code_word"
+site = 0x4100
+expect = "00 00 80 D2"
+replace = "20 00 80 D2"
+
+[[op]]
+id = "obs-scale"
+op = "obs_action"
+site = 0x4200
+expect = "E0 03 1F AA"
+action = "tls_float_scale"
+reg = "x19"
+offset = 0x20
+scale = 1.25
+load_adaptive = {{ metric = "gpu_ms", low = 10.0, high = 16.0, min_scale = 0.75 }}
 """,
     )
     write_lf(
@@ -271,6 +301,9 @@ summary = "Synthetic display resolution hook."
 """,
     )
     write_lf(project / "shaders/base/shader_map.tsv", base_shader)
+    (project / "shaders/base/shader_edits.bin").write_bytes(b"\x01\x02\x03\x04")
+    (project / "shaders/base/shader_edits_optional.bin").write_bytes(b"\x05\x06\x07\x08")
+    write_lf(project / "shaders/base/shader_first.tsv", "hash\n0123456789abcdef\n")
     write_lf(
         project / f"shaders/builds/{BUILD_LAYERED}/shader_map.tsv",
         "hash\tname\nfedcba9876543210\tdelta_ps\n",
@@ -320,6 +353,20 @@ id = "online-label"
 kind = "msbt"
 target = "romfs:UI/Common.msbt"
 expect_format = "msbt"
+
+[[patch]]
+id = "density-scale"
+kind = "byml"
+target = "romfs:Pack/Terrain.pack.zs!Param/*.byml"
+expect_format = "byml"
+
+[[patch.scale_float]]
+key = "Density"
+factor = 0.5
+min = 0.25
+max = 1.0
+expect_min = 0.5
+inner_filter = "Param/Grass*.byml"
 """,
     )
 
@@ -404,7 +451,7 @@ try:
     assert_eq("v1.abi.engineBaseline.expected", rust_v1["abi"]["engineBaseline"], 4)
     assert_eq("v1.abi.engineHoldsCount", len(rust_v1["abi"]["engineHolds"]), java_v1["abi"]["engineHoldsCount"])
     assert_eq("v1.abi.needs", rust_v1["abi"]["needs"], java_v1["abi"]["needs"])
-    assert_eq("v1.abi.needs.expected", rust_v1["abi"]["needs"], ["runtime.unity_modern", "compat.fix_table"])
+    assert_eq("v1.abi.needs.expected", rust_v1["abi"]["needs"], ["nvn2.mesh", "nvn2.dlss", "kit.code_word"])
     assert_eq("v1.trustTier", rust_v1["trustTier"], java_v1["trustTier"])
     assert_eq("v1.trustTier==local_unsigned", rust_v1["trustTier"], "local_unsigned")
     assert_eq("v1.signatureStatus", rust_v1["signature"]["status"], java_v1["signatureStatus"])

@@ -107,6 +107,8 @@ pub struct GameOptionDoc {
     #[serde(default = "default_restart_scope")]
     pub scope: String,
     #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
     pub implies: Option<String>,
     #[serde(default)]
     pub needs: Option<String>,
@@ -118,6 +120,16 @@ pub struct GameOptionDoc {
 
 fn default_restart_scope() -> String {
     "restart".to_string()
+}
+
+/// One structured action entry inside a `[[driver_rules]]` rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverActionDoc {
+    /// `"driver"`, `"option"`, or `"setting"`.
+    pub kind: String,
+    pub key: String,
+    pub value: String,
 }
 
 /// Editable driver/GPU rule (`[[driver_rules]]` in `profile/runtime.toml`).
@@ -139,6 +151,8 @@ pub struct DriverRuleDoc {
     #[serde(default)]
     pub gpu_device_mask: Option<String>,
     #[serde(default)]
+    pub features: BTreeMap<String, String>,
+    #[serde(default)]
     pub raw_terms: Vec<String>,
     #[serde(default)]
     pub recommend: Option<String>,
@@ -146,6 +160,8 @@ pub struct DriverRuleDoc {
     pub set_option: Option<String>,
     #[serde(default)]
     pub set_policy: Option<String>,
+    #[serde(default)]
+    pub actions: Vec<DriverActionDoc>,
     #[serde(default)]
     pub note: Option<String>,
 }
@@ -173,6 +189,8 @@ pub struct DriverRuleMatch {
     pub recommend: Option<String>,
     pub set_option: Option<String>,
     pub set_policy: Option<String>,
+    #[serde(default)]
+    pub actions: Vec<DriverActionDoc>,
     pub note: Option<String>,
 }
 
@@ -482,6 +500,7 @@ pub fn load_options_workflow(project_dir: &Path) -> Result<OptionsWorkflowDoc> {
                 description: read_opt_str(t, "description").unwrap_or_default(),
                 default: t.get("default").and_then(te::Item::as_value).and_then(te::Value::as_bool).unwrap_or(false),
                 scope: read_opt_str(t, "scope").unwrap_or_else(default_restart_scope),
+                value: read_opt_str(t, "value"),
                 implies: read_opt_str_or_joined(t, "implies"),
                 needs: read_opt_str_or_joined(t, "needs"),
                 group: read_opt_str(t, "group"),
@@ -493,6 +512,34 @@ pub fn load_options_workflow(project_dir: &Path) -> Result<OptionsWorkflowDoc> {
     if let Some(arr) = parsed.get("driver_rules").and_then(te::Item::as_array_of_tables) {
         for t in arr.iter() {
             let when = t.get("when").and_then(te::Item::as_table);
+            let mut features = BTreeMap::new();
+            if let Some(ft) = when.and_then(|w| w.get("features")).and_then(te::Item::as_table) {
+                for (fk, fv) in ft.iter() {
+                    if let Some(s) = fv.as_value().and_then(te::Value::as_str) {
+                        features.insert(fk.to_string(), s.to_string());
+                    }
+                }
+            }
+            let mut actions = Vec::new();
+            if let Some(acts) = t.get("actions").and_then(te::Item::as_array_of_tables) {
+                for at in acts.iter() {
+                    let kind = read_opt_str(at, "kind").unwrap_or_default();
+                    let (key, value) = match kind.as_str() {
+                        "driver" => ("driver".to_string(), read_opt_str(at, "value").unwrap_or_default()),
+                        "option" => (
+                            read_opt_str(at, "name").unwrap_or_default(),
+                            read_opt_str(at, "value").unwrap_or_default(),
+                        ),
+                        "setting" => {
+                            (read_opt_str(at, "key").unwrap_or_default(), read_opt_str(at, "value").unwrap_or_default())
+                        }
+                        _ => (String::new(), read_opt_str(at, "value").unwrap_or_default()),
+                    };
+                    if !kind.is_empty() {
+                        actions.push(DriverActionDoc { kind, key, value });
+                    }
+                }
+            }
             out.driver_rules.push(DriverRuleDoc {
                 any: when
                     .and_then(|w| w.get("any"))
@@ -505,10 +552,12 @@ pub fn load_options_workflow(project_dir: &Path) -> Result<OptionsWorkflowDoc> {
                 gpu_vendor: when.and_then(|w| read_opt_u32(w, "gpu_vendor")),
                 gpu_device: when.and_then(|w| read_opt_u32(w, "gpu_device")),
                 gpu_device_mask: when.and_then(|w| read_opt_str(w, "gpu_device_mask")),
+                features,
                 raw_terms: when.map(|w| read_str_vec(w, "raw_terms")).unwrap_or_default(),
                 recommend: read_opt_str(t, "recommend"),
                 set_option: read_opt_str(t, "set_option"),
                 set_policy: read_opt_str(t, "set_policy"),
+                actions,
                 note: read_opt_str(t, "note"),
             });
         }
@@ -552,6 +601,9 @@ fn apply_options_to_doc(existing: &str, doc: &OptionsWorkflowDoc) -> Result<Stri
             t.insert("description", te::Item::Value(te::Value::from(opt.description.trim())));
             t.insert("default", te::Item::Value(te::Value::from(opt.default)));
             t.insert("scope", te::Item::Value(te::Value::from(opt.scope.trim())));
+            if let Some(val) = opt.value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                t.insert("value", te::Item::Value(te::Value::from(val)));
+            }
             if let Some(imp) = opt.implies.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 t.insert("implies", te::Item::Value(te::Value::from(imp)));
             }
@@ -602,6 +654,14 @@ fn apply_options_to_doc(existing: &str, doc: &OptionsWorkflowDoc) -> Result<Stri
             if let Some(m) = rule.gpu_device_mask.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 when.insert("gpu_device_mask", te::Item::Value(te::Value::from(m)));
             }
+            if !rule.features.is_empty() {
+                let mut ft = te::Table::new();
+                ft.set_implicit(false);
+                for (fk, fv) in &rule.features {
+                    ft.insert(fk.trim(), te::Item::Value(te::Value::from(fv.trim())));
+                }
+                when.insert("features", te::Item::Table(ft));
+            }
             if !rule.raw_terms.is_empty() {
                 let mut a = te::Array::new();
                 for s in &rule.raw_terms {
@@ -618,6 +678,29 @@ fn apply_options_to_doc(existing: &str, doc: &OptionsWorkflowDoc) -> Result<Stri
             }
             if let Some(sp) = rule.set_policy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 t.insert("set_policy", te::Item::Value(te::Value::from(sp)));
+            }
+            if !rule.actions.is_empty() {
+                let mut acts = te::ArrayOfTables::new();
+                for act in &rule.actions {
+                    let mut at = te::Table::new();
+                    let kind = act.kind.trim();
+                    at.insert("kind", te::Item::Value(te::Value::from(kind)));
+                    match kind {
+                        "driver" => {
+                            at.insert("value", te::Item::Value(te::Value::from(act.value.trim())));
+                        }
+                        "option" => {
+                            at.insert("name", te::Item::Value(te::Value::from(act.key.trim())));
+                            at.insert("value", te::Item::Value(te::Value::from(act.value.trim())));
+                        }
+                        _ => {
+                            at.insert("key", te::Item::Value(te::Value::from(act.key.trim())));
+                            at.insert("value", te::Item::Value(te::Value::from(act.value.trim())));
+                        }
+                    }
+                    acts.push(at);
+                }
+                t.insert("actions", te::Item::ArrayOfTables(acts));
             }
             if let Some(note) = rule.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 t.insert("note", te::Item::Value(te::Value::from(note)));
@@ -698,6 +781,7 @@ fn evaluate_rule_match(
         recommend: rule.recommend.clone(),
         set_option: rule.set_option.clone(),
         set_policy: rule.set_policy.clone(),
+        actions: rule.actions.clone(),
         note: rule.note.clone(),
     }
 }
@@ -760,8 +844,52 @@ pub fn preview_options_workflow(
                 }
             }
         }
-        if rule.recommend.is_none() && rule.set_option.is_none() && rule.set_policy.is_none() && rule.note.is_none() {
-            warnings.push(format!("driver_rules[{idx}] has no recommend, set_option, set_policy, or note"));
+        for (act_idx, act) in rule.actions.iter().enumerate() {
+            match act.kind.as_str() {
+                "driver" => {
+                    if act.value.trim().is_empty() {
+                        errors.push(format!("driver_rules[{idx}].actions[{act_idx}]: driver value must not be empty"));
+                    }
+                }
+                "option" => {
+                    let opt_id = act.key.trim();
+                    if opt_id.is_empty() {
+                        errors.push(format!("driver_rules[{idx}].actions[{act_idx}]: option name must not be empty"));
+                    } else if !ids.is_empty() && !ids.contains(opt_id) {
+                        errors.push(format!("driver_rules[{idx}].actions[{act_idx}]: unknown option {opt_id:?}"));
+                    }
+                    let v = act.value.trim().to_ascii_lowercase();
+                    let matches_declared_val = doc.options.iter().any(|o| {
+                        o.id == opt_id && o.value.as_deref().is_some_and(|dv| dv.eq_ignore_ascii_case(act.value.trim()))
+                    });
+                    if !matches!(v.as_str(), "on" | "off" | "true" | "false" | "1" | "0") && !matches_declared_val {
+                        errors.push(format!(
+                            "driver_rules[{idx}].actions[{act_idx}]: option value {:?} must be on/off/true/false/1/0 or match option.value",
+                            act.value
+                        ));
+                    }
+                }
+                "setting" => {
+                    if act.key.trim().is_empty() || act.value.trim().is_empty() {
+                        errors.push(format!(
+                            "driver_rules[{idx}].actions[{act_idx}]: setting requires non-empty key and value"
+                        ));
+                    }
+                }
+                other => {
+                    errors.push(format!(
+                        "driver_rules[{idx}].actions[{act_idx}]: unknown action kind {other:?} (expected driver, option, or setting)"
+                    ));
+                }
+            }
+        }
+        if rule.recommend.is_none()
+            && rule.set_option.is_none()
+            && rule.set_policy.is_none()
+            && rule.actions.is_empty()
+            && rule.note.is_none()
+        {
+            warnings.push(format!("driver_rules[{idx}] has no recommend, set_option, set_policy, actions, or note"));
         }
     }
 
@@ -1598,6 +1726,7 @@ mod tests {
                     description: "Enable crisp scaling".into(),
                     default: true,
                     scope: "live".into(),
+                    value: None,
                     implies: None,
                     needs: None,
                     group: Some("visuals".into()),
@@ -1609,6 +1738,7 @@ mod tests {
                     description: "Pair sharp scaling with UI filter".into(),
                     default: false,
                     scope: "live".into(),
+                    value: Some("2".into()),
                     implies: Some("sharp_mode".into()),
                     needs: Some("sharp_mode".into()),
                     group: Some("visuals".into()),
@@ -1620,6 +1750,7 @@ mod tests {
                     description: "Allows uppercase option IDs used by real kits".into(),
                     default: false,
                     scope: "restart".into(),
+                    value: None,
                     implies: None,
                     needs: None,
                     group: None,
@@ -1631,9 +1762,14 @@ mod tests {
                 gpu_vendor: Some(0x5143),
                 driver_id: Some(2),
                 driver_version_expr: vec![">=25.0.0".into()],
+                features: BTreeMap::from([("bundled_query_wait_v3".into(), "1".into())]),
                 raw_terms: vec!["adreno7xx".into()],
                 recommend: Some("turnip".into()),
                 set_option: Some("sharp_mode=on option.EXAMPLE_OPT_FLAG=off".into()),
+                actions: vec![
+                    DriverActionDoc { kind: "option".into(), key: "crisp_ui".into(), value: "2".into() },
+                    DriverActionDoc { kind: "setting".into(), key: "res_preset".into(), value: "balanced".into() },
+                ],
                 note: Some("Verified on Adreno 7xx".into()),
                 ..Default::default()
             }],
@@ -1650,8 +1786,11 @@ mod tests {
         assert!(text.contains("# Keep me"));
         let reloaded = load_options_workflow(&proj).unwrap();
         assert_eq!(reloaded.options[0].id, "sharp_mode");
+        assert_eq!(reloaded.options[1].value.as_deref(), Some("2"));
         assert_eq!(reloaded.options[1].implies.as_deref(), Some("sharp_mode"));
         assert_eq!(reloaded.options[1].needs.as_deref(), Some("sharp_mode"));
+        assert_eq!(reloaded.driver_rules[0].features.get("bundled_query_wait_v3").map(String::as_str), Some("1"));
+        assert_eq!(reloaded.driver_rules[0].actions.len(), 2);
         assert_eq!(reloaded.driver_rules[0].driver_version_expr, vec![">=25.0.0".to_string()]);
         assert_eq!(reloaded.driver_rules[0].raw_terms, vec!["adreno7xx".to_string()]);
         assert_eq!(reloaded.display_policies.get("max_aniso").map(String::as_str), Some("8"));
