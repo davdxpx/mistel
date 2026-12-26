@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use gpui::{div, prelude::*, px, AnyElement, Context, Div, SharedString};
 use mistel_core::dump_link::DumpLinkState;
 use mistel_core::keystore::Keys;
+use mistel_core::kit_workflows::FpsConfigDoc;
 use mistel_core::profile_edit::{
     compile_runtime_profile, load_and_check_patches, load_runtime_profile, save_runtime_profile,
 };
@@ -994,6 +995,549 @@ fn render_tab_profile(
         );
     }
 
+    let dump_opt = proj.dump.path.as_ref().map(PathBuf::from);
+    let fps_present_val: &'static str = if app.state.projects_ui.fps_present_interval == "display" {
+        "display"
+    } else {
+        "game"
+    };
+    let fps_audio_val: &'static str = match app.state.projects_ui.fps_audio_clock.as_str() {
+        "own" => "own",
+        "wall" => "wall",
+        "hybrid" => "hybrid",
+        _ => "frames",
+    };
+
+    let build_fps_doc = |ui: &crate::state::ProjectsUiState| -> Result<FpsConfigDoc, String> {
+        let parse_u16 = |s: &str, name: &str| -> Result<u16, String> {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(0)
+            } else {
+                t.parse::<u16>()
+                    .map_err(|_| format!("{name} must be a whole number (0..=65535)"))
+            }
+        };
+        let mut modes = Vec::new();
+        for tok in ui
+            .fps_modes
+            .value
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            modes.push(
+                tok.parse::<u16>()
+                    .map_err(|_| format!("Invalid fps_modes entry {tok:?}"))?,
+            );
+        }
+        Ok(FpsConfigDoc {
+            fps_limit: parse_u16(&ui.fps_limit.value, "fps_limit")?,
+            fps_limit_max: parse_u16(&ui.fps_limit_max.value, "fps_limit_max")?,
+            fps_limit_min: parse_u16(&ui.fps_limit_min.value, "fps_limit_min")?,
+            fps_modes: modes,
+            present_interval: ui.fps_present_interval.clone(),
+            audio_clock: ui.fps_audio_clock.clone(),
+            ..FpsConfigDoc::default()
+        })
+    };
+
+    let mut fps_box = rule_box(p)
+        .p_4()
+        .gap_3()
+        .child(section_head_icon(
+            Some(Icon::Play),
+            "Custom FPS Workflow",
+            app.state.projects_ui.fps_report.as_ref().map(|rep| {
+                state_badge(
+                    if rep.ok { Fit::Ok } else { Fit::Bad },
+                    if rep.ok {
+                        if rep.written {
+                            "Saved"
+                        } else {
+                            "Valid"
+                        }
+                    } else {
+                        "Invalid"
+                    },
+                    p,
+                )
+                .into_any_element()
+            }),
+            p,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2p5()
+                .child(
+                    div()
+                        .w(px(110.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(p.ink3).child("fps_limit"))
+                        .child(render_text_field(
+                            "fps-limit-fld",
+                            &app.state.projects_ui.fps_limit,
+                            app.state.active_input == Some(InputId::ProjectsFpsLimit),
+                            Some(mono),
+                            None,
+                            p,
+                            focus_input(cx, InputId::ProjectsFpsLimit),
+                        )),
+                )
+                .child(
+                    div()
+                        .w(px(110.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(p.ink3).child("fps_limit_max"))
+                        .child(render_text_field(
+                            "fps-max-fld",
+                            &app.state.projects_ui.fps_limit_max,
+                            app.state.active_input == Some(InputId::ProjectsFpsMax),
+                            Some(mono),
+                            None,
+                            p,
+                            focus_input(cx, InputId::ProjectsFpsMax),
+                        )),
+                )
+                .child(
+                    div()
+                        .w(px(110.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(p.ink3).child("fps_limit_min"))
+                        .child(render_text_field(
+                            "fps-min-fld",
+                            &app.state.projects_ui.fps_limit_min,
+                            app.state.active_input == Some(InputId::ProjectsFpsMin),
+                            Some(mono),
+                            None,
+                            p,
+                            focus_input(cx, InputId::ProjectsFpsMin),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(150.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(p.ink3).child("fps_modes (CSV)"))
+                        .child(render_text_field(
+                            "fps-modes-fld",
+                            &app.state.projects_ui.fps_modes,
+                            app.state.active_input == Some(InputId::ProjectsFpsModes),
+                            Some(mono),
+                            None,
+                            p,
+                            focus_input(cx, InputId::ProjectsFpsModes),
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().text_color(p.ink3).child("present_interval"))
+                        .child(segment(
+                            "fps-present-seg",
+                            &[("game", "game"), ("display", "display")],
+                            fps_present_val,
+                            p,
+                            motion_mode,
+                            cx.listener_val(|this, val: &'static str, _, cx| {
+                                this.state.projects_ui.fps_present_interval = val.to_string();
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().text_color(p.ink3).child("audio_clock"))
+                        .child(segment(
+                            "fps-audio-seg",
+                            &[
+                                ("frames", "frames"),
+                                ("own", "own"),
+                                ("wall", "wall"),
+                                ("hybrid", "hybrid"),
+                            ],
+                            fps_audio_val,
+                            p,
+                            motion_mode,
+                            cx.listener_val(|this, val: &'static str, _, cx| {
+                                this.state.projects_ui.fps_audio_clock = val.to_string();
+                                cx.notify();
+                            }),
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(btn_icon(
+                    "fps-load-btn",
+                    Some(Icon::Refresh),
+                    "Load FPS",
+                    BtnVariant::Secondary,
+                    None,
+                    false,
+                    p,
+                    dm,
+                    mono,
+                    cx.listener({
+                        let pdir = pdir.clone();
+                        move |this, _, _, cx| {
+                            match studio::load_fps_config(&pdir) {
+                                Ok(doc) => {
+                                    this.state
+                                        .projects_ui
+                                        .fps_limit
+                                        .set_value(doc.fps_limit.to_string());
+                                    this.state
+                                        .projects_ui
+                                        .fps_limit_max
+                                        .set_value(doc.fps_limit_max.to_string());
+                                    this.state
+                                        .projects_ui
+                                        .fps_limit_min
+                                        .set_value(doc.fps_limit_min.to_string());
+                                    let modes_csv = doc
+                                        .fps_modes
+                                        .iter()
+                                        .map(|m| m.to_string())
+                                        .collect::<Vec<_>>()
+                                        .join(",");
+                                    this.state.projects_ui.fps_modes.set_value(modes_csv);
+                                    this.state.projects_ui.fps_present_interval =
+                                        doc.present_interval;
+                                    this.state.projects_ui.fps_audio_clock = doc.audio_clock;
+                                    this.state.set_toast(Fit::Ok, "Loaded FPS config");
+                                }
+                                Err(e) => this.state.set_toast(Fit::Bad, e.to_string()),
+                            }
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .child(btn_icon(
+                    "fps-preview-btn",
+                    Some(Icon::Eye),
+                    "Preview FPS",
+                    BtnVariant::Secondary,
+                    None,
+                    false,
+                    p,
+                    dm,
+                    mono,
+                    cx.listener({
+                        let pdir = pdir.clone();
+                        let dump_opt = dump_opt.clone();
+                        move |this, _, _, cx| {
+                            let mut doc = match build_fps_doc(&this.state.projects_ui) {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    this.state.set_toast(Fit::Bad, e);
+                                    cx.notify();
+                                    return;
+                                }
+                            };
+                            if let Ok(cur) = studio::load_fps_config(&pdir) {
+                                doc.fps_target = cur.fps_target;
+                                doc.fps_limit_present = cur.fps_limit_present;
+                                doc.fps_hold = cur.fps_hold;
+                                doc.fps_decouple = cur.fps_decouple;
+                                doc.fps_owned_default = cur.fps_owned_default;
+                                doc.fps_step_elapsed = cur.fps_step_elapsed;
+                                doc.audio_feeder_ring = cur.audio_feeder_ring;
+                            }
+                            match studio::preview_fps_config(&pdir, &doc, dump_opt.as_deref()) {
+                                Ok(rep) => {
+                                    let fit = if rep.ok { Fit::Ok } else { Fit::Bad };
+                                    this.state.set_toast(
+                                        fit,
+                                        if rep.ok {
+                                            "FPS preview valid".to_string()
+                                        } else {
+                                            format!("{} error(s) in FPS config", rep.errors.len())
+                                        },
+                                    );
+                                    this.state.projects_ui.fps_report = Some(rep);
+                                }
+                                Err(e) => this.state.set_toast(Fit::Bad, e.to_string()),
+                            }
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .child(btn_icon(
+                    "fps-save-btn",
+                    Some(Icon::Check),
+                    "Save FPS",
+                    BtnVariant::Primary,
+                    None,
+                    false,
+                    p,
+                    dm,
+                    mono,
+                    cx.listener({
+                        let pdir = pdir.clone();
+                        let dump_opt = dump_opt.clone();
+                        move |this, _, _, cx| {
+                            let mut doc = match build_fps_doc(&this.state.projects_ui) {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    this.state.set_toast(Fit::Bad, e);
+                                    cx.notify();
+                                    return;
+                                }
+                            };
+                            if let Ok(cur) = studio::load_fps_config(&pdir) {
+                                doc.fps_target = cur.fps_target;
+                                doc.fps_limit_present = cur.fps_limit_present;
+                                doc.fps_hold = cur.fps_hold;
+                                doc.fps_decouple = cur.fps_decouple;
+                                doc.fps_owned_default = cur.fps_owned_default;
+                                doc.fps_step_elapsed = cur.fps_step_elapsed;
+                                doc.audio_feeder_ring = cur.audio_feeder_ring;
+                            }
+                            match studio::save_fps_config(&pdir, &doc, dump_opt.as_deref()) {
+                                Ok(rep) => {
+                                    this.state.projects_ui.fps_report = Some(rep);
+                                    this.state.projects_ui.runtime_cfg =
+                                        load_runtime_profile(&pdir).ok();
+                                    refresh_export_preflight(this);
+                                    this.state
+                                        .set_toast(Fit::Ok, "Saved FPS settings round-trip-safely");
+                                }
+                                Err(e) => this.state.set_toast(Fit::Bad, e.to_string()),
+                            }
+                            cx.notify();
+                        }
+                    }),
+                )),
+        );
+
+    if let Some(rep) = &app.state.projects_ui.fps_report {
+        if let Some(pc) = &rep.patch_check {
+            fps_box = fps_box.child(kv_row(
+                "Patches Check",
+                format!(
+                    "ops={}, matched={}, failed={}, conflicts={}",
+                    pc.typed_op_count, pc.matched_count, pc.failed_count, pc.conflict_count
+                ),
+                mono,
+                p,
+            ));
+        }
+        for e in &rep.errors {
+            fps_box = fps_box.child(state_badge(Fit::Bad, e.clone(), p));
+        }
+        for w in &rep.warnings {
+            fps_box = fps_box.child(state_badge(Fit::Warn, w.clone(), p));
+        }
+    }
+    body = body.child(fps_box);
+
+    let mut opt_box = rule_box(p)
+        .p_4()
+        .gap_3()
+        .child(section_head_icon(
+            Some(Icon::Sparkles),
+            "Options, Driver Rules & Compat Audit",
+            app.state.projects_ui.options_report.as_ref().map(|rep| {
+                state_badge(
+                    if rep.ok { Fit::Ok } else { Fit::Bad },
+                    if rep.ok { "Valid" } else { "Invalid" },
+                    p,
+                )
+                .into_any_element()
+            }),
+            p,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(p.ink3).child("Target GPU"))
+                        .child(render_text_field(
+                            "opt-gpu-fld",
+                            &app.state.projects_ui.options_gpu,
+                            app.state.active_input == Some(InputId::ProjectsOptionsGpu),
+                            Some(mono),
+                            None,
+                            p,
+                            focus_input(cx, InputId::ProjectsOptionsGpu),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(p.ink3).child("Target Driver"))
+                        .child(render_text_field(
+                            "opt-driver-fld",
+                            &app.state.projects_ui.options_driver,
+                            app.state.active_input == Some(InputId::ProjectsOptionsDriver),
+                            Some(mono),
+                            None,
+                            p,
+                            focus_input(cx, InputId::ProjectsOptionsDriver),
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(btn_icon(
+                    "opt-preview-btn",
+                    Some(Icon::Eye),
+                    "Preview Options & Rules",
+                    BtnVariant::Secondary,
+                    None,
+                    false,
+                    p,
+                    dm,
+                    mono,
+                    cx.listener({
+                        let pdir = pdir.clone();
+                        move |this, _, _, cx| {
+                            let gpu = this.state.projects_ui.options_gpu.value.trim().to_string();
+                            let drv = this
+                                .state
+                                .projects_ui
+                                .options_driver
+                                .value
+                                .trim()
+                                .to_string();
+                            match studio::load_options_workflow(&pdir).and_then(|doc| {
+                                studio::preview_options_workflow(
+                                    &pdir,
+                                    &doc,
+                                    (!gpu.is_empty()).then_some(gpu.as_str()),
+                                    (!drv.is_empty()).then_some(drv.as_str()),
+                                )
+                            }) {
+                                Ok(rep) => {
+                                    this.state.projects_ui.options_report = Some(rep);
+                                }
+                                Err(e) => this.state.set_toast(Fit::Bad, e.to_string()),
+                            }
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .child(btn_icon(
+                    "compat-audit-btn",
+                    Some(Icon::Check),
+                    "Audit Compat Features",
+                    BtnVariant::Secondary,
+                    None,
+                    false,
+                    p,
+                    dm,
+                    mono,
+                    cx.listener({
+                        let pdir = pdir.clone();
+                        move |this, _, _, cx| {
+                            match studio::derive_compat_features(&pdir) {
+                                Ok(rep) => {
+                                    this.state.projects_ui.compat_features = Some(rep);
+                                }
+                                Err(e) => this.state.set_toast(Fit::Bad, e.to_string()),
+                            }
+                            cx.notify();
+                        }
+                    }),
+                )),
+        );
+
+    if let Some(rep) = &app.state.projects_ui.options_report {
+        let matched = rep.rule_matches.iter().filter(|m| m.matched).count();
+        opt_box = opt_box
+            .child(kv_row(
+                "Display Schema (pnk-display/1)",
+                if rep.display_schema_ok {
+                    "ok"
+                } else {
+                    "invalid"
+                },
+                mono,
+                p,
+            ))
+            .child(kv_row(
+                "GPU Group / Driver Kind",
+                format!(
+                    "{} / {}",
+                    rep.gpu_group.as_deref().unwrap_or("-"),
+                    rep.driver_kind.as_deref().unwrap_or("-")
+                ),
+                mono,
+                p,
+            ))
+            .child(kv_row(
+                "Matched Driver Rules",
+                format!("{matched} / {}", rep.rule_matches.len()),
+                mono,
+                p,
+            ));
+        for e in &rep.errors {
+            opt_box = opt_box.child(state_badge(Fit::Bad, e.clone(), p));
+        }
+        for w in &rep.warnings {
+            opt_box = opt_box.child(state_badge(Fit::Warn, w.clone(), p));
+        }
+    }
+    if let Some(cf) = &app.state.projects_ui.compat_features {
+        for (k, v) in &cf.derived {
+            let cur = cf.current.get(k).map(String::as_str).unwrap_or("(missing)");
+            opt_box = opt_box.child(kv_row(
+                format!("features.{k}"),
+                format!("derived={v} | compat.toml={cur}"),
+                mono,
+                p,
+            ));
+        }
+        for m in &cf.mismatches {
+            opt_box = opt_box.child(state_badge(Fit::Warn, m.clone(), p));
+        }
+    }
+    body = body.child(opt_box);
+
     div().size_full().min_h_0().flex().flex_col().child(body)
 }
 
@@ -1082,6 +1626,33 @@ pub fn sync_after_project_loaded(app: &mut MistelApp) {
     let pdir = PathBuf::from(&proj.project_dir);
     let dump_opt = proj.dump.path.as_ref().map(PathBuf::from);
     app.state.projects_ui.runtime_cfg = load_runtime_profile(&pdir).ok();
+    app.state.projects_ui.fps_report = None;
+    app.state.projects_ui.options_report = None;
+    app.state.projects_ui.compat_features = None;
+    app.state.projects_ui.screen_report = None;
+    if let Ok(fps) = studio::load_fps_config(&pdir) {
+        app.state
+            .projects_ui
+            .fps_limit
+            .set_value(fps.fps_limit.to_string());
+        app.state
+            .projects_ui
+            .fps_limit_max
+            .set_value(fps.fps_limit_max.to_string());
+        app.state
+            .projects_ui
+            .fps_limit_min
+            .set_value(fps.fps_limit_min.to_string());
+        let modes_csv = fps
+            .fps_modes
+            .iter()
+            .map(|m| m.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        app.state.projects_ui.fps_modes.set_value(modes_csv);
+        app.state.projects_ui.fps_present_interval = fps.present_interval;
+        app.state.projects_ui.fps_audio_clock = fps.audio_clock;
+    }
     app.state.projects_ui.patches_check = load_and_check_patches(&pdir, dump_opt.as_deref()).ok();
     app.state.projects_ui.export_preview = None;
     app.state.projects_ui.export_verify = None;

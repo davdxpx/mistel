@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use gpui::{div, prelude::*, px, Context, Div, SharedString};
 use mistel_core::error::write_atomic;
-use mistel_core::profile_edit::{load_and_check_patches, load_runtime_profile, save_patches_toml};
+use mistel_core::kit_workflows::AspectPatchDraft;
+use mistel_core::profile_edit::{
+    load_and_check_patches, load_runtime_profile, upsert_typed_patch_op, PatchOpDraft,
+};
 use mistel_runtime::studio;
 
 use crate::app::MistelApp;
@@ -63,24 +66,6 @@ fn is_non_text_file(path: &Path) -> bool {
     bytes.contains(&0) || std::str::from_utf8(&bytes).is_err()
 }
 
-fn toml_quote(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('"');
-    for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 fn patch_status_fit(status: &str) -> Fit {
     match status {
         "ok" | "matched" | "valid" => Fit::Ok,
@@ -104,64 +89,6 @@ fn normalize_patch_op(raw: &str) -> &'static str {
         "engine_rule" => "engine_rule",
         _ => "nop",
     }
-}
-
-fn build_patch_op_block(
-    id: &str,
-    op: &str,
-    module: &str,
-    offset_val: u64,
-    expect: &str,
-    note: &str,
-) -> String {
-    let mut block = String::new();
-    let clean_note = note.replace(['\r', '\n'], " ");
-    let clean_note = clean_note.trim();
-    if !clean_note.is_empty() {
-        block.push_str(&format!("# {clean_note}\n"));
-    }
-    block.push_str("[[op]]\n");
-    if !id.is_empty() {
-        block.push_str(&format!("id = {}\n", toml_quote(id)));
-    }
-    block.push_str(&format!("op = {}\n", toml_quote(op)));
-    if !module.is_empty() {
-        block.push_str(&format!("module = {}\n", toml_quote(module)));
-    }
-    block.push_str(&format!("site = 0x{offset_val:X}\n"));
-    if !expect.is_empty() {
-        block.push_str(&format!("expect = {}\n", toml_quote(expect)));
-    }
-    match op {
-        "nop" => block.push_str("count = 1\n"),
-        "ret_const" => block.push_str("value = 1\n"),
-        "mov_imm" => {
-            block.push_str("reg = \"w0\"\n");
-            block.push_str("value = 1\n");
-        }
-        "fmov_const" => {
-            block.push_str("reg = \"s0\"\n");
-            block.push_str("value = 1.0\n");
-        }
-        "branch_skip" => block.push_str("delta_insns = 1\n"),
-        "fps_interval" => block.push_str("mode = \"from_target_fps\"\n"),
-        "fps_step" => {
-            block.push_str("step_kind = \"dt_clamp\"\n");
-            block.push_str("target_fps = 60\n");
-        }
-        "aspect_float" => block.push_str("formula = \"ratio\"\n"),
-        "drs_bound" => {
-            block.push_str("min_scale = 0.5\n");
-            block.push_str("max_scale = 1.0\n");
-        }
-        "obs_anchor" => block.push_str("name = \"game.frame.present\"\n"),
-        "engine_rule" => {
-            block.push_str("rule_name = \"default\"\n");
-            block.push_str("expected_count = 1\n");
-        }
-        _ => {}
-    }
-    block
 }
 
 fn lang_label_for_rel(rel: &str) -> &'static str {
@@ -766,7 +693,9 @@ pub fn render_tab_patches(
                         .child(div().text_xs().text_color(p.ink3).child("Matched"))
                         .child(tag_chip(rep.matched_count.to_string(), mono, p))
                         .child(div().text_xs().text_color(p.ink3).child("Failed"))
-                        .child(tag_chip(rep.failed_count.to_string(), mono, p)),
+                        .child(tag_chip(rep.failed_count.to_string(), mono, p))
+                        .child(div().text_xs().text_color(p.ink3).child("Conflicts"))
+                        .child(tag_chip(rep.conflict_count.to_string(), mono, p)),
                 )
                 .child(
                     div()
@@ -828,6 +757,7 @@ pub fn render_tab_patches(
                             ("mov_imm", "mov_imm"),
                             ("branch_skip", "branch_skip"),
                             ("fps_interval", "fps_interval"),
+                            ("aspect_float", "aspect_float"),
                             ("obs_anchor", "obs_anchor"),
                         ],
                         active_op,
@@ -895,8 +825,59 @@ pub fn render_tab_patches(
                                 p,
                                 focus_input(cx, InputId::ProjectsPatchOffset),
                             )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_xs().text_color(p.ink3).child("Builds (CSV)"))
+                            .child(render_text_field(
+                                "patch-builds-fld",
+                                &app.state.projects_ui.patch_builds,
+                                app.state.active_input == Some(InputId::ProjectsPatchBuilds),
+                                Some(mono),
+                                None,
+                                p,
+                                focus_input(cx, InputId::ProjectsPatchBuilds),
+                            )),
                     ),
             )
+            .when(active_op == "aspect_float", |d| {
+                let f_val: &'static str = match app.state.projects_ui.patch_aspect_formula.as_str()
+                {
+                    "inv_ratio" => "inv_ratio",
+                    "width_px" => "width_px",
+                    "height_px" => "height_px",
+                    _ => "ratio",
+                };
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().text_color(p.ink3).child("Aspect Formula"))
+                        .child(segment(
+                            "patch-aspect-formula-seg",
+                            &[
+                                ("ratio", "ratio"),
+                                ("inv_ratio", "inv_ratio"),
+                                ("width_px", "width_px"),
+                                ("height_px", "height_px"),
+                            ],
+                            f_val,
+                            p,
+                            motion_mode,
+                            cx.listener_val(|this, val: &'static str, _, cx| {
+                                this.state.projects_ui.patch_aspect_formula = val.to_string();
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -959,7 +940,7 @@ pub fn render_tab_patches(
                     };
                     let offset_raw = this.state.projects_ui.patch_offset.value.trim();
                     let expect = this.state.projects_ui.patch_expect.value.trim().to_string();
-                    let note = this.state.projects_ui.patch_note.value.trim().to_string();
+                    let _note = this.state.projects_ui.patch_note.value.trim().to_string();
 
                     if id.is_empty() {
                         this.state
@@ -989,41 +970,52 @@ pub fn render_tab_patches(
                     }
 
                     let op_kind = normalize_patch_op(&this.state.projects_ui.patch_op_kind);
+                    let builds: Vec<String> = this
+                        .state
+                        .projects_ui
+                        .patch_builds
+                        .value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    let formula = this.state.projects_ui.patch_aspect_formula.clone();
 
-                    let block =
-                        build_patch_op_block(&id, op_kind, &module, offset_val, &expect, &note);
-                    let patches_path = pdir_add.join("profile").join("patches.toml");
-                    let existing = if patches_path.is_file() {
-                        match std::fs::read_to_string(&patches_path) {
-                            Ok(s) => s.replace("\r\n", "\n"),
-                            Err(e) => {
-                                this.state.set_toast(
-                                    Fit::Bad,
-                                    format!("Could not read profile/patches.toml: {e}"),
-                                );
-                                cx.notify();
-                                return;
-                            }
-                        }
+                    let res = if op_kind == "aspect_float" {
+                        let draft = AspectPatchDraft {
+                            id: Some(id.clone()),
+                            module: module.clone(),
+                            offset: offset_val,
+                            formula,
+                            builds,
+                            when: None,
+                            expect_hex: (!expect.is_empty()).then_some(expect),
+                        };
+                        studio::save_aspect_patch(&pdir_add, &draft, dump_add.as_deref()).and_then(
+                            |ar| {
+                                ar.patch_check.ok_or_else(|| {
+                                    mistel_core::Error::Value(
+                                        "aspect patch saved without check report".into(),
+                                    )
+                                })
+                            },
+                        )
                     } else {
-                        "format = \"patch-ops/1\"\n".to_string()
+                        let draft = PatchOpDraft {
+                            id: Some(id.clone()),
+                            op: op_kind.to_string(),
+                            module: module.clone(),
+                            offset: offset_val,
+                            builds,
+                            when: None,
+                            expect_hex: (!expect.is_empty()).then_some(expect),
+                            params: std::collections::BTreeMap::new(),
+                        };
+                        upsert_typed_patch_op(&pdir_add, &draft, dump_add.as_deref())
                     };
 
-                    let mut new_toml = if existing.trim().is_empty() {
-                        "format = \"patch-ops/1\"\n".to_string()
-                    } else {
-                        existing
-                    };
-                    if !new_toml.ends_with('\n') {
-                        new_toml.push('\n');
-                    }
-                    if !new_toml.ends_with("\n\n") {
-                        new_toml.push('\n');
-                    }
-                    new_toml.push_str(&block);
-
-                    let _ = std::fs::create_dir_all(pdir_add.join("profile"));
-                    match save_patches_toml(&pdir_add, &new_toml, dump_add.as_deref()) {
+                    match res {
                         Ok(rep) => {
                             let new_sel = rep.typed_op_count.checked_sub(1);
                             let valid = rep.valid;
@@ -1033,13 +1025,14 @@ pub fn render_tab_patches(
                             this.state.projects_ui.patch_id.set_value("");
                             this.state.projects_ui.patch_module.set_value("main");
                             this.state.projects_ui.patch_offset.set_value("");
+                            this.state.projects_ui.patch_builds.set_value("");
                             this.state.projects_ui.patch_expect.set_value("");
                             this.state.projects_ui.patch_note.set_value("");
                             this.state.projects_ui.patch_add_open = false;
                             this.state.reload_project_tree_now();
                             refresh_export_preflight(this);
                             let msg =
-                                format!("Appended {op_kind} rule '{id}' ({total} rule(s) total).");
+                                format!("Saved {op_kind} rule '{id}' ({total} rule(s) total).");
                             this.state.push_activity(
                                 if valid { Fit::Ok } else { Fit::Warn },
                                 "patches",
