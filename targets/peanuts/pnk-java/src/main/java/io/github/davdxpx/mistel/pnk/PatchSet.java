@@ -316,6 +316,154 @@ public final class PatchSet {
                 return new PatchOp(kind, id, module, builds, site, expect, when,
                         0, 0, 0f, null, 0, null, null, null, null, null, 0f, 0f, null, ruleName, expectedCount);
             }
+            case FRAME_STEP: {
+                PatchSite site = reqSite(t, scope);
+                byte[] expect = reqExpect(t, scope);
+                if (expect.length == 0 || expect.length % 4 != 0) {
+                    throw new PnkException("schema:op.expect",
+                            "frame_step expect length must be a positive multiple of 4 bytes");
+                }
+                String mode = PnkUtf8.reqStr(t, "mode", scope);
+                if (!("vsync_hold".equals(mode) || "elapsed_clock".equals(mode)
+                        || "interval_floor".equals(mode) || "fixed_step".equals(mode))) {
+                    throw new PnkException("schema:op.mode", "unsupported frame_step mode: " + mode);
+                }
+                Integer targetFps = null;
+                if (t.containsKey("target_fps")) {
+                    Object tv = t.get("target_fps");
+                    if (!(tv instanceof Long) || ((Long) tv).longValue() < 1L || ((Long) tv).longValue() > 240L) {
+                        throw new PnkException("schema:op.target_fps", "frame_step target_fps must be 1..=240");
+                    }
+                    targetFps = Integer.valueOf(((Long) tv).intValue());
+                }
+                if (t.containsKey("hold_vsyncs") && !(t.get("hold_vsyncs") instanceof Boolean)) {
+                    throw new PnkException("schema:op.hold_vsyncs", "frame_step hold_vsyncs must be a boolean");
+                }
+                String stateSlot = PnkUtf8.optStr(t, "state_slot", scope);
+                if (stateSlot != null && stateSlot.trim().isEmpty()) {
+                    throw new PnkException("schema:op.state_slot", "frame_step state_slot must be non-empty");
+                }
+                return new PatchOp(kind, id, module, builds, site, expect, when,
+                        0, 0, 0f, null, 0, mode, null, targetFps, null, null, 0f, 0f, stateSlot, null, 0L);
+            }
+            case CODE_WORD: {
+                PatchSite site = reqSite(t, scope);
+                if (site.kind() == PatchSite.Kind.OFFSET && (site.offset() % 4L) != 0L) {
+                    throw new PnkException("schema:op.site", "code_word site offset must be 4-byte aligned");
+                }
+                byte[] expect = reqExpect(t, scope);
+                if (expect.length < 4 || expect.length > 64 || expect.length % 4 != 0) {
+                    throw new PnkException("schema:op.expect",
+                            "code_word expect length must be 4..=64 bytes and a multiple of 4");
+                }
+                String replaceStr = PnkUtf8.reqStr(t, "replace", scope);
+                byte[] replace = PatchSite.parseHexBytes(replaceStr);
+                if (replace == null || replace.length % 4 != 0 || replace.length != expect.length) {
+                    throw new PnkException("schema:op.replace",
+                            "code_word replace must be hex bytes matching expect length (multiple of 4)");
+                }
+                return new PatchOp(kind, id, module, builds, site, expect, when,
+                        0, 0, 0f, null, 0, null, null, null, null, null, 0f, 0f, null, null, 0L);
+            }
+            case OBS_ACTION: {
+                PatchSite site = reqSite(t, scope);
+                if (site.kind() == PatchSite.Kind.OFFSET && (site.offset() % 4L) != 0L) {
+                    throw new PnkException("schema:op.site", "obs_action site offset must be 4-byte aligned");
+                }
+                byte[] expect = reqExpect(t, scope);
+                if (expect.length == 0 || expect.length % 4 != 0) {
+                    throw new PnkException("schema:op.expect",
+                            "obs_action expect length must be a positive multiple of 4 bytes");
+                }
+                String action = PnkUtf8.reqStr(t, "action", scope);
+                if (!("tls_float_scale".equals(action) || "array_clamp".equals(action)
+                        || "reg_float_scale".equals(action) || "mem_float_clamp".equals(action))) {
+                    throw new PnkException("schema:op.action", "unknown obs_action kind: " + action);
+                }
+                String reg = PnkUtf8.reqStr(t, "reg", scope);
+                long offset = 0L;
+                if (t.containsKey("offset")) {
+                    BigInteger n = PatchSite.parseInteger(t.get("offset"));
+                    if (n == null || n.signum() < 0 || n.compareTo(BigInteger.valueOf(0xFFFFFFFFL)) > 0) {
+                        throw new PnkException("schema:op.offset", "obs_action offset must be a non-negative u32");
+                    }
+                    offset = n.longValue();
+                }
+                if ("reg_float_scale".equals(action)) {
+                    if (!isRegInRange(reg, 's', 31)) {
+                        throw new PnkException("schema:op.reg",
+                                "obs_action reg_float_scale reg must be s0..s31, got: " + reg);
+                    }
+                    if (offset != 0L) {
+                        throw new PnkException("schema:op.offset",
+                                "obs_action reg_float_scale offset must be omitted or 0");
+                    }
+                } else if (!isRegInRange(reg, 'x', 28)) {
+                    throw new PnkException("schema:op.reg",
+                            "obs_action " + action + " reg must be x0..x28, got: " + reg);
+                }
+                if (t.containsKey("count")) {
+                    Object cv = t.get("count");
+                    if (!(cv instanceof Long) || ((Long) cv).longValue() < 1L || ((Long) cv).longValue() > 32L) {
+                        throw new PnkException("schema:op.count", "obs_action count must be 1..=32");
+                    }
+                }
+                if (t.containsKey("stride")) {
+                    Object sv = t.get("stride");
+                    if (!(sv instanceof Long) || ((Long) sv).longValue() < 4L || ((Long) sv).longValue() > 256L
+                            || (((Long) sv).longValue() % 4L) != 0L) {
+                        throw new PnkException("schema:op.stride",
+                                "obs_action stride must be 4..=256 and a multiple of 4");
+                    }
+                }
+                Float scale = t.containsKey("scale") ? Float.valueOf(reqF32(t, "scale", scope)) : null;
+                if (scale != null && scale.floatValue() <= 0.0f) {
+                    throw new PnkException("schema:op.scale", "obs_action scale must be > 0.0");
+                }
+                Float min = t.containsKey("min") ? Float.valueOf(reqF32(t, "min", scope)) : null;
+                Float max = t.containsKey("max") ? Float.valueOf(reqF32(t, "max", scope)) : null;
+                if (min != null && max != null && min.floatValue() > max.floatValue()) {
+                    throw new PnkException("schema:op.max", "obs_action requires min <= max");
+                }
+                if (("tls_float_scale".equals(action) || "reg_float_scale".equals(action)) && scale == null) {
+                    throw new PnkException("schema:op.scale", "obs_action " + action + " requires `scale`");
+                }
+                if (("array_clamp".equals(action) || "mem_float_clamp".equals(action))
+                        && scale == null && min == null && max == null) {
+                    throw new PnkException("schema:op.obs_action",
+                            "obs_action " + action + " requires at least one of scale, min, or max");
+                }
+                String anchor = PnkUtf8.optStr(t, "anchor", scope);
+                if (anchor != null && anchor.trim().isEmpty()) {
+                    throw new PnkException("schema:op.anchor", "obs_action anchor must be non-empty");
+                }
+                if (t.containsKey("load_adaptive")) {
+                    Object laObj = t.get("load_adaptive");
+                    if (!(laObj instanceof Map)) {
+                        throw new PnkException("schema:" + scope + ".load_adaptive",
+                                "load_adaptive must be a table");
+                    }
+                    Map<String, Object> la = (Map<String, Object>) laObj;
+                    String metric = PnkUtf8.reqStr(la, "metric", scope + ".load_adaptive");
+                    if (!("gpu_ms".equals(metric) || "frame_ms".equals(metric) || "fps_ratio".equals(metric))) {
+                        throw new PnkException("schema:" + scope + ".load_adaptive.metric",
+                                "unknown load_adaptive metric: " + metric);
+                    }
+                    float low = reqF32(la, "low", scope + ".load_adaptive");
+                    float high = reqF32(la, "high", scope + ".load_adaptive");
+                    float minScale = reqF32(la, "min_scale", scope + ".load_adaptive");
+                    if (low >= high) {
+                        throw new PnkException("schema:" + scope + ".load_adaptive",
+                                "load_adaptive requires low < high");
+                    }
+                    if (minScale <= 0.0f || minScale > 1.0f) {
+                        throw new PnkException("schema:" + scope + ".load_adaptive.min_scale",
+                                "load_adaptive min_scale must be in (0.0, 1.0]");
+                    }
+                }
+                return new PatchOp(kind, id, module, builds, site, expect, when,
+                        0, 0, 0f, reg, 0, action, null, null, null, null, 0f, 0f, anchor, null, offset);
+            }
             default:
                 throw new PnkException("schema:op", "unknown patch-ops/1 operation: " + opName);
         }

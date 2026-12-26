@@ -28,7 +28,7 @@ use crate::output::{
     Tone,
 };
 
-const PATCH_OPS: [&str; 11] = [
+const PATCH_OPS: [&str; 14] = [
     "nop",
     "ret_const",
     "mov_imm",
@@ -40,19 +40,12 @@ const PATCH_OPS: [&str; 11] = [
     "drs_bound",
     "obs_anchor",
     "engine_rule",
+    "frame_step",
+    "code_word",
+    "obs_action",
 ];
 
-const ENGINE_FAMILIES: [&str; 9] = [
-    "sead",
-    "unity_2018",
-    "unity_2020",
-    "ue4",
-    "ue5",
-    "monolith",
-    "re_engine",
-    "ktgl",
-    "custom",
-];
+use mistel_core::profile_edit::ENGINE_FAMILIES;
 
 const MEM_MODES: [&str; 3] = ["standard", "large_pool", "sparse_heavy"];
 
@@ -608,6 +601,11 @@ fn handle_project_info(args: &[&str], out: &OutputContext) -> ExitCode {
             )),
         ),
     ];
+    if let Some(ref p) = project.peanuts {
+        if !p.needs.is_empty() {
+            fields.push(("ABI Needs".to_string(), Cell::plain(p.needs.join(", "))));
+        }
+    }
     if let Some(ref marker) = project.game.romfs_marker {
         fields.push(("RomFS Marker".to_string(), Cell::plain(marker.as_str())));
     }
@@ -1680,6 +1678,30 @@ fn handle_profile_show(args: &[&str], out: &OutputContext) -> ExitCode {
             Cell::plain(doc.mem_mode.as_deref().unwrap_or("standard")),
         ),
         (
+            "memory.mem_reserve".to_string(),
+            Cell::plain(
+                doc.mem_reserve
+                    .map(|v| format!("{v} (0x{v:X})"))
+                    .unwrap_or_else(|| "-".to_string()),
+            ),
+        ),
+        (
+            "memory.mem_alias".to_string(),
+            Cell::plain(
+                doc.mem_alias
+                    .map(|v| format!("{v} (0x{v:X})"))
+                    .unwrap_or_else(|| "-".to_string()),
+            ),
+        ),
+        (
+            "memory.sys_resource".to_string(),
+            Cell::plain(
+                doc.sys_resource
+                    .map(|v| format!("{v} (0x{v:X})"))
+                    .unwrap_or_else(|| "-".to_string()),
+            ),
+        ),
+        (
             "memory.app_pool_bytes".to_string(),
             Cell::plain(
                 doc.app_pool_bytes
@@ -1881,26 +1903,39 @@ fn apply_profile_key(
                 Some(value.to_string())
             };
         }
+        "memory.mem_reserve" | "mem_reserve" => {
+            doc.mem_reserve = if clear_opt {
+                None
+            } else {
+                Some(parse_u64_dec_or_hex(value, "mem_reserve")?)
+            };
+        }
+        "memory.mem_alias" | "mem_alias" => {
+            doc.mem_alias = if clear_opt {
+                None
+            } else {
+                Some(parse_u64_dec_or_hex(value, "mem_alias")?)
+            };
+        }
+        "memory.sys_resource" | "sys_resource" => {
+            doc.sys_resource = if clear_opt {
+                None
+            } else {
+                Some(parse_u64_dec_or_hex(value, "sys_resource")?)
+            };
+        }
         "memory.app_pool_bytes" | "app_pool_bytes" => {
             doc.app_pool_bytes = if clear_opt {
                 None
             } else {
-                Some(
-                    value
-                        .parse::<u64>()
-                        .map_err(|_| format!("invalid integer {value:?} for app_pool_bytes"))?,
-                )
+                Some(parse_u64_dec_or_hex(value, "app_pool_bytes")?)
             };
         }
         "memory.heap_size_bytes" | "heap_size_bytes" => {
             doc.heap_size_bytes = if clear_opt {
                 None
             } else {
-                Some(
-                    value
-                        .parse::<u64>()
-                        .map_err(|_| format!("invalid integer {value:?} for heap_size_bytes"))?,
-                )
+                Some(parse_u64_dec_or_hex(value, "heap_size_bytes")?)
             };
         }
         "memory.stack_size_kb" | "stack_size_kb" => {
@@ -1971,6 +2006,16 @@ fn apply_profile_key(
         }
     }
     Ok(())
+}
+
+fn parse_u64_dec_or_hex(raw: &str, field: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).map_err(|_| format!("invalid hex integer {raw:?} for {field}"))
+    } else {
+        s.parse::<u64>()
+            .map_err(|_| format!("invalid integer {raw:?} for {field}"))
+    }
 }
 
 fn set_map_entry(map: &mut BTreeMap<String, String>, key: &str, value: &str) -> Result<(), String> {

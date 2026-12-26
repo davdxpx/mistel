@@ -2188,6 +2188,7 @@ pub struct ParsedContentPatch {
     pub expect_sha256: Option<String>,
     pub entries: BTreeMap<String, EntryPatchValue>,
     pub delete_keys: Vec<String>,
+    pub scale_float: Vec<pnk::ScaleFloatAction>,
 }
 
 /// One parsed `mistel-content-patch/1` TOML recipe document.
@@ -2518,6 +2519,66 @@ pub fn parse_recipe_bytes(source: &str, bytes: &[u8]) -> Result<ParsedRecipe> {
                     .ok_or_else(|| Error::Value(format!("{scope}: `delete` must be an array of strings")))?,
             };
 
+            let scale_float = match t.get("scale_float") {
+                None => Vec::new(),
+                Some(TomlValue::Array(arr)) => {
+                    if kind != PatchKind::Byml {
+                        return Err(Error::Value(format!(
+                            "{scope}: `scale_float` is only supported for kind = \"byml\""
+                        )));
+                    }
+                    let mut list = Vec::with_capacity(arr.len());
+                    for (s_idx, item) in arr.iter().enumerate() {
+                        let s_scope = format!("{scope}.scale_float[{s_idx}]");
+                        let st =
+                            item.as_table().ok_or_else(|| Error::Value(format!("{s_scope}: entry must be a table")))?;
+                        let key = st
+                            .get("key")
+                            .and_then(TomlValue::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| Error::Value(format!("{s_scope}: missing non-empty `key`")))?
+                            .to_string();
+                        let read_f64 = |name: &str| -> Result<Option<f64>> {
+                            match st.get(name) {
+                                None => Ok(None),
+                                Some(TomlValue::Float(f)) if f.is_finite() => Ok(Some(*f)),
+                                Some(TomlValue::Int(i)) => Ok(Some(*i as f64)),
+                                Some(_) => Err(Error::Value(format!("{s_scope}: `{name}` must be a finite number"))),
+                            }
+                        };
+                        let factor = read_f64("factor")?
+                            .ok_or_else(|| Error::Value(format!("{s_scope}: missing required `factor`")))?;
+                        if factor < 0.0 {
+                            return Err(Error::Value(format!("{s_scope}: `factor` must be >= 0.0")));
+                        }
+                        let min = read_f64("min")?;
+                        let max = read_f64("max")?;
+                        let expect = read_f64("expect")?;
+                        let expect_min = read_f64("expect_min")?;
+                        let expect_max = read_f64("expect_max")?;
+                        let inner_filter = st
+                            .get("inner_filter")
+                            .and_then(TomlValue::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        list.push(pnk::ScaleFloatAction {
+                            key,
+                            factor,
+                            min,
+                            max,
+                            expect,
+                            expect_min,
+                            expect_max,
+                            inner_filter,
+                        });
+                    }
+                    list
+                }
+                Some(_) => return Err(Error::Value(format!("{scope}: `scale_float` must be an array of tables"))),
+            };
+
             patches.push(ParsedContentPatch {
                 id,
                 source: source.to_string(),
@@ -2529,6 +2590,7 @@ pub fn parse_recipe_bytes(source: &str, bytes: &[u8]) -> Result<ParsedRecipe> {
                 expect_sha256,
                 entries,
                 delete_keys,
+                scale_float,
             });
         }
     }
@@ -3176,14 +3238,91 @@ fn apply_structured_patches_to_bytes(
                     tracker.record_write(target_label, &canonical, &patch.id, before, "null".to_string());
                     count += 1;
                 }
-                tracker.applied.push(AppliedRecipe {
-                    id: patch.id.clone(),
-                    source: patch.source.clone(),
-                    layer: patch.layer.as_str().to_string(),
-                    kind: patch.kind.as_str().to_string(),
-                    target: patch.target.clone(),
-                    entry_count: count,
-                });
+                for action in &patch.scale_float {
+                    if let Some(ref flt) = action.inner_filter {
+                        if !glob_match(flt, target_label) {
+                            continue;
+                        }
+                    }
+                    let (segs, _) = split_byml_path(&byml.root, &action.key);
+                    let mut matches = Vec::new();
+                    collect_byml_scale_targets(&mut byml.root, &segs, String::new(), &mut matches);
+                    if matches.is_empty() {
+                        tracker.record_skip(
+                            patch,
+                            "target-missing",
+                            format!("scale_float key {:?} matched no entries in {target_label}", action.key),
+                        );
+                        continue;
+                    }
+                    for (canonical, node) in matches {
+                        let Some(orig) = (match *node {
+                            BymlValue::Float(f) => Some(f64::from(f)),
+                            BymlValue::Double(d) => Some(d),
+                            _ => None,
+                        }) else {
+                            continue;
+                        };
+                        if let Some(exp) = action.expect {
+                            if (orig - exp).abs() > 1e-5 {
+                                tracker.record_skip(
+                                    patch,
+                                    "expect-mismatch",
+                                    format!("scale_float {canonical}: expected {exp}, found {orig}"),
+                                );
+                                continue;
+                            }
+                        }
+                        if let Some(lo) = action.expect_min {
+                            if orig < lo - 1e-5 {
+                                tracker.record_skip(
+                                    patch,
+                                    "expect-mismatch",
+                                    format!("scale_float {canonical}: {orig} below expect_min {lo}"),
+                                );
+                                continue;
+                            }
+                        }
+                        if let Some(hi) = action.expect_max {
+                            if orig > hi + 1e-5 {
+                                tracker.record_skip(
+                                    patch,
+                                    "expect-mismatch",
+                                    format!("scale_float {canonical}: {orig} above expect_max {hi}"),
+                                );
+                                continue;
+                            }
+                        }
+                        let mut scaled = orig * action.factor;
+                        if let Some(lo) = action.min {
+                            scaled = scaled.max(lo);
+                        }
+                        if let Some(hi) = action.max {
+                            scaled = scaled.min(hi);
+                        }
+                        let before = byml_value_display(node);
+                        match node {
+                            BymlValue::Float(f) => *f = scaled as f32,
+                            BymlValue::Double(d) => *d = scaled,
+                            _ => {}
+                        }
+                        let after = byml_value_display(node);
+                        tracker.record_write(target_label, &canonical, &patch.id, Some(before), after);
+                        count += 1;
+                    }
+                }
+                if count > 0
+                    || (patch.entries.is_empty() && patch.delete_keys.is_empty() && patch.scale_float.is_empty())
+                {
+                    tracker.applied.push(AppliedRecipe {
+                        id: patch.id.clone(),
+                        source: patch.source.clone(),
+                        layer: patch.layer.as_str().to_string(),
+                        kind: patch.kind.as_str().to_string(),
+                        target: patch.target.clone(),
+                        entry_count: count,
+                    });
+                }
             }
             Ok((byml.serialize()?, "byml"))
         }
@@ -3300,6 +3439,77 @@ fn apply_structured_patches_to_bytes(
     }
 }
 
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn collect_byml_scale_targets<'a>(
+    node: &'a mut BymlValue,
+    segs: &[&str],
+    prefix: String,
+    out: &mut Vec<(String, &'a mut BymlValue)>,
+) {
+    if segs.is_empty() {
+        out.push((prefix, node));
+        return;
+    }
+    let head = segs[0];
+    let rest = &segs[1..];
+    match node {
+        BymlValue::Hash(map) => {
+            if head.contains('*') {
+                for (k, v) in map.iter_mut() {
+                    if glob_match(head, k) {
+                        let next_prefix = if prefix.is_empty() { k.clone() } else { format!("{prefix}/{k}") };
+                        collect_byml_scale_targets(v, rest, next_prefix, out);
+                    }
+                }
+            } else if let Some(v) = map.get_mut(head) {
+                let next_prefix = if prefix.is_empty() { head.to_string() } else { format!("{prefix}/{head}") };
+                collect_byml_scale_targets(v, rest, next_prefix, out);
+            }
+        }
+        BymlValue::Array(items) => {
+            for (i, item) in items.iter_mut().enumerate() {
+                if head == "*" {
+                    let next_prefix = if prefix.is_empty() { format!("[{i}]") } else { format!("{prefix}[{i}]") };
+                    collect_byml_scale_targets(item, rest, next_prefix, out);
+                } else if let Ok(idx) = head.parse::<usize>() {
+                    if i == idx {
+                        let next_prefix = if prefix.is_empty() { format!("[{i}]") } else { format!("{prefix}[{i}]") };
+                        collect_byml_scale_targets(item, rest, next_prefix, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_byml_patch_leaves(prefix: &str, value: &BymlValue, out: &mut Vec<(String, BymlValue)>) {
     match value {
         BymlValue::Hash(map) if !map.is_empty() => {
@@ -3385,31 +3595,50 @@ pub fn merge_recipes(
         }
 
         let mut any_inner_modified = false;
-        for (member_path, member_patches) in grouped {
-            let Some(idx) = sarc.find_entry_index(&member_path) else {
+        for (member_pattern, member_patches) in grouped {
+            let matched_indices: Vec<usize> = if member_pattern.contains('*') {
+                sarc.entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        e.name.as_deref().is_some_and(|n| glob_match(&member_pattern, &normalize_archive_member(n)))
+                    })
+                    .map(|(i, _)| i)
+                    .collect()
+            } else {
+                sarc.find_entry_index(&member_pattern).into_iter().collect()
+            };
+            if matched_indices.is_empty() {
                 for patch in member_patches {
                     tracker.record_skip(
                         patch,
                         "target-missing",
-                        format!("archive member {member_path:?} not found in SARC"),
+                        format!("archive member {member_pattern:?} not found in SARC"),
                     );
                 }
                 continue;
-            };
-            let before_applied = tracker.applied.len();
-            let orig_member_bytes = sarc.entries[idx].data.clone();
-            let (patched_member, _) = apply_structured_patches_to_bytes(
-                &member_path,
-                &orig_member_bytes,
-                &input_sha256,
-                true,
-                &member_patches,
-                options,
-                &mut tracker,
-            )?;
-            if tracker.applied.len() > before_applied {
-                sarc.entries[idx].data = patched_member;
-                any_inner_modified = true;
+            }
+            for idx in matched_indices {
+                let member_name = sarc.entries[idx]
+                    .name
+                    .clone()
+                    .map(|n| normalize_archive_member(&n))
+                    .unwrap_or_else(|| member_pattern.clone());
+                let before_applied = tracker.applied.len();
+                let orig_member_bytes = sarc.entries[idx].data.clone();
+                let (patched_member, _) = apply_structured_patches_to_bytes(
+                    &member_name,
+                    &orig_member_bytes,
+                    &input_sha256,
+                    true,
+                    &member_patches,
+                    options,
+                    &mut tracker,
+                )?;
+                if tracker.applied.len() > before_applied {
+                    sarc.entries[idx].data = patched_member;
+                    any_inner_modified = true;
+                }
             }
         }
 
@@ -4704,5 +4933,89 @@ mod tests {
         assert!(text.contains("id = \"second\""));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn byml_scale_float_supports_wildcards_inner_filter_and_expect_guards() {
+        let make_byml = |density: f32, skip_val: f32| -> Vec<u8> {
+            let mut root = BTreeMap::new();
+            root.insert("Density".to_string(), BymlValue::Float(density));
+            root.insert("Other".to_string(), BymlValue::Float(skip_val));
+            BymlFile::new_hash(Endian::Little, 3, root).unwrap().serialize().unwrap()
+        };
+
+        let mut sarc = SarcArchive::new(Endian::Little);
+        sarc.add_entry("Param/GrassA.byml", make_byml(1.0, 2.0));
+        sarc.add_entry("Param/GrassB.byml", make_byml(1.6, 2.0));
+        sarc.add_entry("Param/Stone.byml", make_byml(1.0, 2.0));
+        let szs = compress_yaz0(&sarc.serialize().unwrap(), 0x2000, 0).unwrap();
+
+        let recipe = parse_recipe_bytes(
+            "content/turf.toml",
+            br#"format = "mistel-content-patch/1"
+
+[[patch]]
+id = "scale-grass"
+kind = "byml"
+target = "romfs:Pack/Terrain.pack.zs!Param/*.byml"
+expect_format = "byml"
+
+[[patch.scale_float]]
+key = "Density"
+factor = 0.5
+min = 0.6
+max = 1.0
+expect_min = 0.8
+expect_max = 2.0
+inner_filter = "Param/Grass*.byml"
+"#,
+        )
+        .unwrap();
+
+        let merged = merge_recipes(&szs, &[recipe], &MergeOptions::default()).unwrap();
+        assert!(merged.report.changed);
+        let (dec, _) = decompress_yaz0(&merged.bytes).unwrap();
+        let out_sarc = SarcArchive::parse(&dec).unwrap();
+
+        let a = BymlFile::parse(&out_sarc.entries[out_sarc.find_entry_index("Param/GrassA.byml").unwrap()].data)
+            .unwrap()
+            .list_entries();
+        let b = BymlFile::parse(&out_sarc.entries[out_sarc.find_entry_index("Param/GrassB.byml").unwrap()].data)
+            .unwrap()
+            .list_entries();
+        let stone = BymlFile::parse(&out_sarc.entries[out_sarc.find_entry_index("Param/Stone.byml").unwrap()].data)
+            .unwrap()
+            .list_entries();
+
+        // 1.0 * 0.5 = 0.5 -> clamped to min 0.6
+        assert!((a["Density"].parse::<f32>().unwrap() - 0.6).abs() < 1e-5);
+        // 1.6 * 0.5 = 0.8
+        assert!((b["Density"].parse::<f32>().unwrap() - 0.8).abs() < 1e-5);
+        // Stone excluded by inner_filter
+        assert!((stone["Density"].parse::<f32>().unwrap() - 1.0).abs() < 1e-5);
+        assert!((a["Other"].parse::<f32>().unwrap() - 2.0).abs() < 1e-5);
+
+        // Expect guard mismatch leaves value untouched
+        let mismatch_recipe = parse_recipe_bytes(
+            "content/bad.toml",
+            br#"format = "mistel-content-patch/1"
+
+[[patch]]
+id = "expect-fail"
+kind = "byml"
+target = "romfs:Pack/Terrain.pack.zs!Param/Stone.byml"
+expect_format = "byml"
+
+[[patch.scale_float]]
+key = "Density"
+factor = 0.25
+expect = 9.0
+"#,
+        )
+        .unwrap();
+        let mm = merge_recipes(&szs, &[mismatch_recipe], &MergeOptions::default()).unwrap();
+        assert!(!mm.report.changed);
+        assert_eq!(mm.report.skipped_recipes.len(), 1);
+        assert_eq!(mm.report.skipped_recipes[0].reason, "expect-mismatch");
     }
 }

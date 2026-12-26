@@ -69,7 +69,10 @@ Every directory except `kit.toml` and `profile/` is optional.
 │   │   ├── pso_pairs.tsv
 │   │   ├── shader_files.tsv
 │   │   ├── vk_delta.tsv
-│   │   └── pso_manifest.tsv
+│   │   ├── pso_manifest.tsv
+│   │   ├── shader_edits.bin          # Optional: non-empty binary shader edit rules
+│   │   ├── shader_edits_optional.bin # Optional: non-empty optional binary shader edit rules
+│   │   └── shader_first.tsv          # Optional: LF-only hex shader keys prioritized at startup
 │   └── builds/               # Per-version delta or standalone shader/PSO tables
 │       └── <build_id>/
 ├── seeds/                    # Optional: per-GPU/driver pipeline prewarm seeds
@@ -192,6 +195,7 @@ Optional Core v2 baseline fields in `[abi]`:
 
 - `engine_baseline`: optional positive integer (monotonic Core behavior epoch pinned across runtime and packer subsystems within the host app epoch window `[F .. E]`). The Peanuts app 0.3 has `F = 0` and `E = 4`; a kit above `E` gets only the gates up to `E`.
 - `engine_holds`: optional array of `{ gate = "...", reason = "..." }` tables pinning specific gates while staying on an updated `engine_baseline`.
+- `needs`: optional list of up to 32 unique feature names (`[a-z0-9]` segments joined by `.`, `-`, or `_`, max 64 bytes) required from the host runtime. Core v2 advertises `nvn2.mesh`, `nvn2.dlss`, and `kit.code_word` for mesh shaders, NVN2 stand-in upscaling, and startup `code_word` patches.
 
 `[game]` requires:
 
@@ -335,10 +339,15 @@ workaround = "Switch to Turnip or select the Safe Shadows preset."
 
 When `capabilities.runtime_tuning = true`, `profile/runtime.toml` MAY replace flat `profile/game.tsv` environment flags with `format = "pnk-runtime/1"`:
 
-- `[engine]`: required `family` (`"sead"`, `"unity_2018"`, `"unity_2020"`, `"ue4"`, `"ue5"`, `"monolith"`, `"re_engine"`, `"ktgl"`, `"custom"`) and optional `preset` (for example `"sead_lean_v1"`).
-- `[memory]`: optional `app_pool_bytes`, `heap_size_bytes`, `stack_size_kb`, and `mem_mode` (`"standard" | "large_pool" | "sparse_heavy"`).
+- `[engine]`: required `family` (`"sead"`, `"nintendo_sead"`, `"unity_2018"`, `"unity_2020"`, `"unity_modern"`, `"ue3"`, `"ue4"`, `"ue5"`, `"monolith"`, `"re_engine"`, `"ktgl"`, `"game_freak"`, `"platinum"`, `"dotnet_monogame"`, `"guest_vk_spirv"`, `"custom"`) and optional `preset` (for example `"sead_lean_v1"`).
+- `[memory]`: optional 64-bit `mem_reserve`, `mem_alias`, `sys_resource`, `app_pool_bytes`, `heap_size_bytes` (supporting Switch 2 pools above 4 GiB), `stack_size_kb`, and `mem_mode` (`"standard" | "large_pool" | "sparse_heavy"`).
 - `[policies.gpu]`, `[policies.nvn]`, `[policies.host]` (including `spin_budget_us`), `[policies.power]`: typed subsystem policies.
 - `[driver_overrides.<backend>]`: per-GPU-family overrides for `"turnip"`, `"qualcomm_stock"`, `"mali_stock"`, `"mali_panvk"`, or `"xclipse"`.
+- `[[driver_rules]]`: structured `when.features` predicates and multi-action `actions` (`driver`, `option`, `setting`).
+- `[[options]]`: player toggles with `scope` (`"live" | "restart"`), optional `value`, `implies`, `needs`, and `group`.
+- `[shader_hints]`: optional `fs_nan_zero`, `skip_layers`, `mesh_occlusion`, `mesh_prepass_cut`, and `mesh_vegetation_cut`.
+- `[resolution_presets]`: optional `scene_scale_palette`, `scene_output`, `res_preset`, `res_preset_from`, and `scene_scale`.
+- `[[romfs_substitute]]`: optional safe relative RomFS path substitutions.
 - `[legacy_env]`: tracked L1 debt escape hatch only.
 
 ## 7. Typed patch operations (`profile/patches.toml`, `patch-ops/1`)
@@ -347,7 +356,7 @@ When `capabilities.runtime_tuning = true`, `profile/runtime.toml` MAY replace fl
 
 Every operation specifies:
 
-- `op`: one of the 11 typed operation names below (inside `[[op]]` or `[[patch]]`).
+- `op`: one of the 14 typed operation names below (inside `[[op]]` or `[[patch]]`).
 - `id` (optional): unique identifier within `patches.toml`.
 - `module` (optional, default `"main"`): target module name (`main`, `sdk`, `subsdk0`..`subsdk9`).
 - `build` (optional): build version key or build ID, or `builds` array.
@@ -355,7 +364,7 @@ Every operation specifies:
 - `expect`: required non-empty hex byte string (for example `"68 12 00 B9"` or `"681200B9"`) checked against the original code bytes before writing. Any mismatch disables that patch with a diagnostic instead of patching blindly.
 - `when` (optional): condition or feature guard such as `"fps:60"` or `"screen_fill:active"`.
 
-### 7.1 Closed 11-operation vocabulary
+### 7.1 Closed 14-operation vocabulary
 
 | `op` | Required / specific parameters | Rewriter semantics and bounds |
 |---|---|---|
@@ -370,10 +379,13 @@ Every operation specifies:
 | `drs_bound` | `site`, `expect`, `min_scale` (`f32`), `max_scale` (`f32`) | Clamps dynamic resolution scale bounds (`0.0 < min_scale <= max_scale <= 4.0`). |
 | `obs_anchor` | `site`, `expect`, `name` (non-empty anchor name) | Registers a read-only observation site or named anchor; emits only the host's standard gate call. |
 | `engine_rule` | `rule_name` (non-empty string), `expected_count` (non-negative integer, optional `site`/`expect`) | Enables a built-in rewriter rule (for example `"unity_tsb"` or `"ue_malloc"`). |
+| `frame_step` | `site`, `expect`, `mode` (`"vsync_hold" \| "elapsed_clock" \| "interval_floor" \| "fixed_step"`), optional `target_fps` (`1..=240`), `hold_vsyncs`, `state_slot` | Installs a declarative vsync-based frame-step hook. |
+| `code_word` | aligned `site`, `expect` (4..=64 bytes, multiple of 4), `replace` (matching hex length) | Applies a verified startup code-word patch transaction (`kit.code_word`). |
+| `obs_action` | aligned `site`, `expect`, `action` (`"tls_float_scale" \| "array_clamp" \| "reg_float_scale" \| "mem_float_clamp"`), `reg`, optional `offset`, `count`, `stride`, `scale`, `min`, `max`, `anchor`, `load_adaptive` | Applies a generic, declarative option-bound observation action (float scaling via TLS copy or register, or array/memory float clamping). |
 
 ### 7.2 Gated raw code cuts (`[[raw_cut]]`)
 
-When a game requires custom multi-instruction machine code that cannot be expressed in the 11 typed operations, `patches.toml` MAY contain `[[raw_cut]]` entries:
+When a game requires custom multi-instruction machine code that cannot be expressed in the 14 typed operations, `patches.toml` MAY contain `[[raw_cut]]` entries:
 
 - `module` (optional, default `"main"`), `build` (optional), `site` (required), `expect` (required non-empty byte string), `bytes` (required non-empty byte string, multiple of 4 bytes on ARM64), `reason` (required non-empty explanation), `when` (optional).
 - `kit.toml` MUST declare `capabilities.raw_code_cuts = true`. Any `[[raw_cut]]` in a kit where `capabilities.raw_code_cuts` is `false` MUST be rejected at load time.
@@ -476,6 +488,8 @@ expect_format = "msbt"
 ```
 
 Supported `kind` values: `msbt`, `byml`, `aamp`, `bcsv`, `ue_locres`, `ue_ini`, `ue_umg`, `blyt`, `bfan`, `json`, `toml`, `yaml`.
+
+For `kind = "byml"` recipes targeting `outer!inner` SARC/Yaz0 archives (such as `.pack.zs` with wildcard member patterns), `[[patch.scale_float]]` scales matching floating-point keys declaratively with optional `min`/`max` clamping, `expect`/`expect_min`/`expect_max` guards, and `inner_filter` globs.
 
 Deterministic on-device merge order:
 1. `.pnk` `display/` UI layout recipes.

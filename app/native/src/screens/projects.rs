@@ -958,6 +958,45 @@ fn render_tab_profile(
                         .flex()
                         .flex_col()
                         .child(kv_row(
+                            "mem_reserve",
+                            doc.mem_reserve
+                                .map(|b| {
+                                    format!(
+                                        "{b} bytes (0x{b:X}, {:.2} GiB)",
+                                        b as f64 / 1_073_741_824.0
+                                    )
+                                })
+                                .unwrap_or_else(|| "default".to_string()),
+                            mono,
+                            p,
+                        ))
+                        .child(kv_row(
+                            "mem_alias",
+                            doc.mem_alias
+                                .map(|b| {
+                                    format!(
+                                        "{b} bytes (0x{b:X}, {:.2} GiB)",
+                                        b as f64 / 1_073_741_824.0
+                                    )
+                                })
+                                .unwrap_or_else(|| "default".to_string()),
+                            mono,
+                            p,
+                        ))
+                        .child(kv_row(
+                            "sys_resource",
+                            doc.sys_resource
+                                .map(|b| {
+                                    format!(
+                                        "{b} bytes (0x{b:X}, {:.2} GiB)",
+                                        b as f64 / 1_073_741_824.0
+                                    )
+                                })
+                                .unwrap_or_else(|| "default".to_string()),
+                            mono,
+                            p,
+                        ))
+                        .child(kv_row(
                             "app_pool_bytes",
                             doc.app_pool_bytes
                                 .map(|b| {

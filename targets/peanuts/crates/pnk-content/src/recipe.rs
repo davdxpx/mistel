@@ -45,8 +45,21 @@ impl ContentLayer {
     }
 }
 
+/// Declarative floating-point scaling action for `kind = "byml"` recipes (`[[patch.scale_float]]`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScaleFloatAction {
+    pub key: String,
+    pub factor: f64,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub expect: Option<f64>,
+    pub expect_min: Option<f64>,
+    pub expect_max: Option<f64>,
+    pub inner_filter: Option<String>,
+}
+
 /// One declarative content patch entry in `content/*.toml` (`mistel-content-patch/1`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ContentPatch {
     pub id: String,
     pub when: Option<String>,
@@ -54,17 +67,18 @@ pub struct ContentPatch {
     pub target: String,
     pub expect_format: Option<String>,
     pub expect_sha256: Option<String>,
+    pub scale_float: Vec<ScaleFloatAction>,
 }
 
 /// Parsed `content/*.toml` (`mistel-content-patch/1`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ContentRecipeFile {
     pub path: String,
     pub patches: Vec<ContentPatch>,
 }
 
 /// Full contract validation summary for one `content/*.toml` recipe file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ContentRecipeValidation {
     pub default_layer: ContentLayer,
     pub layers: Vec<ContentLayer>,
@@ -129,6 +143,110 @@ fn validate_recipe_target(target: &str, scope: &str, target_scope: TargetScope) 
         validate_zero_game_data(inner_path)?;
     }
     Ok(())
+}
+
+fn opt_finite_f64(t: &toml::map::Map<String, Value>, key: &str, scope: &str) -> Result<Option<f64>, PnkError> {
+    let Some(v) = t.get(key) else {
+        return Ok(None);
+    };
+    let num = match v {
+        Value::Float(f) => *f,
+        Value::Integer(i) => *i as f64,
+        _ => {
+            return Err(PnkError::new(
+                format!("schema:patch.scale_float.{key}"),
+                format!("{scope}: `{key}` must be a finite number"),
+            ));
+        }
+    };
+    if !num.is_finite() {
+        return Err(PnkError::new(
+            format!("schema:patch.scale_float.{key}"),
+            format!("{scope}: `{key}` must be finite"),
+        ));
+    }
+    Ok(Some(num))
+}
+
+fn parse_scale_float_list(
+    t: &toml::map::Map<String, Value>,
+    kind: &str,
+    scope: &str,
+    eff_scope: TargetScope,
+) -> Result<Vec<ScaleFloatAction>, PnkError> {
+    let Some(val) = t.get("scale_float") else {
+        return Ok(Vec::new());
+    };
+    if kind != "byml" {
+        return Err(PnkError::new(
+            "schema:patch.scale_float",
+            format!("{scope}: `scale_float` is only supported for kind = \"byml\", got {kind:?}"),
+        ));
+    }
+    let arr = val
+        .as_array()
+        .ok_or_else(|| PnkError::new("schema:patch.scale_float", format!("{scope}: `scale_float` must be an array")))?;
+    let mut actions = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let s_scope = format!("{scope}.scale_float[{idx}]");
+        let st = item
+            .as_table()
+            .ok_or_else(|| PnkError::new("schema:patch.scale_float", format!("{s_scope}: entry must be a table")))?;
+        let key = req_str(st, "key", &s_scope)?.to_string();
+        let factor = opt_finite_f64(st, "factor", &s_scope)?.ok_or_else(|| {
+            PnkError::new("schema:patch.scale_float.factor", format!("{s_scope}: missing required `factor`"))
+        })?;
+        if factor < 0.0 {
+            return Err(PnkError::new(
+                "schema:patch.scale_float.factor",
+                format!("{s_scope}: `factor` must be >= 0.0"),
+            ));
+        }
+        let min = opt_finite_f64(st, "min", &s_scope)?;
+        let max = opt_finite_f64(st, "max", &s_scope)?;
+        if let (Some(lo), Some(hi)) = (min, max) {
+            if lo > hi {
+                return Err(PnkError::new(
+                    "schema:patch.scale_float",
+                    format!("{s_scope}: `min` ({lo}) must be <= `max` ({hi})"),
+                ));
+            }
+        }
+        let expect = opt_finite_f64(st, "expect", &s_scope)?;
+        let expect_min = opt_finite_f64(st, "expect_min", &s_scope)?;
+        let expect_max = opt_finite_f64(st, "expect_max", &s_scope)?;
+        if let (Some(lo), Some(hi)) = (expect_min, expect_max) {
+            if lo > hi {
+                return Err(PnkError::new(
+                    "schema:patch.scale_float",
+                    format!("{s_scope}: `expect_min` ({lo}) must be <= `expect_max` ({hi})"),
+                ));
+            }
+        }
+        let inner_filter = match opt_str(st, "inner_filter", &s_scope)? {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(PnkError::new(
+                        "schema:patch.scale_float.inner_filter",
+                        format!("{s_scope}: `inner_filter` must not be empty"),
+                    ));
+                }
+                if eff_scope == TargetScope::RomfsOnly {
+                    validate_romfs_only_path(trimmed, &s_scope)?;
+                } else {
+                    if !is_valid_pattern_path(trimmed) {
+                        return Err(PnkError::new("path", format!("{s_scope}: unsafe inner_filter path {trimmed:?}")));
+                    }
+                    validate_zero_game_data(trimmed)?;
+                }
+                Some(trimmed.to_string())
+            }
+        };
+        actions.push(ScaleFloatAction { key, factor, min, max, expect, expect_min, expect_max, inner_filter });
+    }
+    Ok(actions)
 }
 
 /// Parses and validates one `content/*.toml` recipe file (`mistel-content-patch/1`), enforcing
@@ -201,7 +319,16 @@ pub fn validate_content_recipe_with_scope(
                     return Err(PnkError::new("schema:patch.entries", format!("{scope}: `entries` must be a table")));
                 }
             }
-            patches.push(ContentPatch { id, when, kind: kind.to_string(), target, expect_format, expect_sha256 });
+            let scale_float = parse_scale_float_list(t, kind, &scope, eff_scope)?;
+            patches.push(ContentPatch {
+                id,
+                when,
+                kind: kind.to_string(),
+                target,
+                expect_format,
+                expect_sha256,
+                scale_float,
+            });
         }
     }
     Ok(ContentRecipeValidation { default_layer, layers, recipe: ContentRecipeFile { path: path.to_string(), patches } })

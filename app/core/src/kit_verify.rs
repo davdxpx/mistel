@@ -225,6 +225,83 @@ pub struct BuildResolutionReport {
     pub seeds_index: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShaderArtifactsSummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shader_edits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shader_edits_optional: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shader_first: Vec<String>,
+}
+
+/// Validates Switch-2 / NVN2 shader artifacts (`shader_edits.bin`, `shader_edits_optional.bin`,
+/// and `shader_first.tsv`) under `shaders/`. Returns `Ok(Some(kind))` for recognized special
+/// artifacts, `Ok(None)` for other shader files, or `Err` when invalid.
+pub(crate) fn validate_shader_artifact(
+    rel_path: &str,
+    bytes: &[u8],
+) -> std::result::Result<Option<&'static str>, String> {
+    if !rel_path.starts_with("shaders/") {
+        return Ok(None);
+    }
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    match file_name {
+        "shader_edits.bin" | "shader_edits_optional.bin" => {
+            if bytes.is_empty() {
+                return Err(format!("{rel_path}: shader edits binary must not be empty"));
+            }
+            if bytes.len() > pnk::MAX_TABLE_BYTES {
+                return Err(format!(
+                    "{rel_path}: size {} bytes exceeds limit of {} bytes",
+                    bytes.len(),
+                    pnk::MAX_TABLE_BYTES
+                ));
+            }
+            Ok(Some(if file_name == "shader_edits.bin" { "shader_edits" } else { "shader_edits_optional" }))
+        }
+        "shader_first.tsv" => {
+            if bytes.len() > pnk::MAX_TABLE_BYTES {
+                return Err(format!(
+                    "{rel_path}: size {} bytes exceeds limit of {} bytes",
+                    bytes.len(),
+                    pnk::MAX_TABLE_BYTES
+                ));
+            }
+            if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                return Err(format!("{rel_path}: UTF-8 BOM is forbidden"));
+            }
+            if bytes.contains(&b'\r') {
+                return Err(format!("{rel_path}: CR (0x0D) line endings are forbidden"));
+            }
+            let text = std::str::from_utf8(bytes).map_err(|e| format!("{rel_path}: invalid UTF-8: {e}"))?;
+            let mut saw_header = false;
+            for (idx, line) in text.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let first_col = trimmed.split('\t').next().unwrap_or("").trim();
+                if !saw_header && matches!(first_col, "hash" | "key" | "shader") {
+                    saw_header = true;
+                    continue;
+                }
+                saw_header = true;
+                let ok_hex = (8..=64).contains(&first_col.len()) && first_col.bytes().all(|b| b.is_ascii_hexdigit());
+                if !ok_hex {
+                    return Err(format!(
+                        "{rel_path}:{}: invalid shader key {first_col:?} (expected 8..=64 hex digits)",
+                        idx + 1
+                    ));
+                }
+            }
+            Ok(Some("shader_first"))
+        }
+        _ => Ok(None),
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KitVerifyReport {
@@ -245,6 +322,8 @@ pub struct KitVerifyReport {
     pub signature: SignatureCheck,
     pub compat: CompatSummary,
     pub patches: PatchSummary,
+    #[serde(default)]
+    pub shader_artifacts: ShaderArtifactsSummary,
     pub dump_match: Option<DumpMatchReport>,
     pub build_resolution: Option<BuildResolutionReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -432,6 +511,9 @@ fn typed_op_kind(op: &TypedPatchOp) -> &'static str {
         TypedPatchOp::DrsBound { .. } => "drs_bound",
         TypedPatchOp::ObsAnchor { .. } => "obs_anchor",
         TypedPatchOp::EngineRule { .. } => "engine_rule",
+        TypedPatchOp::FrameStep { .. } => "frame_step",
+        TypedPatchOp::CodeWord { .. } => "code_word",
+        TypedPatchOp::ObsAction { .. } => "obs_action",
         _ => "unknown",
     }
 }
@@ -846,6 +928,19 @@ pub fn verify_kit_bytes_with_policy(
         match parse_screen_config(screen_bytes) {
             Ok(_) => report.patches.has_screen_config = true,
             Err(e) => report.errors.push(e.to_string()),
+        }
+    }
+
+    // Validate `shaders/` artifacts (`shader_edits.bin`, `shader_edits_optional.bin`, `shader_first.tsv`).
+    for (path, bytes) in &container.entries {
+        if path.starts_with("shaders/") {
+            match validate_shader_artifact(path, bytes) {
+                Ok(Some("shader_edits")) => report.shader_artifacts.shader_edits.push(path.clone()),
+                Ok(Some("shader_edits_optional")) => report.shader_artifacts.shader_edits_optional.push(path.clone()),
+                Ok(Some("shader_first")) => report.shader_artifacts.shader_first.push(path.clone()),
+                Ok(_) => {}
+                Err(msg) => report.errors.push(format!("shader: {msg}")),
+            }
         }
     }
 
@@ -1332,5 +1427,44 @@ render_passes_avg = 14.0
         .unwrap();
         assert!(!rev_rep.ok);
         assert_eq!(rev_rep.signature.status, "revoked");
+    }
+
+    #[test]
+    fn validates_shader_edits_and_shader_first_artifacts() {
+        let profile_game = b"title\t0100000000ABC000\nengine\tcustom\n";
+        let edits = b"\x01\x02\x03\x04";
+        let edits_opt = b"\x05\x06\x07\x08";
+        let first_ok = b"# startup shaders\nhash\n0123456789abcdef\n";
+        let profile_sha = compute_module_sha256([("profile/game.tsv", profile_game.as_slice())]);
+        let shaders_sha = compute_module_sha256([
+            ("shaders/base/shader_edits.bin", edits.as_slice()),
+            ("shaders/base/shader_edits_optional.bin", edits_opt.as_slice()),
+            ("shaders/base/shader_first.tsv", first_ok.as_slice()),
+        ]);
+        let kit_toml = format!(
+            "format = \"pnk/1\"\nid = \"peanuts/0100000000abc000\"\ntitle_id = \"0100000000ABC000\"\n\
+             name = \"Shader Artifacts\"\nversion = \"1.0.0\"\n[abi]\ncore_api = 2\nmin_app = \"0.3.0\"\n\
+             profile_schema = 8\nshader_chain = 2\nneeds = [\"nvn2.mesh\", \"nvn2.dlss\", \"kit.code_word\"]\n\
+             [game]\nprogram_id = \"0100000000ABC000\"\nengine = \"custom\"\n\
+             [capabilities]\nruntime_tuning = true\n\
+             [modules]\nprofile = {{ sha256 = \"{profile_sha}\", impact = \"code\" }}\n\
+             shaders = {{ sha256 = \"{shaders_sha}\", impact = \"shaders\" }}\n"
+        );
+        let good = write_stored(&[
+            ("kit.toml", kit_toml.as_bytes()),
+            ("profile/game.tsv", profile_game),
+            ("shaders/base/shader_edits.bin", edits),
+            ("shaders/base/shader_edits_optional.bin", edits_opt),
+            ("shaders/base/shader_first.tsv", first_ok),
+        ]);
+        let rep = verify_kit_bytes(&good, None, None).unwrap();
+        assert!(rep.ok, "errors: {:?}", rep.errors);
+        assert_eq!(rep.abi.needs, vec!["nvn2.mesh", "nvn2.dlss", "kit.code_word"]);
+        assert_eq!(rep.shader_artifacts.shader_edits, vec!["shaders/base/shader_edits.bin"]);
+        assert_eq!(rep.shader_artifacts.shader_edits_optional, vec!["shaders/base/shader_edits_optional.bin"]);
+        assert_eq!(rep.shader_artifacts.shader_first, vec!["shaders/base/shader_first.tsv"]);
+
+        assert!(validate_shader_artifact("shaders/base/shader_edits.bin", b"").is_err());
+        assert!(validate_shader_artifact("shaders/base/shader_first.tsv", b"not-hex\n").is_err());
     }
 }

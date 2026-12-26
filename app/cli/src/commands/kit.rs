@@ -1187,6 +1187,26 @@ fn render_kit_verify(rep: &KitVerifyReport, out: &OutputContext) {
             )),
         ));
     }
+    if !rep.abi.needs.is_empty() {
+        fields.push((
+            "ABI Needs".to_string(),
+            Cell::plain(rep.abi.needs.join(", ")),
+        ));
+    }
+    if !rep.shader_artifacts.shader_edits.is_empty()
+        || !rep.shader_artifacts.shader_edits_optional.is_empty()
+        || !rep.shader_artifacts.shader_first.is_empty()
+    {
+        fields.push((
+            "Shader Artifacts".to_string(),
+            Cell::plain(format!(
+                "edits={}, edits_optional={}, first={}",
+                rep.shader_artifacts.shader_edits.len(),
+                rep.shader_artifacts.shader_edits_optional.len(),
+                rep.shader_artifacts.shader_first.len()
+            )),
+        ));
+    }
     if rep.patches.present || rep.patches.content_recipe_count > 0 || rep.patches.has_screen_config
     {
         fields.push((

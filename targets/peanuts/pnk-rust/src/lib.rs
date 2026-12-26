@@ -68,13 +68,13 @@ pub use manifest::{
     KnownIssue, ModuleDigest, OverallCompat, ShaderResolutionMode, UpdateImpact, MAX_NEEDS,
 };
 pub use patches::{
-    parse_byte_pattern, parse_hex_bytes, parse_patches, parse_patches_with_capabilities, AspectFormula, PatchManifest,
-    PatchSite, RawCut, TypedPatch, TypedPatchOp,
+    parse_byte_pattern, parse_hex_bytes, parse_patches, parse_patches_with_capabilities, AspectFormula, ObsActionKind,
+    ObsLoadAdaptive, PatchManifest, PatchSite, RawCut, TypedPatch, TypedPatchOp,
 };
 pub use pnk_content::{
     format_port_tsv, parse_mod_manifest, parse_port_tsv, recipe_layers, validate_content_recipe,
     validate_content_recipe_with_scope, validate_romfs_only_path, ContentLayer, ContentRecipeValidation, CoopCompat,
-    ModManifest, PortEntry, PortManifest, TargetScope,
+    ModManifest, PortEntry, PortManifest, ScaleFloatAction, TargetScope,
 };
 pub use pnk_format::{is_forbidden_entry, validate_zero_game_data, validate_zero_game_data_entries};
 pub use pnk_readers::{
@@ -89,10 +89,12 @@ pub use resolve::{resolve_build_in, BuildMatchKind, BuildResolution, BuildResolv
 pub use runtime::{
     compile_profile_bin, convert_game_tsv, is_valid_driver_backend, is_valid_engine_family, is_valid_mem_mode,
     parse_runtime_config, parse_runtime_toml, serialize_runtime_toml, verify_profile_bin, CodeDisplayMigrationData,
-    CompiledProfileHeader, ContentMigrationData, ConvertError, ConvertedProfile, DisplayDefaults, DriverPredicate,
-    DriverRule, EngineSpec, GameOption, GpuPolicies, HostPolicies, KeyBucket, MemorySpec, MetaMigrationData,
-    NvnPolicies, PacingSpec, PoliciesSpec, PowerPolicies, ProfileBinError, ProfileMetadata, RuntimeConfig,
-    RuntimeMemory, RuntimeProfile, ShaderMigrationData, DRIVER_BACKENDS, ENGINE_FAMILIES, MEM_MODES,
+    CompiledProfileHeader, ContentMigrationData, ConvertError, ConvertedProfile, DisplayDefaults, DriverAction,
+    DriverPredicate, DriverRule, EngineSpec, GameOption, GpuPolicies, HostPolicies, KeyBucket, MemorySpec,
+    MeshPrepassCut, MeshVegetationCut, MetaMigrationData, NvnPolicies, PacingSpec, PoliciesSpec, PowerPolicies,
+    ProfileBinError, ProfileMetadata, ResPresetFromSpec, ResPresetSpec, ResolutionPresetsSpec, RomfsSubstituteSpec,
+    RuntimeConfig, RuntimeMemory, RuntimeProfile, SceneOutputSpec, SceneScalePaletteSpec, SceneScaleSpec, ShaderHints,
+    ShaderMigrationData, DRIVER_BACKENDS, ENGINE_FAMILIES, MEM_MODES,
 };
 pub use trust::{
     evaluate_capabilities, kit_toml_digest, sign_kit_toml, verify_kit_signature, verify_kit_signature_with_cert,
