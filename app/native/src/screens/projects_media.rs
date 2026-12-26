@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::{div, prelude::*, px, Context, Div, SharedString};
 use mistel_core::content_patch::RecipeDraft;
-use mistel_core::display_plan::SafeInsets;
+use mistel_core::display_plan::{OperationMode, SafeInsets};
 use mistel_runtime::studio;
 
 use crate::app::MistelApp;
@@ -553,6 +553,277 @@ pub fn render_tab_display(
                 ),
         );
     }
+
+    let pdir = PathBuf::from(&proj.project_dir);
+    let active_grade: &'static str = match app.state.projects_ui.screen_grade.as_str() {
+        "pillarbox-ui" => "pillarbox-ui",
+        "3d-only" => "3d-only",
+        _ => "full",
+    };
+    let mut screen_card = rule_box(p)
+        .p_4()
+        .gap_3()
+        .child(section_head_icon(
+            Some(Icon::Editor),
+            "Screen Config Editor (display/screen.toml)",
+            app.state.projects_ui.screen_report.as_ref().map(|rep| {
+                state_badge(
+                    if rep.ok { Fit::Ok } else { Fit::Bad },
+                    if rep.ok {
+                        if rep.written {
+                            "Saved"
+                        } else {
+                            "Valid"
+                        }
+                    } else {
+                        "Invalid"
+                    },
+                    p,
+                )
+                .into_any_element()
+            }),
+            p,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2p5()
+                .child(segment(
+                    "screen-grade-seg",
+                    &[
+                        ("full", "full"),
+                        ("pillarbox-ui", "pillarbox-ui"),
+                        ("3d-only", "3d-only"),
+                    ],
+                    active_grade,
+                    p,
+                    motion_mode,
+                    cx.listener_val(|this, val: &'static str, _, cx| {
+                        this.state.projects_ui.screen_grade = val.to_string();
+                        cx.notify();
+                    }),
+                ))
+                .child(div().w(px(90.0)).child(render_text_field(
+                    "screen-min-fld",
+                    &app.state.projects_ui.screen_min_aspect,
+                    app.state.active_input == Some(InputId::ProjectsScreenMinAspect),
+                    Some(mono),
+                    None,
+                    p,
+                    focus_input(cx, InputId::ProjectsScreenMinAspect),
+                )))
+                .child(div().w(px(90.0)).child(render_text_field(
+                    "screen-max-fld",
+                    &app.state.projects_ui.screen_max_aspect,
+                    app.state.active_input == Some(InputId::ProjectsScreenMaxAspect),
+                    Some(mono),
+                    None,
+                    p,
+                    focus_input(cx, InputId::ProjectsScreenMaxAspect),
+                ))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(btn_icon(
+                    "screen-load-btn",
+                    Some(Icon::Refresh),
+                    "Load",
+                    BtnVariant::Secondary,
+                    None,
+                    false,
+                    p,
+                    dm,
+                    mono,
+                    cx.listener({
+                        let pdir = pdir.clone();
+                        move |this, _, _, cx| {
+                            match studio::load_screen_config_doc(&pdir) {
+                                Ok(doc) => {
+                                    this.state.projects_ui.screen_grade = doc.grade;
+                                    this.state
+                                        .projects_ui
+                                        .screen_min_aspect
+                                        .set_value(format!("{}", doc.min_aspect));
+                                    this.state
+                                        .projects_ui
+                                        .screen_max_aspect
+                                        .set_value(format!("{}", doc.max_aspect));
+                                    this.state.projects_ui.display_half_aspect = doc.half_aspect;
+                                    this.state.set_toast(Fit::Ok, "Loaded display/screen.toml");
+                                }
+                                Err(e) => this.state.set_toast(Fit::Bad, e.to_string()),
+                            }
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .child(btn_icon(
+                    "screen-preview-btn",
+                    Some(Icon::Eye),
+                    "Preview",
+                    BtnVariant::Secondary,
+                    None,
+                    false,
+                    p,
+                    dm,
+                    mono,
+                    cx.listener({
+                        let pdir = pdir.clone();
+                        let proj_ref = proj.clone();
+                        move |this, _, _, cx| {
+                            let Ok(min_a) = this
+                                .state
+                                .projects_ui
+                                .screen_min_aspect
+                                .value
+                                .trim()
+                                .parse::<f64>()
+                            else {
+                                this.state
+                                    .set_toast(Fit::Bad, "min_aspect must be a valid number");
+                                cx.notify();
+                                return;
+                            };
+                            let Ok(max_a) = this
+                                .state
+                                .projects_ui
+                                .screen_max_aspect
+                                .value
+                                .trim()
+                                .parse::<f64>()
+                            else {
+                                this.state
+                                    .set_toast(Fit::Bad, "max_aspect must be a valid number");
+                                cx.notify();
+                                return;
+                            };
+                            let mut doc = studio::load_screen_config_doc(&pdir).unwrap_or_default();
+                            doc.grade = this.state.projects_ui.screen_grade.clone();
+                            doc.min_aspect = min_a;
+                            doc.max_aspect = max_a;
+                            doc.half_aspect = this.state.projects_ui.display_half_aspect;
+                            let op_mode = if this
+                                .state
+                                .projects_ui
+                                .display_mode
+                                .eq_ignore_ascii_case("docked")
+                            {
+                                OperationMode::Docked
+                            } else {
+                                OperationMode::Handheld
+                            };
+                            let aspect = this.state.projects_ui.display_aspect.value.clone();
+                            match studio::preview_screen_config(
+                                &pdir,
+                                &doc,
+                                Some(aspect.as_str()),
+                                op_mode,
+                            ) {
+                                Ok(rep) => {
+                                    if let Some(plan) = rep.plan.clone() {
+                                        this.state.projects_ui.display_plan = Some(plan);
+                                    }
+                                    this.state.projects_ui.screen_report = Some(rep);
+                                    let _ = &proj_ref;
+                                }
+                                Err(e) => this.state.set_toast(Fit::Bad, e.to_string()),
+                            }
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .child(btn_icon(
+                    "screen-save-btn",
+                    Some(Icon::Check),
+                    "Save screen.toml",
+                    BtnVariant::Primary,
+                    None,
+                    false,
+                    p,
+                    dm,
+                    mono,
+                    cx.listener({
+                        let pdir = pdir.clone();
+                        let proj_ref = proj.clone();
+                        move |this, _, _, cx| {
+                            let Ok(min_a) = this
+                                .state
+                                .projects_ui
+                                .screen_min_aspect
+                                .value
+                                .trim()
+                                .parse::<f64>()
+                            else {
+                                this.state
+                                    .set_toast(Fit::Bad, "min_aspect must be a valid number");
+                                cx.notify();
+                                return;
+                            };
+                            let Ok(max_a) = this
+                                .state
+                                .projects_ui
+                                .screen_max_aspect
+                                .value
+                                .trim()
+                                .parse::<f64>()
+                            else {
+                                this.state
+                                    .set_toast(Fit::Bad, "max_aspect must be a valid number");
+                                cx.notify();
+                                return;
+                            };
+                            let mut doc = studio::load_screen_config_doc(&pdir).unwrap_or_default();
+                            doc.grade = this.state.projects_ui.screen_grade.clone();
+                            doc.min_aspect = min_a;
+                            doc.max_aspect = max_a;
+                            doc.half_aspect = this.state.projects_ui.display_half_aspect;
+                            let op_mode = if this
+                                .state
+                                .projects_ui
+                                .display_mode
+                                .eq_ignore_ascii_case("docked")
+                            {
+                                OperationMode::Docked
+                            } else {
+                                OperationMode::Handheld
+                            };
+                            let aspect = this.state.projects_ui.display_aspect.value.clone();
+                            match studio::save_screen_config(
+                                &pdir,
+                                &doc,
+                                Some(aspect.as_str()),
+                                op_mode,
+                            ) {
+                                Ok(rep) => {
+                                    if let Some(plan) = rep.plan.clone() {
+                                        this.state.projects_ui.display_plan = Some(plan);
+                                    }
+                                    this.state.projects_ui.screen_report = Some(rep);
+                                    run_display_plan(this, &proj_ref);
+                                    this.state.set_toast(Fit::Ok, "Saved display/screen.toml");
+                                }
+                                Err(e) => this.state.set_toast(Fit::Bad, e.to_string()),
+                            }
+                            cx.notify();
+                        }
+                    }),
+                )),
+        );
+    if let Some(rep) = &app.state.projects_ui.screen_report {
+        for e in &rep.errors {
+            screen_card = screen_card.child(state_badge(Fit::Bad, e.clone(), p));
+        }
+        for w in &rep.warnings {
+            screen_card = screen_card.child(state_badge(Fit::Warn, w.clone(), p));
+        }
+    }
+    body = body.child(screen_card);
 
     div().size_full().min_h_0().flex().flex_col().child(body)
 }
