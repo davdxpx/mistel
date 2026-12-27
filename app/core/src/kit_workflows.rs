@@ -1135,6 +1135,8 @@ pub struct ScreenConfigDoc {
     pub screen_mode_note: Option<String>,
     #[serde(default)]
     pub render_base: Option<String>,
+    #[serde(default)]
+    pub ram_saver: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -1179,6 +1181,7 @@ impl Default for ScreenConfigDoc {
             screen_mode_handheld: None,
             screen_mode_note: None,
             render_base: None,
+            ram_saver: None,
         }
     }
 }
@@ -1278,6 +1281,7 @@ pub fn load_screen_config_doc(project_dir: &Path) -> Result<ScreenConfigDoc> {
             doc.screen_mode_handheld = rt.display_defaults.screen_mode_handheld;
             doc.screen_mode_note = rt.display_defaults.screen_mode_note;
             doc.render_base = rt.display_defaults.render_base;
+            doc.ram_saver = if rt.display_defaults.ram_saver { Some(true) } else { None };
         }
     }
     Ok(doc)
@@ -1437,7 +1441,8 @@ pub fn save_screen_config(
         || doc.screen_mode_free.is_some()
         || doc.screen_mode_handheld.is_some()
         || doc.screen_mode_note.is_some()
-        || doc.render_base.is_some();
+        || doc.render_base.is_some()
+        || doc.ram_saver.is_some();
     if has_rt_defaults {
         let (rt_path, existing_rt) = ensure_runtime_text(project_dir)?;
         let mut parsed = parse_doc(&existing_rt)?;
@@ -1459,6 +1464,9 @@ pub fn save_screen_config(
         }
         if let Some(ref s) = doc.render_base {
             set_or_remove_str(dd, "render_base", Some(s.trim()).filter(|v| !v.is_empty()));
+        }
+        if let Some(b) = doc.ram_saver {
+            set_or_remove_bool(dd, "ram_saver", if b { Some(true) } else { None });
         }
         let rendered_rt = render_doc(&parsed);
         if let Err(e) = parse_runtime_config(rendered_rt.as_bytes()) {
@@ -1862,13 +1870,25 @@ mod tests {
             modes: vec!["native_fill".into(), "half_aspect".into()],
             screen_mode: Some("free".into()),
             screen_mode_free: Some(true),
+            ram_saver: Some(true),
             ..ScreenConfigDoc::default()
         };
         let sc_saved = save_screen_config(&proj, &sc_doc, Some("20:9"), OperationMode::Handheld).unwrap();
         assert!(sc_saved.ok && sc_saved.written);
         assert!(sc_saved.plan.as_ref().unwrap().half_aspect);
         assert!(std::fs::read_to_string(&screen_path).unwrap().contains("# Keep screen comment"));
-        assert!(load_screen_config_doc(&proj).unwrap().half_aspect);
+        let loaded_sc = load_screen_config_doc(&proj).unwrap();
+        assert!(loaded_sc.half_aspect);
+        assert_eq!(loaded_sc.ram_saver, Some(true));
+        let rt_on = std::fs::read_to_string(proj.join("profile").join("runtime.toml")).unwrap();
+        assert!(rt_on.contains("ram_saver = true"));
+        assert!(parse_runtime_toml(rt_on.as_bytes()).unwrap().display_defaults.ram_saver);
+
+        let sc_off = ScreenConfigDoc { ram_saver: Some(false), ..loaded_sc };
+        save_screen_config(&proj, &sc_off, Some("20:9"), OperationMode::Handheld).unwrap();
+        let rt_off = std::fs::read_to_string(proj.join("profile").join("runtime.toml")).unwrap();
+        assert!(!rt_off.contains("ram_saver"));
+        assert!(!parse_runtime_toml(rt_off.as_bytes()).unwrap().display_defaults.ram_saver);
 
         let build_id_hex = "A1B2C3D4E5F6071899AABBCCDDEEFF00".to_string();
 
