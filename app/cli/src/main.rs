@@ -24,8 +24,11 @@ fn default_agent_context() -> AgentContext {
     let paths = AppPaths::resolve();
     let cfg = settings::load(&paths.config_dir).unwrap_or_default();
     let managed = device::install::managed_dir(&paths.data_dir);
-    let (_, adb_status) =
-        studio::resolve_studio_adb_status(cfg.adb_path.as_deref(), Some(&managed));
+    let env_adb = std::env::var_os("MISTEL_ADB")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let chosen = env_adb.as_deref().or(cfg.adb_path.as_deref());
+    let (_, adb_status) = studio::resolve_studio_adb_status(chosen, Some(&managed));
     let adb_path = adb_status.path.map(PathBuf::from);
     AgentContext::with_lab(LabRegistry::with_adb_path(adb_path))
 }
