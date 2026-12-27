@@ -23,6 +23,19 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
+fn disable_host_adb<'a>(cmd: &'a mut Command, root: &Path) -> &'a mut Command {
+    // An existing non-executable file stops adb::find at MISTEL_ADB instead of falling
+    // through to ANDROID_HOME/PATH on CI runners where a cold adb daemon would inherit
+    // Command::output() pipe handles on Windows.
+    let stub = root.join("no-adb.txt");
+    if !stub.exists() {
+        write_file(&stub, b"");
+    }
+    cmd.env("MISTEL_ADB", stub)
+        .env_remove("ANDROID_HOME")
+        .env_remove("ANDROID_SDK_ROOT")
+}
+
 fn write_file(path: &Path, content: &[u8]) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
@@ -408,9 +421,10 @@ fn mcp_stdio_roundtrip_and_guardrails() {
     let tampered_pnk = root.join("tampered.pnk");
     std::fs::write(&tampered_pnk, create_tampered_pnk()).unwrap();
 
-    let mut child = Command::new(cli_bin())
-        .arg("mcp")
-        .env("MISTEL_ADB", root.join("missing-adb"))
+    let mut child_cmd = Command::new(cli_bin());
+    child_cmd.arg("mcp");
+    disable_host_adb(&mut child_cmd, &root);
+    let mut child = child_cmd
         .env_remove("MISTEL_DESKTOP_TARGETS")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1209,11 +1223,10 @@ fn cli_subcommands_emit_expected_json() {
     assert_eq!(diff_json["modifiedModules"], json!(["shaders"]));
 
     // lab targets
-    let out = Command::new(cli_bin())
-        .args(["lab", "targets", "--json"])
-        .env("MISTEL_ADB", root.join("missing-adb"))
-        .output()
-        .unwrap();
+    let mut lab_cmd = Command::new(cli_bin());
+    lab_cmd.args(["lab", "targets", "--json"]);
+    disable_host_adb(&mut lab_cmd, &root);
+    let out = lab_cmd.output().unwrap();
     assert!(out.status.success());
     let lab_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(lab_json["targets"].is_array());
@@ -1916,9 +1929,10 @@ fn mcp_lab_run_smoke_dry_run_over_stdio() {
         .as_slice(),
     );
 
-    let mut child = Command::new(cli_bin())
-        .arg("mcp")
-        .env("MISTEL_ADB", root.join("missing-adb"))
+    let mut child_cmd = Command::new(cli_bin());
+    child_cmd.arg("mcp");
+    disable_host_adb(&mut child_cmd, &root);
+    let mut child = child_cmd
         .env("MISTEL_DESKTOP_TARGETS", &desktop_cfg)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
