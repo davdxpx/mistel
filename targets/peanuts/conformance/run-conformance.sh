@@ -228,6 +228,9 @@ mem_alias = 8589934592
 sys_resource = 5368709120
 mem_mode = "standard"
 
+[display_defaults]
+ram_saver = true
+
 [driver_overrides.turnip]
 pso_prewarm = true
 """,

@@ -195,7 +195,7 @@ Optional Core v2 baseline fields in `[abi]`:
 
 - `engine_baseline`: optional positive integer (monotonic Core behavior epoch pinned across runtime and packer subsystems within the host app epoch window `[F .. E]`). The Peanuts app 0.3 has `F = 0` and `E = 4`; a kit above `E` gets only the gates up to `E`.
 - `engine_holds`: optional array of `{ gate = "...", reason = "..." }` tables pinning specific gates while staying on an updated `engine_baseline`.
-- `needs`: optional list of up to 32 unique feature names (`[a-z0-9]` segments joined by `.`, `-`, or `_`, max 64 bytes) required from the host runtime. Core v2 advertises `nvn2.mesh`, `nvn2.dlss`, and `kit.code_word` for mesh shaders, NVN2 stand-in upscaling, and startup `code_word` patches.
+- `needs`: optional list of up to 32 unique feature names (`[a-z0-9]` segments joined by `.`, `-`, or `_`, max 64 bytes) required from the host runtime. Active 0.3.0+ feature names include `nvn2.mesh`, `nvn2.dlss`, `kit.code_word`, `kit.ram_saver`, and `kit.guest_vulkan` (see `catalog/features.tsv` in `peanuts-kits`).
 
 `[game]` requires:
 
@@ -342,6 +342,7 @@ When `capabilities.runtime_tuning = true`, `profile/runtime.toml` MAY replace fl
 - `[engine]`: required `family` (`"sead"`, `"nintendo_sead"`, `"unity_2018"`, `"unity_2020"`, `"unity_modern"`, `"ue3"`, `"ue4"`, `"ue5"`, `"monolith"`, `"re_engine"`, `"ktgl"`, `"game_freak"`, `"platinum"`, `"dotnet_monogame"`, `"guest_vk_spirv"`, `"custom"`) and optional `preset` (for example `"sead_lean_v1"`).
 - `[memory]`: optional 64-bit `mem_reserve`, `mem_alias`, `sys_resource`, `app_pool_bytes`, `heap_size_bytes` (supporting Switch 2 pools above 4 GiB), `stack_size_kb`, and `mem_mode` (`"standard" | "large_pool" | "sparse_heavy"`).
 - `[policies.gpu]`, `[policies.nvn]`, `[policies.host]` (including `spin_budget_us`), `[policies.power]`: typed subsystem policies.
+- `[display_defaults]`: optional display and device defaults, including `screen_mode`, `screen_mode_free`, `screen_mode_handheld`, `screen_mode_note`, `render_base`, and `ram_saver` (boolean, omitted when `false`; enables RAM saver by default on devices with 16 GiB RAM or less, gated by `kit.ram_saver`).
 - `[driver_overrides.<backend>]`: per-GPU-family overrides for `"turnip"`, `"qualcomm_stock"`, `"mali_stock"`, `"mali_panvk"`, or `"xclipse"`.
 - `[[driver_rules]]`: structured `when.features` predicates and multi-action `actions` (`driver`, `option`, `setting`).
 - `[[options]]`: player toggles with `scope` (`"live" | "restart"`), optional `value`, `implies`, `needs`, and `group`.
