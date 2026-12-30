@@ -209,6 +209,12 @@ public final class PnkResolveDiffDigestTest {
 
         Check.pnkError("schema:driver_overrides", () -> RuntimeConfig.parse(PnkFixtures.utf8(
                 "format = \"pnk-runtime/1\"\n[engine]\nfamily = \"sead\"\n[driver_overrides.bad]\na = \"b\"\n")));
+        Check.equal(64, kit.runtime().arch());
+        RuntimeConfig rt32 = RuntimeConfig.parse(PnkFixtures.utf8(
+                "format = \"pnk-runtime/1\"\n[engine]\nfamily = \"sead\"\n[metadata]\narch = 32\n"));
+        Check.equal(32, rt32.arch());
+        Check.pnkError("schema:metadata.arch", () -> RuntimeConfig.parse(PnkFixtures.utf8(
+                "format = \"pnk-runtime/1\"\n[engine]\nfamily = \"sead\"\n[metadata]\narch = 128\n")));
         Check.pnkError("schema:device_reports.power_w_avg", () -> CompatReport.parse(PnkFixtures.utf8(
                 "format = \"pnk-compat/1\"\n[overall]\nstatus = \"playable\"\nconfidence = \"device-verified\"\n"
                 + "[[device_reports]]\ndevice = \"X\"\ngame_version = \"1.0\"\nstatus = \"playable\"\npower_w_avg = -1.0\n")));

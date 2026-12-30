@@ -1193,6 +1193,9 @@ fn render_kit_verify(rep: &KitVerifyReport, out: &OutputContext) {
             Cell::plain(rep.abi.needs.join(", ")),
         ));
     }
+    if rep.patches.runtime_arch == Some(32) {
+        fields.push(("Runtime Arch".to_string(), Cell::plain("32-bit")));
+    }
     if !rep.shader_artifacts.shader_edits.is_empty()
         || !rep.shader_artifacts.shader_edits_optional.is_empty()
         || !rep.shader_artifacts.shader_first.is_empty()

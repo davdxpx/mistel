@@ -112,11 +112,21 @@ public final class RuntimeConfig {
     private final Map<String, String> policiesPower;
     private final Map<String, Map<String, String>> driverOverrides;
     private final Map<String, String> legacyEnv;
+    private final int arch;
 
     public RuntimeConfig(String engineFamily, String enginePreset, RuntimeMemory memory,
             Map<String, String> policiesGpu, Map<String, String> policiesNvn,
             Map<String, String> policiesHost, Long spinBudgetUs, Map<String, String> policiesPower,
             Map<String, Map<String, String>> driverOverrides, Map<String, String> legacyEnv) {
+        this(engineFamily, enginePreset, memory, policiesGpu, policiesNvn, policiesHost,
+                spinBudgetUs, policiesPower, driverOverrides, legacyEnv, 64);
+    }
+
+    public RuntimeConfig(String engineFamily, String enginePreset, RuntimeMemory memory,
+            Map<String, String> policiesGpu, Map<String, String> policiesNvn,
+            Map<String, String> policiesHost, Long spinBudgetUs, Map<String, String> policiesPower,
+            Map<String, Map<String, String>> driverOverrides, Map<String, String> legacyEnv,
+            int arch) {
         this.engineFamily = Objects.requireNonNull(engineFamily, "engineFamily");
         this.enginePreset = enginePreset;
         this.memory = memory == null ? RuntimeMemory.EMPTY : memory;
@@ -131,6 +141,7 @@ public final class RuntimeConfig {
         }
         this.driverOverrides = Collections.unmodifiableMap(copyDrv);
         this.legacyEnv = Collections.unmodifiableMap(new LinkedHashMap<>(legacyEnv));
+        this.arch = arch;
     }
 
     @SuppressWarnings("unchecked")
@@ -212,8 +223,21 @@ public final class RuntimeConfig {
                 ? Collections.<String, String>emptyMap()
                 : parseScalarMap(legacyTbl, "legacy_env");
 
+        int arch = 64;
+        Map<String, Object> metaTbl = PnkUtf8.optTable(doc, "metadata", "runtime");
+        if (metaTbl != null) {
+            Long archVal = PnkUtf8.optNonNegU32(metaTbl, "arch", "metadata");
+            if (archVal != null) {
+                long v = archVal.longValue();
+                if (v != 32L && v != 64L) {
+                    throw new PnkException("schema:metadata.arch", "unknown arch: " + v);
+                }
+                arch = (int) v;
+            }
+        }
+
         return new RuntimeConfig(engineFamily, enginePreset, memory, policiesGpu, policiesNvn,
-                policiesHost, spinBudgetUs, policiesPower, driverOverrides, legacyEnv);
+                policiesHost, spinBudgetUs, policiesPower, driverOverrides, legacyEnv, arch);
     }
 
     private static Map<String, String> parseScalarMap(Map<String, Object> tbl, String scope)
@@ -278,6 +302,10 @@ public final class RuntimeConfig {
         return legacyEnv;
     }
 
+    public int arch() {
+        return arch;
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {
@@ -296,12 +324,13 @@ public final class RuntimeConfig {
                 && Objects.equals(spinBudgetUs, that.spinBudgetUs)
                 && policiesPower.equals(that.policiesPower)
                 && driverOverrides.equals(that.driverOverrides)
-                && legacyEnv.equals(that.legacyEnv);
+                && legacyEnv.equals(that.legacyEnv)
+                && arch == that.arch;
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(engineFamily, enginePreset, memory, policiesGpu, policiesNvn,
-                policiesHost, spinBudgetUs, policiesPower, driverOverrides, legacyEnv);
+                policiesHost, spinBudgetUs, policiesPower, driverOverrides, legacyEnv, arch);
     }
 }

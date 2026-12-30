@@ -49,6 +49,8 @@ pub struct RuntimeConfigDoc {
     #[serde(default)]
     pub spin_budget_us: Option<u32>,
     #[serde(default)]
+    pub arch: Option<u8>,
+    #[serde(default)]
     pub policies_gpu: BTreeMap<String, String>,
     #[serde(default)]
     pub policies_nvn: BTreeMap<String, String>,
@@ -153,6 +155,7 @@ fn from_pnk_runtime(rc: &RuntimeConfig, baseline: Option<u32>, holds: Vec<Engine
         heap_size_bytes: rc.memory.heap_size_bytes,
         stack_size_kb: rc.memory.stack_size_kb,
         spin_budget_us: rc.spin_budget_us,
+        arch: None,
         policies_gpu: rc.policies_gpu.clone(),
         policies_nvn: rc.policies_nvn.clone(),
         policies_host: rc.policies_host.clone(),
@@ -183,7 +186,12 @@ pub fn load_runtime_profile(project_dir: &Path) -> Result<RuntimeConfigDoc> {
     let parsed = parse_runtime_config(&bytes).map_err(|e| {
         Error::Value(format!("the Peanuts app would refuse profile/runtime.toml, fix it in the file first: {e}"))
     })?;
-    Ok(from_pnk_runtime(&parsed, baseline, holds))
+    let mut doc = from_pnk_runtime(&parsed, baseline, holds);
+    let rt = parse_runtime_toml(&bytes).map_err(|e| {
+        Error::Value(format!("the Peanuts app would refuse profile/runtime.toml, fix it in the file first: {e}"))
+    })?;
+    doc.arch = (rt.metadata.arch != 64).then_some(rt.metadata.arch);
+    Ok(doc)
 }
 
 /// The `[policies]` table of the app's default runtime profile: each known policy key with a value of the
@@ -250,6 +258,11 @@ pub fn format_runtime_toml(doc: &RuntimeConfigDoc) -> Result<String> {
             return Err(Error::Value(format!("mem_mode {:?} must be one of: {}", trimmed, MEM_MODES.join(", "))));
         }
     }
+    if let Some(arch) = doc.arch {
+        if arch != 32 && arch != 64 {
+            return Err(Error::Value("metadata.arch must be 32 or 64".into()));
+        }
+    }
 
     let mut out = String::from("format = \"pnk-runtime/1\"\n\n[engine]\n");
     out.push_str(&format!("family = {}\n", toml_string(family)));
@@ -308,6 +321,9 @@ pub fn format_runtime_toml(doc: &RuntimeConfigDoc) -> Result<String> {
     }
     push_kv_table(&mut out, "[policies.host]", &host, section("host"), "policies.host")?;
     push_kv_table(&mut out, "[policies.power]", &doc.policies_power, section("power"), "policies.power")?;
+    if doc.arch == Some(32) {
+        out.push_str("\n[metadata]\narch = 32\n");
+    }
 
     for (backend, map) in &doc.driver_overrides {
         let trimmed = backend.trim();
@@ -452,6 +468,7 @@ fn merge_runtime_toml(existing: &str, fresh: &str) -> Result<String> {
         sync_table(out_root, new_root, &["driver_overrides", backend], None);
     }
     sync_table(out_root, new_root, &["legacy_env"], None);
+    sync_table(out_root, new_root, &["metadata"], Some(&["arch"]));
     Ok(out.to_string())
 }
 
@@ -1249,6 +1266,19 @@ pub fn set_runtime_doc_key(doc: &mut RuntimeConfigDoc, key_path: &str, value: &s
         "engine.preset" | "engine_preset" => {
             doc.engine_preset = if clear_opt { None } else { Some(value.to_string()) };
         }
+        "metadata.arch" | "arch" => {
+            doc.arch = if clear_opt {
+                None
+            } else {
+                match value {
+                    "32" | "arm32" | "aarch32" => Some(32),
+                    "64" | "arm64" | "aarch64" => None,
+                    other => {
+                        return Err(Error::Value(format!("invalid metadata.arch {other:?} (expected 32 or 64)")));
+                    }
+                }
+            };
+        }
         "memory.mem_mode" | "mem_mode" => {
             if !clear_opt && !MEM_MODES.contains(&value) {
                 return Err(Error::Value(format!(
@@ -1755,6 +1785,7 @@ mod tests {
             heap_size_bytes: None,
             stack_size_kb: None,
             spin_budget_us: Some(500),
+            arch: None,
             policies_gpu,
             policies_nvn: BTreeMap::new(),
             policies_host: BTreeMap::new(),
@@ -1787,6 +1818,7 @@ mod tests {
             present: true,
             engine_family: "ue4".to_string(),
             spin_budget_us: Some(500),
+            arch: None,
             ..RuntimeConfigDoc::default()
         };
         doc.policies_gpu.insert("tex_residency".into(), "1".into());
@@ -1938,6 +1970,24 @@ EXAMPLE_FLAG = 1
         let typed = parse_runtime_toml(saved.as_bytes()).unwrap();
         assert_eq!((typed.policies.host.spin_budget_us, typed.policies.nvn.dirty_block_kb), (40, 64));
 
+        // metadata.arch = 32 round-trips while keeping existing [metadata] keys and comments; 64 removes it.
+        let mut doc = load_runtime_profile(&proj).unwrap();
+        set_runtime_doc_key(&mut doc, "metadata.arch", "32").unwrap();
+        assert_eq!(doc.arch, Some(32));
+        save_runtime_profile(&proj, &doc).unwrap();
+        let saved = std::fs::read_to_string(&rt_path).unwrap();
+        assert!(saved.contains("arch = 32"), "{saved}");
+        assert!(saved.contains("title_id = \"0100000000ABC000\""), "{saved}");
+        assert_eq!(load_runtime_profile(&proj).unwrap().arch, Some(32));
+        assert!(set_runtime_doc_key(&mut doc, "metadata.arch", "16").is_err());
+        assert!(set_runtime_doc_key(&mut doc, "metadata.arch", "128").is_err());
+        set_runtime_doc_key(&mut doc, "metadata.arch", "64").unwrap();
+        save_runtime_profile(&proj, &doc).unwrap();
+        let saved = std::fs::read_to_string(&rt_path).unwrap();
+        assert!(!saved.contains("arch ="), "{saved}");
+        assert!(saved.contains("title_id = \"0100000000ABC000\""), "{saved}");
+        assert_eq!(load_runtime_profile(&proj).unwrap().arch, None);
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2026,6 +2076,7 @@ expect = "FF FF FF FF"
             heap_size_bytes: None,
             stack_size_kb: Some(256),
             spin_budget_us: Some(45),
+            arch: None,
             policies_gpu: BTreeMap::new(),
             policies_nvn: BTreeMap::new(),
             policies_host: BTreeMap::new(),
