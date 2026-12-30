@@ -13,10 +13,10 @@ publish = false
 [dependencies]
 mncf = { path = "../../../format/lib/rust" }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
-pnk-format = { git = "https://github.com/davdxpx/pnk-crates", rev = "fb0c770fc4595d7439d40f063c93f0ce6dd4e066" }
-pnk-profile = { git = "https://github.com/davdxpx/pnk-crates", rev = "fb0c770fc4595d7439d40f063c93f0ce6dd4e066" }
-pnk-patchops = { git = "https://github.com/davdxpx/pnk-crates", rev = "fb0c770fc4595d7439d40f063c93f0ce6dd4e066" }
-pnk-upstream = { package = "pnk", git = "https://github.com/davdxpx/pnk-crates", rev = "fb0c770fc4595d7439d40f063c93f0ce6dd4e066" }
+pnk-format = { git = "https://github.com/davdxpx/pnk-crates", rev = "fce5f887c1ff067c0383da6924abab01aed6cf7f" }
+pnk-profile = { git = "https://github.com/davdxpx/pnk-crates", rev = "fce5f887c1ff067c0383da6924abab01aed6cf7f" }
+pnk-patchops = { git = "https://github.com/davdxpx/pnk-crates", rev = "fce5f887c1ff067c0383da6924abab01aed6cf7f" }
+pnk-upstream = { package = "pnk", git = "https://github.com/davdxpx/pnk-crates", rev = "fce5f887c1ff067c0383da6924abab01aed6cf7f" }
 pnk-readers = { path = "../crates/pnk-readers" }
 pnk-content = { path = "../crates/pnk-content" }
 

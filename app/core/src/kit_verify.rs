@@ -193,6 +193,8 @@ pub struct PatchSummary {
     pub runtime_engine_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_arch: Option<u8>,
     #[serde(default)]
     pub driver_override_backends: Vec<String>,
     #[serde(default)]
@@ -895,6 +897,18 @@ pub fn verify_kit_bytes_with_policy(
                 report.patches.runtime_preset = rc.engine_preset;
                 report.patches.driver_override_backends = rc.driver_overrides.keys().cloned().collect();
                 report.patches.legacy_env_count = rc.legacy_env.len();
+                match pnk::parse_runtime_toml(runtime_bytes) {
+                    Ok(rt) => {
+                        report.patches.runtime_arch = Some(rt.metadata.arch);
+                        if rt.metadata.arch == 32 && !manifest.abi.needs.iter().any(|n| n == "arch.arm32") {
+                            report.warnings.push(
+                                "profile/runtime.toml sets metadata.arch = 32 but kit.toml [abi].needs does not list \"arch.arm32\""
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    Err(e) => report.errors.push(e.to_string()),
+                }
             }
             Err(e) => report.errors.push(e.to_string()),
         }
@@ -1466,5 +1480,35 @@ render_passes_avg = 14.0
 
         assert!(validate_shader_artifact("shaders/base/shader_edits.bin", b"").is_err());
         assert!(validate_shader_artifact("shaders/base/shader_first.tsv", b"not-hex\n").is_err());
+    }
+
+    #[test]
+    fn verifies_runtime_arch_and_warns_without_arm32_need() {
+        let make_kit = |needs: &str, arch: u16| {
+            let rt = format!("format = \"pnk-runtime/1\"\n[engine]\nfamily = \"custom\"\n[metadata]\narch = {arch}\n");
+            let profile_sha = compute_module_sha256([("profile/runtime.toml", rt.as_bytes())]);
+            let kit_toml = format!(
+                "format = \"pnk/1\"\nid = \"peanuts/0100000000abc000\"\ntitle_id = \"0100000000ABC000\"\n\
+                 name = \"Arch Test\"\nversion = \"1.0.0\"\n[abi]\ncore_api = 2\nmin_app = \"0.3.0\"\n\
+                 profile_schema = 8\nshader_chain = 2\nneeds = [{needs}]\n\
+                 [game]\nprogram_id = \"0100000000ABC000\"\nengine = \"custom\"\n\
+                 [capabilities]\nruntime_tuning = true\n\
+                 [modules]\nprofile = {{ sha256 = \"{profile_sha}\", impact = \"code\" }}\n"
+            );
+            write_stored(&[("kit.toml", kit_toml.as_bytes()), ("profile/runtime.toml", rt.as_bytes())])
+        };
+
+        let warn_rep = verify_kit_bytes(&make_kit("", 32), None, None).unwrap();
+        assert!(warn_rep.ok, "errors: {:?}", warn_rep.errors);
+        assert_eq!(warn_rep.patches.runtime_arch, Some(32));
+        assert!(warn_rep.warnings.iter().any(|w| w.contains("arch.arm32")), "{:?}", warn_rep.warnings);
+
+        let ok_rep = verify_kit_bytes(&make_kit("\"arch.arm32\"", 32), None, None).unwrap();
+        assert!(ok_rep.ok, "errors: {:?}", ok_rep.errors);
+        assert_eq!(ok_rep.patches.runtime_arch, Some(32));
+        assert!(!ok_rep.warnings.iter().any(|w| w.contains("arch.arm32")), "{:?}", ok_rep.warnings);
+
+        let bad_rep = verify_kit_bytes(&make_kit("\"arch.arm32\"", 128), None, None).unwrap();
+        assert!(!bad_rep.ok);
     }
 }

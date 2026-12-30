@@ -127,7 +127,7 @@ profile_schema = 8
 shader_chain = 2
 engine_baseline = 4
 engine_holds = [{{ gate = "audio_pacing", reason = "Hold for host tick calibration" }}]
-needs = ["nvn2.mesh", "nvn2.dlss", "kit.code_word"]
+needs = ["nvn2.mesh", "nvn2.dlss", "kit.code_word", "arch.arm32"]
 
 [game]
 program_id = "0100000000ABC000"
@@ -230,6 +230,9 @@ mem_mode = "standard"
 
 [display_defaults]
 ram_saver = true
+
+[metadata]
+arch = 32
 
 [driver_overrides.turnip]
 pso_prewarm = true
@@ -454,7 +457,7 @@ try:
     assert_eq("v1.abi.engineBaseline.expected", rust_v1["abi"]["engineBaseline"], 4)
     assert_eq("v1.abi.engineHoldsCount", len(rust_v1["abi"]["engineHolds"]), java_v1["abi"]["engineHoldsCount"])
     assert_eq("v1.abi.needs", rust_v1["abi"]["needs"], java_v1["abi"]["needs"])
-    assert_eq("v1.abi.needs.expected", rust_v1["abi"]["needs"], ["nvn2.mesh", "nvn2.dlss", "kit.code_word"])
+    assert_eq("v1.abi.needs.expected", rust_v1["abi"]["needs"], ["nvn2.mesh", "nvn2.dlss", "kit.code_word", "arch.arm32"])
     assert_eq("v1.trustTier", rust_v1["trustTier"], java_v1["trustTier"])
     assert_eq("v1.trustTier==local_unsigned", rust_v1["trustTier"], "local_unsigned")
     assert_eq("v1.signatureStatus", rust_v1["signature"]["status"], java_v1["signatureStatus"])
@@ -468,6 +471,8 @@ try:
     assert_eq("v1.patches.runtimeEngineFamily", rust_v1["patches"]["runtimeEngineFamily"], java_v1["runtime"]["engineFamily"])
     assert_eq("v1.patches.runtimeEngineFamily.expected", rust_v1["patches"]["runtimeEngineFamily"], "unity_modern")
     assert_eq("v1.patches.runtimePreset", rust_v1["patches"]["runtimePreset"], java_v1["runtime"]["enginePreset"])
+    assert_eq("v1.patches.runtimeArch", rust_v1["patches"]["runtimeArch"], java_v1["runtime"]["arch"])
+    assert_eq("v1.patches.runtimeArch.expected", rust_v1["patches"]["runtimeArch"], 32)
     assert_eq("v1.patches.typedOpCount", rust_v1["patches"]["typedOpCount"], java_v1["patches"]["typedOpCount"])
     assert_eq("v1.patches.rawCutCount", rust_v1["patches"]["rawCutCount"], java_v1["patches"]["rawCutCount"])
     assert_eq("v1.patches.anchorCount", rust_v1["patches"]["anchorCount"], java_v1["patches"]["anchorCount"])
@@ -546,6 +551,51 @@ try:
     assert_eq("tampered.java.ok", j_bad["ok"], False)
     assert_eq("tampered.java.errorCode", j_bad["errorCode"], "digest")
     print("  PASS: tampered archive rejected by both Rust (ok=false) and Java (errorCode=digest)")
+
+    # 5. Invalid metadata.arch (128) rejected by both Rust and Java
+    proj_bad_arch = tmp / "proj-bad-arch"
+    create_project(proj_bad_arch, "1.0.0", "seed-v1\n", "hash\tname\n0123456789abcdef\tbase_vs\n")
+    rt_bad_path = proj_bad_arch / "profile/runtime.toml"
+    rt_bad_text = rt_bad_path.read_text(encoding="utf-8").replace("arch = 32", "arch = 128")
+    write_lf(rt_bad_path, rt_bad_text)
+    pnk_bad_arch = tmp / "bad-arch.pnk"
+    import zipfile as _zf, hashlib as _hl
+    with _zf.ZipFile(pnk_v1, "r") as zin:
+        entries = [(n, zin.read(n)) for n in zin.namelist()]
+    new_entries = []
+    profile_parts = []
+    for n, d in entries:
+        if n == "profile/runtime.toml":
+            d = rt_bad_text.encode("utf-8")
+        if n.startswith("profile/"):
+            profile_parts.append((n, d))
+        new_entries.append((n, d))
+    h = _hl.sha256()
+    for n, d in sorted(profile_parts, key=lambda x: x[0].encode("utf-8")):
+        h.update((_hl.sha256(d).hexdigest() + "  " + n + "\n").encode("utf-8"))
+    new_profile_sha = h.hexdigest()
+    old_profile_sha = next(m["declaredSha256"] for m in rust_v1["modules"] if m["name"] == "profile")
+    final_entries = []
+    for n, d in new_entries:
+        if n == "kit.toml":
+            d = d.decode("utf-8").replace(old_profile_sha, new_profile_sha).encode("utf-8")
+        final_entries.append((n, d))
+    final_entries.sort(key=lambda x: (0 if x[0] == "kit.toml" else 1, x[0]))
+    with _zf.ZipFile(pnk_bad_arch, "w", compression=_zf.ZIP_STORED) as zout:
+        for n, d in final_entries:
+            zout.writestr(n, d)
+    r_arch_proc = run_cmd([cli_bin, "verify-kit", str(pnk_bad_arch), "--json"], expect_ok=False)
+    if r_arch_proc.returncode == 0:
+        raise AssertionError("Rust mistel CLI unexpectedly accepted arch=128")
+    j_arch_proc = run_cmd(
+        [java_bin, "-cp", java_cp, "io.github.davdxpx.mistel.pnk.testing.InspectPnk", str(pnk_bad_arch)],
+        expect_ok=False,
+    )
+    if j_arch_proc.returncode == 0:
+        raise AssertionError("Java InspectPnk unexpectedly accepted arch=128")
+    j_arch = json.loads(j_arch_proc.stdout)
+    assert_eq("bad_arch.java.errorCode", j_arch["errorCode"], "needs_newer_app")
+    print("  PASS: invalid metadata.arch=128 rejected by both Rust and Java (needs_newer_app)")
 
     print("pnk conformance: ALL CHECKS PASSED (Rust pnk == Java pnk-java)")
 finally:

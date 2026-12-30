@@ -177,12 +177,13 @@ const SPECS: &[CommandSpec] = &[
             locality: Locality::Offline,
             args: &[
                 ArgSpec::required("project-dir", "Path to the Mistel project directory"),
-                ArgSpec::required("section.key", "Target dotted key (e.g. memory.mem_mode or policies.host.spin_budget_us)"),
+                ArgSpec::required("section.key", "Target dotted key (e.g. memory.mem_mode, metadata.arch, or policies.host.spin_budget_us)"),
                 ArgSpec::required("value", "New scalar value"),
             ],
             flags: &[FlagSpec::flag("json", "Emit JSON output")],
             examples: &[
                 "mistel profile set ./my-kit memory.mem_mode large_pool",
+                "mistel profile set ./my-kit metadata.arch 32",
                 "mistel profile set ./my-kit policies.host.spin_budget_us 500",
             ],
         },
@@ -1674,6 +1675,14 @@ fn handle_profile_show(args: &[&str], out: &OutputContext) -> ExitCode {
             Cell::plain(doc.engine_preset.as_deref().unwrap_or("-")),
         ),
         (
+            "metadata.arch".to_string(),
+            Cell::plain(if doc.arch == Some(32) {
+                "32-bit"
+            } else {
+                "64-bit"
+            }),
+        ),
+        (
             "memory.mem_mode".to_string(),
             Cell::plain(doc.mem_mode.as_deref().unwrap_or("standard")),
         ),
@@ -1888,6 +1897,21 @@ fn apply_profile_key(
                 None
             } else {
                 Some(value.to_string())
+            };
+        }
+        "metadata.arch" | "arch" => {
+            doc.arch = if clear_opt {
+                None
+            } else {
+                match value {
+                    "32" | "arm32" | "aarch32" => Some(32),
+                    "64" | "arm64" | "aarch64" => None,
+                    other => {
+                        return Err(format!(
+                            "invalid metadata.arch {other:?} (expected 32 or 64)"
+                        ));
+                    }
+                }
             };
         }
         "memory.mem_mode" | "mem_mode" => {

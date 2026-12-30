@@ -951,6 +951,16 @@ fn render_tab_profile(
                     p,
                     dm,
                 ))
+                .when(doc.arch == Some(32), |el| {
+                    el.child(row_line_icon(
+                        None,
+                        "Architecture",
+                        "32-bit guest code (requires arch.arm32 in [abi].needs)",
+                        tag_chip("32-bit".to_string(), mono, p).into_any_element(),
+                        p,
+                        dm,
+                    ))
+                })
                 .child(
                     div()
                         .px_3p5()

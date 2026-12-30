@@ -128,10 +128,11 @@ public final class InspectPnk {
 
         sb.append(",\"runtime\":{");
         if (kit.runtime() == null) {
-            sb.append("\"present\":false,\"engineFamily\":null,\"enginePreset\":null");
+            sb.append("\"present\":false,\"engineFamily\":null,\"enginePreset\":null,\"arch\":null");
         } else {
             sb.append("\"present\":true,\"engineFamily\":").append(jsonStr(kit.runtime().engineFamily()));
             sb.append(",\"enginePreset\":").append(kit.runtime().enginePreset() == null ? "null" : jsonStr(kit.runtime().enginePreset()));
+            sb.append(",\"arch\":").append(kit.runtime().arch());
         }
         sb.append("}");
 
